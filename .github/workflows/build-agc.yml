@@ -1,0 +1,32 @@
+name: Build Rewind with mic auto gain
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - name: Check out the code
+        uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Apply the mic auto gain patch
+        run: git apply -C1 mic-autogain.patch
+
+      - name: Build
+        run: cargo build --release --bin rewind --bin rewind-daemon
+
+      - name: Upload the program
+        uses: actions/upload-artifact@v4
+        with:
+          name: rewind-mic-agc-windows-x64
+          path: |
+            target/release/rewind.exe
+            target/release/rewind-daemon.exe
+          if-no-files-found: error
