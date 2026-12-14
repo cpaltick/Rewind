@@ -332,7 +332,7 @@ index b77b9b9..9a751e8 100644
          "Running apps" => "Laufende Apps",
          "No running apps found" => "Keine laufenden Apps gefunden",
 @@ -445,6 +447,8 @@ fn tr_el(en: &str) -> Option<&'static str> {
-         "Lightweight GPU CAS sharpening on recorded frames (~0.1 ms)" => "Ελαφριά όξυνση GPU CAS στα καρέ (~0,1 ms)",
+         "Lightweight GPU CAS sharpening on recorded frames (~0.1 ms)" => "Ελαφριά όξυνση GPU CAS στα καρέ (~0.1 ms)",
          "Microphone Device" => "Συσκευή μικροφώνου",
          "Input microphone recorded on independent track" => "Εγγραφή μικροφώνου σε ξεχωριστό κανάλι",
 +        "Automatic Mic Gain" => "Αυτόματο κέρδος μικροφώνου",
