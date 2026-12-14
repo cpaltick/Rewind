@@ -1,0 +1,385 @@
+diff --git a/src/audio.rs b/src/audio.rs
+index 533a8e8..1709a6a 100644
+--- a/src/audio.rs
++++ b/src/audio.rs
+@@ -491,6 +491,7 @@ pub struct WasapiTrackStream {
+     scratch_pcm: Vec<u8>,
+     pending_pcm: Vec<u8>,
+     resampler: StreamResampler,
++    mic_agc: MicAgc,
+     diag_frames_total: u64,
+     diag_frames_silent: u64,
+     diag_peak_pcm: i32,
+@@ -627,6 +628,7 @@ impl WasapiTrackStream {
+                 scratch_pcm: Vec::with_capacity(65_536),
+                 pending_pcm: Vec::with_capacity(65_536),
+                 resampler: StreamResampler::default(),
++                mic_agc: MicAgc::default(),
+                 diag_frames_total: 0,
+                 diag_frames_silent: 0,
+                 diag_peak_pcm: 0,
+@@ -681,6 +683,7 @@ impl WasapiTrackStream {
+                                     scratch_pcm: Vec::with_capacity(65_536),
+                                     pending_pcm: Vec::with_capacity(65_536),
+                 resampler: StreamResampler::default(),
++                                    mic_agc: MicAgc::default(),
+                                     diag_frames_total: 0,
+                                     diag_frames_silent: 0,
+                                     diag_peak_pcm: 0,
+@@ -718,6 +721,7 @@ impl WasapiTrackStream {
+             scratch_pcm: Vec::with_capacity(65_536),
+             pending_pcm: Vec::with_capacity(65_536),
+             resampler: StreamResampler::default(),
++            mic_agc: MicAgc::default(),
+             diag_frames_total: 0,
+             diag_frames_silent: 0,
+             diag_peak_pcm: 0,
+@@ -851,6 +855,7 @@ impl WasapiTrackStream {
+                 scratch_pcm: Vec::with_capacity(65_536),
+                 pending_pcm: Vec::with_capacity(65_536),
+                 resampler: StreamResampler::default(),
++                mic_agc: MicAgc::default(),
+                 diag_frames_total: 0,
+                 diag_frames_silent: 0,
+                 diag_peak_pcm: 0,
+@@ -859,7 +864,15 @@ impl WasapiTrackStream {
+         }
+     }
+ 
+-    pub fn drain_packets(&mut self, volume_pct: u32, muted: bool) -> Vec<EncodedPacket> {
++    pub fn drain_packets(
++        &mut self,
++        volume_pct: u32,
++        muted: bool,
++        auto_gain: bool,
++    ) -> Vec<EncodedPacket> {
++        if self.device_lost {
++            self.mic_agc.reset();
++        }
+         unsafe {
+             match self.capture_client.GetNextPacketSize() {
+                 Ok(0) => {
+@@ -910,7 +923,7 @@ impl WasapiTrackStream {
+ 
+                 let frames = num_frames as usize;
+                 let silent = (flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32) != 0 || data_ptr.is_null();
+-                let (pcm, out_frames) = if frames == 0 {
++                let (mut pcm, out_frames) = if frames == 0 {
+                     (Vec::new(), 0)
+                 } else if silent {
+                     let out_f = if fmt.sample_rate == 48_000 {
+@@ -993,6 +1006,9 @@ impl WasapiTrackStream {
+                             self.diag_peak_pcm = self.diag_peak_pcm.max(s.abs());
+                         }
+                     }
++                    if auto_gain && self.track == PacketTrack::MicAudio {
++                        self.mic_agc.process_i16_stereo(&mut pcm, gain);
++                    }
+                     let dur_100ns = (((out_frames as i64) * 10_000_000 + 24_000) / 48_000).max(1);
+                     raw_chunks.push((pcm, dur_100ns));
+                 }
+@@ -1048,7 +1064,10 @@ impl WasapiTrackStream {
+         packets
+     }
+ 
+-    pub fn drain_pcm_raw(&mut self, volume_pct: u32, muted: bool) -> &[u8] {
++    pub fn drain_pcm_raw(&mut self, volume_pct: u32, muted: bool, auto_gain: bool) -> &[u8] {
++        if self.device_lost {
++            self.mic_agc.reset();
++        }
+         self.scratch_pcm.clear();
+         unsafe {
+             match self.capture_client.GetNextPacketSize() {
+@@ -1118,6 +1137,10 @@ impl WasapiTrackStream {
+             }
+         }
+         if self.track == PacketTrack::MicAudio && self.scratch_pcm.len() > start_len {
++            if auto_gain {
++                self.mic_agc
++                    .process_i16_stereo(&mut self.scratch_pcm[start_len..], gain);
++            }
+             let slice = &mut self.scratch_pcm[start_len..];
+             let mut peak_l = 0_i32;
+             let mut peak_r = 0_i32;
+@@ -1131,6 +1154,129 @@ impl WasapiTrackStream {
+     }
+ }
+ 
++// ---------------------------------------------------------------------------
++// Microphone automatic gain control (AGC)
++// ---------------------------------------------------------------------------
++
++/// Target RMS level (-18 dBFS).
++const AGC_TARGET_RMS: f32 = 0.1259;
++/// Lower gain clamp (-12 dB): loud input is only pulled down gently.
++const AGC_MIN_GAIN: f32 = 0.25;
++/// Upper gain clamp (+30 dB): silence is never amplified into a wall of noise.
++const AGC_MAX_GAIN: f32 = 31.62;
++/// Below -60 dBFS RMS the mic counts as silent and the gain backs off to 1.0.
++const AGC_NOISE_FLOOR_RMS: f32 = 0.001;
++/// Peak level the limiter holds the signal under (-1 dBFS).
++const AGC_LIMIT_LEVEL: f32 = 0.891;
++
++// One-pole smoothing coefficients for 48 kHz frames.
++const AGC_RMS_SMOOTH: f32 = 0.0014; // ~15 ms, steady RMS of the input
++const AGC_GAIN_ATTACK: f32 = 0.00083; // ~25 ms, gain falls fast on loud peaks
++const AGC_GAIN_RELEASE: f32 = 0.000083; // ~250 ms, boost rises slowly
++const AGC_LIMIT_RELEASE: f32 = 0.0002; // ~100 ms
++
++/// Per-stream automatic gain control for the microphone track.
++///
++/// A short RMS window measures the incoming level and a smoothed gain steers it
++/// toward -18 dBFS. Boost is slow and pull-down is fast, so quiet speech becomes
++/// audible without pumping or sudden jumps, and the gain is clamped to
++/// `AGC_MAX_GAIN`. A short peak limiter with a soft knee keeps the boosted
++/// signal under -1 dBFS. The level is measured before the volume slider is
++/// applied, so the slider still scales the result it says it does. Only
++/// `PacketTrack::MicAudio` feeds this code.
++struct MicAgc {
++    rms: f32,
++    gain: f32,
++    limiter: f32,
++}
++
++impl Default for MicAgc {
++    fn default() -> Self {
++        Self {
++            rms: 0.0,
++            gain: 1.0,
++            limiter: 1.0,
++        }
++    }
++}
++
++impl MicAgc {
++    /// Back to unity gain, for when the capture device is lost or reopened.
++    fn reset(&mut self) {
++        *self = Self::default();
++    }
++
++    /// Process interleaved 48 kHz i16 stereo PCM in place.
++    ///
++    /// `slider_gain` is the volume the samples already carry; it is divided out
++    /// before measuring so the AGC and the slider stay independent.
++    fn process_i16_stereo(&mut self, pcm: &mut [u8], slider_gain: f32) {
++        if slider_gain <= 0.0 {
++            // Slider fully down: every sample is already zero.
++            return;
++        }
++        for stereo in pcm.as_chunks_mut::<4>().0 {
++            let raw_l = i16::from_le_bytes([stereo[0], stereo[1]]) as f32 / 32768.0;
++            let raw_r = i16::from_le_bytes([stereo[2], stereo[3]]) as f32 / 32768.0;
++            let in_l = raw_l / slider_gain;
++            let in_r = raw_r / slider_gain;
++
++            // Mean-square of the raw input over a short window.
++            let level = (in_l * in_l + in_r * in_r) * 0.5;
++            self.rms += (level - self.rms) * AGC_RMS_SMOOTH;
++            let rms = self.rms.sqrt();
++
++            let target = if rms > AGC_NOISE_FLOOR_RMS {
++                (AGC_TARGET_RMS / rms).clamp(AGC_MIN_GAIN, AGC_MAX_GAIN)
++            } else {
++                1.0
++            };
++            let gain_coef = if target < self.gain {
++                AGC_GAIN_ATTACK
++            } else {
++                AGC_GAIN_RELEASE
++            };
++            self.gain += (target - self.gain) * gain_coef;
++
++            // Soft peak limiter: pull the frame under the limit, then round the
++            // overshoot off with a knee so transients never clip.
++            let peak = in_l.abs().max(in_r.abs()) * self.gain;
++            let need = if peak > AGC_LIMIT_LEVEL {
++                AGC_LIMIT_LEVEL / peak
++            } else {
++                1.0
++            };
++            // The limiter clamps at once and recovers slowly, so no peak slips
++            // through while the gain is still high.
++            if need < self.limiter {
++                self.limiter = need;
++            } else {
++                self.limiter += (need - self.limiter) * AGC_LIMIT_RELEASE;
++            }
++
++            let total = self.gain * self.limiter;
++            let out_l = soft_limit(raw_l * total);
++            let out_r = soft_limit(raw_r * total);
++            let li = (out_l * 32767.0).clamp(-32768.0, 32767.0) as i16;
++            let ri = (out_r * 32767.0).clamp(-32768.0, 32767.0) as i16;
++            stereo[0..2].copy_from_slice(&li.to_le_bytes());
++            stereo[2..4].copy_from_slice(&ri.to_le_bytes());
++        }
++    }
++}
++
++/// Round off the top of the waveform between -0.9 and -0 dBFS.
++fn soft_limit(sample: f32) -> f32 {
++    const KNEE: f32 = 0.9;
++    let mag = sample.abs();
++    if mag <= KNEE {
++        sample
++    } else {
++        let over = (mag - KNEE) / (1.0 - KNEE);
++        (KNEE + (1.0 - KNEE) * over.tanh()).copysign(sample)
++    }
++}
++
+ fn read_sample_norm(bytes: &[u8], bits: u16, is_float: bool) -> f32 {
+     if is_float && bits == 32 && bytes.len() >= 4 {
+         let v = f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+@@ -1666,7 +1812,7 @@ impl AudioCaptureManager {
+     ) {
+         if muted {
+             for s in streams.iter_mut() {
+-                let _ = s.drain_pcm_raw(0, true);
++                let _ = s.drain_pcm_raw(0, true, false);
+                 s.pending_pcm.clear();
+             }
+             *qpc_cursor = 0;
+@@ -1677,13 +1823,13 @@ impl AudioCaptureManager {
+         }
+         if streams.len() == 1 {
+             streams[0].pending_pcm.clear();
+-            let pcm = streams[0].drain_pcm_raw(volume_pct, false);
++            let pcm = streams[0].drain_pcm_raw(volume_pct, false, false);
+             Self::push_paced_pcm(track, pcm, qpc_cursor, now_qpc, packets);
+             return;
+         }
+ 
+         for s in streams.iter_mut() {
+-            let n = s.drain_pcm_raw(volume_pct, false).len();
++            let n = s.drain_pcm_raw(volume_pct, false, false).len();
+             if n > 0 {
+                 s.pending_pcm.extend_from_slice(&s.scratch_pcm[..n]);
+                 if s.pending_pcm.len() > 38_400 {
+@@ -1818,7 +1964,7 @@ impl AudioCaptureManager {
+             );
+         }
+         if let Some(ma) = &mut self.mic_stream {
+-            let pcm = ma.drain_pcm_raw(cfg.mic_volume, !cfg.mic_enabled);
++            let pcm = ma.drain_pcm_raw(cfg.mic_volume, !cfg.mic_enabled, cfg.mic_auto_gain);
+             if !cfg.mic_enabled {
+                 self.mic_qpc = 0;
+             } else {
+diff --git a/src/bin/rewind_daemon.rs b/src/bin/rewind_daemon.rs
+index d66e665..c69dff1 100644
+--- a/src/bin/rewind_daemon.rs
++++ b/src/bin/rewind_daemon.rs
+@@ -678,10 +678,14 @@ fn save_clip_immediate(core: &Arc<Mutex<DaemonCore>>, play_feedback: bool) -> Re
+         for _ in 0..45 {
+             live_pkts.extend(temp_pipe.capture_and_encode_frame());
+             if let Some(ga) = &mut temp_ga {
+-                live_pkts.extend(ga.drain_packets(cfg.game_audio_volume, false));
++                live_pkts.extend(ga.drain_packets(cfg.game_audio_volume, false, false));
+             }
+             if let Some(ma) = &mut temp_ma {
+-                live_pkts.extend(ma.drain_packets(cfg.mic_volume, !cfg.mic_enabled));
++                live_pkts.extend(ma.drain_packets(
++                    cfg.mic_volume,
++                    !cfg.mic_enabled,
++                    cfg.mic_auto_gain,
++                ));
+             }
+             thread::sleep(Duration::from_millis(25));
+         }
+diff --git a/src/config.rs b/src/config.rs
+index 0fc9dc6..89ea6f6 100644
+--- a/src/config.rs
++++ b/src/config.rs
+@@ -435,6 +435,8 @@ pub struct AppConfig {
+     pub mic_device: String,
+     pub mic_enabled: bool,
+     pub mic_volume: u32,
++    #[serde(default = "default_mic_auto_gain")]
++    pub mic_auto_gain: bool,
+     #[serde(default)]
+     pub clip_editor_enabled: bool,
+     #[serde(alias = "multi_track_audio")]
+@@ -577,6 +579,7 @@ impl Default for AppConfig {
+             mic_device: "Default Input Device".to_owned(),
+             mic_enabled: true,
+             mic_volume: 85,
++            mic_auto_gain: true,
+             clip_editor_enabled: false,
+             separate_audio_tracks: false,
+             audio_tracks_v2_migrated: true,
+@@ -670,6 +673,10 @@ fn default_voice_audio_volume() -> u32 {
+     100
+ }
+ 
++fn default_mic_auto_gain() -> bool {
++    true
++}
++
+ fn default_music_app() -> String {
+     "Spotify.exe".to_owned()
+ }
+diff --git a/src/i18n.rs b/src/i18n.rs
+index b77b9b9..9a751e8 100644
+--- a/src/i18n.rs
++++ b/src/i18n.rs
+@@ -109,6 +109,8 @@ fn tr_de(en: &str) -> Option<&'static str> {
+         "Lightweight GPU CAS sharpening on recorded frames (~0.1 ms)" => "Leichtes GPU-CAS-Schärfen auf aufgenommenen Frames (~0,1 ms)",
+         "Microphone Device" => "Mikrofon-Gerät",
+         "Input microphone recorded on independent track" => "Mikrofon auf separater Audiospur aufnehmen",
++        "Automatic Mic Gain" => "Automatische Mikrofon-Verstärkung",
++        "Boosts quiet microphones toward -18 dBFS and limits peaks (max +30 dB)" => "Verstärkt leise Mikrofone Richtung -18 dBFS und begrenzt Spitzen (max. +30 dB)",
+         "Voice / Comms Track" => "Sprach- / Comms-Spur",
+         "Running apps" => "Laufende Apps",
+         "No running apps found" => "Keine laufenden Apps gefunden",
+@@ -445,6 +447,8 @@ fn tr_el(en: &str) -> Option<&'static str> {
+         "Lightweight GPU CAS sharpening on recorded frames (~0.1 ms)" => "Ελαφριά όξυνση GPU CAS στα καρέ (~0,1 ms)",
+         "Microphone Device" => "Συσκευή μικροφώνου",
+         "Input microphone recorded on independent track" => "Εγγραφή μικροφώνου σε ξεχωριστό κανάλι",
++        "Automatic Mic Gain" => "Αυτόματο κέρδος μικροφώνου",
++        "Boosts quiet microphones toward -18 dBFS and limits peaks (max +30 dB)" => "Ενισχύει τα αθόρυβα μικρόφωνα προς -18 dBFS και περιορίζει τις κορυφές (έως +30 dB)",
+         "Voice / Comms Track" => "Κανάλι Φωνής / Comms",
+         "Running apps" => "Ενεργές εφαρμογές",
+         "No running apps found" => "Δεν βρέθηκαν ενεργές εφαρμογές",
+diff --git a/src/ui.rs b/src/ui.rs
+index 21ca90a..8896124 100644
+--- a/src/ui.rs
++++ b/src/ui.rs
+@@ -4775,6 +4775,24 @@ fn render_settings(
+                             ) {
+                                 cfg_changed = true;
+                             }
++                            ui.add_space(4.0);
++                            settings_row(
++                                ui,
++                                UiIcon::Mic,
++                                TEXT_MUTED,
++                                "Automatic Mic Gain",
++                                "Boosts quiet microphones toward -18 dBFS and limits peaks (max +30 dB)",
++                                |ui| {
++                                    if toggle_switch(
++                                        ui,
++                                        "mic_agc_switch",
++                                        &mut state.snapshot.config.mic_auto_gain,
++                                        accent.color(),
++                                    ) {
++                                        cfg_changed = true;
++                                    }
++                                },
++                            );
+                         });
+ 
+                         settings_divider(ui);
+diff --git a/src/voice_trigger.rs b/src/voice_trigger.rs
+index 533fb7c..71d2b5d 100644
+--- a/src/voice_trigger.rs
++++ b/src/voice_trigger.rs
+@@ -966,7 +966,8 @@ fn run_sherpa_kws_loop(
+             set_status(status, "Microphone busy or unavailable — retrying");
+             continue;
+         }
+-        let pcm = mic.drain_pcm_raw(100, false);
++        // Keyword spotting reads the raw level; the AGC is for recorded tracks.
++        let pcm = mic.drain_pcm_raw(100, false, false);
+         if !pcm.is_empty() {
+             mono_16k.clear();
+             for frame in pcm.as_chunks::<4>().0 {
