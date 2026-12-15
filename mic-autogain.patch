@@ -1,5 +1,5 @@
 diff --git a/src/audio.rs b/src/audio.rs
-index 533a8e8..1709a6a 100644
+index 533a8e8..4e25292 100644
 --- a/src/audio.rs
 +++ b/src/audio.rs
 @@ -491,6 +491,7 @@ pub struct WasapiTrackStream {
@@ -101,7 +101,7 @@ index 533a8e8..1709a6a 100644
              let slice = &mut self.scratch_pcm[start_len..];
              let mut peak_l = 0_i32;
              let mut peak_r = 0_i32;
-@@ -1131,6 +1154,129 @@ impl WasapiTrackStream {
+@@ -1131,6 +1154,136 @@ impl WasapiTrackStream {
      }
  }
  
@@ -113,26 +113,31 @@ index 533a8e8..1709a6a 100644
 +const AGC_TARGET_RMS: f32 = 0.1259;
 +/// Lower gain clamp (-12 dB): loud input is only pulled down gently.
 +const AGC_MIN_GAIN: f32 = 0.25;
-+/// Upper gain clamp (+30 dB): silence is never amplified into a wall of noise.
-+const AGC_MAX_GAIN: f32 = 31.62;
-+/// Below -60 dBFS RMS the mic counts as silent and the gain backs off to 1.0.
-+const AGC_NOISE_FLOOR_RMS: f32 = 0.001;
++/// Upper gain clamp (+34 dB): silence is never amplified into a wall of noise.
++const AGC_MAX_GAIN: f32 = 50.0;
++/// Below -62 dBFS RMS the mic counts as near silence; the gain then eases back
++/// toward 1.0 slowly, so pauses and soft sounds are not clipped off.
++const AGC_NOISE_FLOOR_RMS: f32 = 0.0008;
 +/// Peak level the limiter holds the signal under (-1 dBFS).
 +const AGC_LIMIT_LEVEL: f32 = 0.891;
 +
 +// One-pole smoothing coefficients for 48 kHz frames.
 +const AGC_RMS_SMOOTH: f32 = 0.0014; // ~15 ms, steady RMS of the input
-+const AGC_GAIN_ATTACK: f32 = 0.00083; // ~25 ms, gain falls fast on loud peaks
-+const AGC_GAIN_RELEASE: f32 = 0.000083; // ~250 ms, boost rises slowly
-+const AGC_LIMIT_RELEASE: f32 = 0.0002; // ~100 ms
++const AGC_GAIN_ATTACK: f32 = 0.00035; // ~60 ms, gain eases down on loud sounds
++const AGC_GAIN_RELEASE: f32 = 0.00023; // ~90 ms, boost comes back up
++const AGC_SILENCE_DECAY: f32 = 0.00006; // ~350 ms, gain settles to 1.0 in silence
++const AGC_LIMIT_ATTACK: f32 = 0.005; // ~5 ms, limiter eases into a loud peak
++const AGC_LIMIT_RELEASE: f32 = 0.0002; // ~100 ms, limiter lets go
 +
 +/// Per-stream automatic gain control for the microphone track.
 +///
 +/// A short RMS window measures the incoming level and a smoothed gain steers it
-+/// toward -18 dBFS. Boost is slow and pull-down is fast, so quiet speech becomes
-+/// audible without pumping or sudden jumps, and the gain is clamped to
-+/// `AGC_MAX_GAIN`. A short peak limiter with a soft knee keeps the boosted
-+/// signal under -1 dBFS. The level is measured before the volume slider is
++/// toward -18 dBFS. The gain moves slowly in both directions, so laughs and
++/// sudden loud sounds stay natural, and it is clamped to `AGC_MAX_GAIN`. A
++/// smooth peak limiter with a soft knee keeps the boosted signal under
++/// -1 dBFS. In near silence the gain eases back to 1.0 slowly, so a short
++/// pause keeps its boost and the room noise still fades out. The level is
++/// measured before the volume slider is
 +/// applied, so the slider still scales the result it says it does. Only
 +/// `PacketTrack::MicAudio` feeds this code.
 +struct MicAgc {
@@ -177,17 +182,19 @@ index 533a8e8..1709a6a 100644
 +            self.rms += (level - self.rms) * AGC_RMS_SMOOTH;
 +            let rms = self.rms.sqrt();
 +
-+            let target = if rms > AGC_NOISE_FLOOR_RMS {
-+                (AGC_TARGET_RMS / rms).clamp(AGC_MIN_GAIN, AGC_MAX_GAIN)
++            if rms > AGC_NOISE_FLOOR_RMS {
++                let target = (AGC_TARGET_RMS / rms).clamp(AGC_MIN_GAIN, AGC_MAX_GAIN);
++                let gain_coef = if target < self.gain {
++                    AGC_GAIN_ATTACK
++                } else {
++                    AGC_GAIN_RELEASE
++                };
++                self.gain += (target - self.gain) * gain_coef;
 +            } else {
-+                1.0
-+            };
-+            let gain_coef = if target < self.gain {
-+                AGC_GAIN_ATTACK
-+            } else {
-+                AGC_GAIN_RELEASE
-+            };
-+            self.gain += (target - self.gain) * gain_coef;
++                // Near silence the gain eases back toward 1.0: a short pause
++                // keeps the boost, a long pause lets room noise fade out.
++                self.gain += (1.0 - self.gain) * AGC_SILENCE_DECAY;
++            }
 +
 +            // Soft peak limiter: pull the frame under the limit, then round the
 +            // overshoot off with a knee so transients never clip.
@@ -197,10 +204,10 @@ index 533a8e8..1709a6a 100644
 +            } else {
 +                1.0
 +            };
-+            // The limiter clamps at once and recovers slowly, so no peak slips
-+            // through while the gain is still high.
++            // The limiter eases down over a few milliseconds and recovers
++            // slowly. `soft_limit` rounds off what is left, so no peak clips.
 +            if need < self.limiter {
-+                self.limiter = need;
++                self.limiter += (need - self.limiter) * AGC_LIMIT_ATTACK;
 +            } else {
 +                self.limiter += (need - self.limiter) * AGC_LIMIT_RELEASE;
 +            }
@@ -231,7 +238,7 @@ index 533a8e8..1709a6a 100644
  fn read_sample_norm(bytes: &[u8], bits: u16, is_float: bool) -> f32 {
      if is_float && bits == 32 && bytes.len() >= 4 {
          let v = f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
-@@ -1666,7 +1812,7 @@ impl AudioCaptureManager {
+@@ -1666,7 +1819,7 @@ impl AudioCaptureManager {
      ) {
          if muted {
              for s in streams.iter_mut() {
@@ -240,7 +247,7 @@ index 533a8e8..1709a6a 100644
                  s.pending_pcm.clear();
              }
              *qpc_cursor = 0;
-@@ -1677,13 +1823,13 @@ impl AudioCaptureManager {
+@@ -1677,13 +1830,13 @@ impl AudioCaptureManager {
          }
          if streams.len() == 1 {
              streams[0].pending_pcm.clear();
@@ -256,7 +263,7 @@ index 533a8e8..1709a6a 100644
              if n > 0 {
                  s.pending_pcm.extend_from_slice(&s.scratch_pcm[..n]);
                  if s.pending_pcm.len() > 38_400 {
-@@ -1818,7 +1964,7 @@ impl AudioCaptureManager {
+@@ -1818,7 +1971,7 @@ impl AudioCaptureManager {
              );
          }
          if let Some(ma) = &mut self.mic_stream {
@@ -266,10 +273,10 @@ index 533a8e8..1709a6a 100644
                  self.mic_qpc = 0;
              } else {
 diff --git a/src/bin/rewind_daemon.rs b/src/bin/rewind_daemon.rs
-index d66e665..c69dff1 100644
+index 07ab24b..40688f2 100644
 --- a/src/bin/rewind_daemon.rs
 +++ b/src/bin/rewind_daemon.rs
-@@ -678,10 +678,14 @@ fn save_clip_immediate(core: &Arc<Mutex<DaemonCore>>, play_feedback: bool) -> Re
+@@ -672,10 +672,14 @@ fn save_clip_immediate(core: &Arc<Mutex<DaemonCore>>, play_feedback: bool) -> Re
          for _ in 0..45 {
              live_pkts.extend(temp_pipe.capture_and_encode_frame());
              if let Some(ga) = &mut temp_ga {
@@ -319,7 +326,7 @@ index 0fc9dc6..89ea6f6 100644
      "Spotify.exe".to_owned()
  }
 diff --git a/src/i18n.rs b/src/i18n.rs
-index b77b9b9..9a751e8 100644
+index b77b9b9..d6e3fe7 100644
 --- a/src/i18n.rs
 +++ b/src/i18n.rs
 @@ -109,6 +109,8 @@ fn tr_de(en: &str) -> Option<&'static str> {
@@ -327,7 +334,7 @@ index b77b9b9..9a751e8 100644
          "Microphone Device" => "Mikrofon-Gerät",
          "Input microphone recorded on independent track" => "Mikrofon auf separater Audiospur aufnehmen",
 +        "Automatic Mic Gain" => "Automatische Mikrofon-Verstärkung",
-+        "Boosts quiet microphones toward -18 dBFS and limits peaks (max +30 dB)" => "Verstärkt leise Mikrofone Richtung -18 dBFS und begrenzt Spitzen (max. +30 dB)",
++        "Boosts quiet microphones toward -18 dBFS and limits peaks (max +34 dB)" => "Verstärkt leise Mikrofone Richtung -18 dBFS und begrenzt Spitzen (max. +34 dB)",
          "Voice / Comms Track" => "Sprach- / Comms-Spur",
          "Running apps" => "Laufende Apps",
          "No running apps found" => "Keine laufenden Apps gefunden",
@@ -336,12 +343,12 @@ index b77b9b9..9a751e8 100644
          "Microphone Device" => "Συσκευή μικροφώνου",
          "Input microphone recorded on independent track" => "Εγγραφή μικροφώνου σε ξεχωριστό κανάλι",
 +        "Automatic Mic Gain" => "Αυτόματο κέρδος μικροφώνου",
-+        "Boosts quiet microphones toward -18 dBFS and limits peaks (max +30 dB)" => "Ενισχύει τα αθόρυβα μικρόφωνα προς -18 dBFS και περιορίζει τις κορυφές (έως +30 dB)",
++        "Boosts quiet microphones toward -18 dBFS and limits peaks (max +34 dB)" => "Ενισχύει τα αθόρυβα μικρόφωνα προς -18 dBFS και περιορίζει τις κορυφές (έως +34 dB)",
          "Voice / Comms Track" => "Κανάλι Φωνής / Comms",
          "Running apps" => "Ενεργές εφαρμογές",
          "No running apps found" => "Δεν βρέθηκαν ενεργές εφαρμογές",
 diff --git a/src/ui.rs b/src/ui.rs
-index 21ca90a..8896124 100644
+index 6772a1a..f4c62fe 100644
 --- a/src/ui.rs
 +++ b/src/ui.rs
 @@ -4775,6 +4775,24 @@ fn render_settings(
@@ -354,7 +361,7 @@ index 21ca90a..8896124 100644
 +                                UiIcon::Mic,
 +                                TEXT_MUTED,
 +                                "Automatic Mic Gain",
-+                                "Boosts quiet microphones toward -18 dBFS and limits peaks (max +30 dB)",
++                                "Boosts quiet microphones toward -18 dBFS and limits peaks (max +34 dB)",
 +                                |ui| {
 +                                    if toggle_switch(
 +                                        ui,
