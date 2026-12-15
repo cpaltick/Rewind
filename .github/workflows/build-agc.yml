@@ -2,9 +2,14 @@ name: Build Rewind with mic auto gain
 
 on:
   workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (for example v1.6.1-agc3)"
+        required: true
+        default: "v1.6.1-agc3"
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   build:
@@ -22,6 +27,14 @@ jobs:
       - name: Build
         run: cargo build --release --bin rewind --bin rewind-daemon
 
+      - name: Make the zip
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path dist | Out-Null
+          Copy-Item target/release/rewind.exe dist/
+          Copy-Item target/release/rewind-daemon.exe dist/
+          Compress-Archive -Path dist/rewind.exe, dist/rewind-daemon.exe -DestinationPath rewind-mic-agc-windows-x64.zip -Force
+
       - name: Upload the program
         uses: actions/upload-artifact@v4
         with:
@@ -30,3 +43,27 @@ jobs:
             target/release/rewind.exe
             target/release/rewind-daemon.exe
           if-no-files-found: error
+
+      - name: Publish the release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.tag }}
+          name: Rewind ${{ inputs.tag }} (mic auto gain)
+          body: |
+            Rewind 1.6.1 with the mic auto gain patch.
+
+            What the mic auto gain does:
+            - Boosts quiet microphones to your target level.
+            - Limits loud peaks.
+            - Learns your room noise and cuts low rumble.
+            - Holds the boost through short pauses.
+            - Adds a Target Loudness slider in Settings -> Audio.
+
+            How to use:
+            1. Download rewind-mic-agc-windows-x64.zip and unzip it.
+            2. Run rewind.exe.
+            3. Turn on the mic auto gain in Settings -> Audio.
+
+            The program is not signed. Windows may show a warning. Choose More info -> Run anyway.
+          files: rewind-mic-agc-windows-x64.zip
+          fail_on_unmatched_files: true
