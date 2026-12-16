@@ -335,26 +335,152 @@ index 533a8e8..8f39f9a 100644
                  self.mic_qpc = 0;
              } else {
 diff --git a/src/bin/rewind_daemon.rs b/src/bin/rewind_daemon.rs
-index 07ab24b..517ca8b 100644
+index 07ab24b..1258fc1 100644
 --- a/src/bin/rewind_daemon.rs
 +++ b/src/bin/rewind_daemon.rs
-@@ -672,10 +672,14 @@ fn save_clip_immediate(core: &Arc<Mutex<DaemonCore>>, play_feedback: bool) -> Re
-         for _ in 0..45 {
-             live_pkts.extend(temp_pipe.capture_and_encode_frame());
-             if let Some(ga) = &mut temp_ga {
--                live_pkts.extend(ga.drain_packets(cfg.game_audio_volume, false));
-+                live_pkts.extend(ga.drain_packets(cfg.game_audio_volume, false, None));
-             }
-             if let Some(ma) = &mut temp_ma {
--                live_pkts.extend(ma.drain_packets(cfg.mic_volume, !cfg.mic_enabled));
-+                live_pkts.extend(ma.drain_packets(
-+                    cfg.mic_volume,
-+                    !cfg.mic_enabled,
-+                    cfg.mic_auto_gain.then_some(cfg.mic_agc_level),
-+                ));
-             }
-             thread::sleep(Duration::from_millis(25));
+@@ -7,7 +7,6 @@ use std::sync::{Arc, Mutex, OnceLock};
+ use std::thread;
+ use std::time::{Duration, Instant};
+ 
+-use rewind::discord_rpc::{build_activity_strings, DiscordRpcClient};
+ 
+ use windows::core::PCWSTR;
+ use windows::Win32::Foundation::{
+@@ -2851,11 +2850,6 @@ fn main() {
+         });
+     });
+ 
+-    let rpc_core = core.clone();
+-    let rpc_stop = stop.clone();
+-    let rpc_thread = spawn_supervised("discord_rpc", stop.clone(), move || {
+-        run_discord_rpc_loop(rpc_core.clone(), rpc_stop.clone());
+-    });
+ 
+     unsafe {
+         let hinst = GetModuleHandleW(None).unwrap_or_default();
+@@ -2943,7 +2937,6 @@ fn main() {
          }
+     }
+     let _ = ipc_thread.join();
+-    let _ = rpc_thread.join();
+     let _ = prune_thread.join();
+     let pending: Vec<thread::JoinHandle<()>> = core
+         .lock()
+@@ -2964,114 +2957,3 @@ fn main() {
+         let _ = CloseHandle(mutex_handle);
+     }
+ }
+-
+-fn run_discord_rpc_loop(core: Arc<Mutex<DaemonCore>>, stop: Arc<AtomicBool>) {
+-    let mut client = DiscordRpcClient::new();
+-    let mut start_unix = unix_now_secs();
+-    let mut current_source: Option<String> = None;
+-    let mut last_key: Option<(bool, String, Option<String>, bool, String, u32)> = None;
+-    let mut art_cache: std::collections::HashMap<String, Option<String>> =
+-        std::collections::HashMap::new();
+-    let mut art_rejected: std::collections::HashSet<String> = std::collections::HashSet::new();
+-    let mut badge_cache: Option<Option<String>> = None;
+-
+-    while !stop.load(Ordering::Acquire) {
+-        let snap = {
+-            if let Ok(g) = core.lock() {
+-                let app_id = if g.config.discord_app_id.trim().is_empty() {
+-                    rewind::config::DEFAULT_DISCORD_APP_ID.to_owned()
+-                } else {
+-                    g.config.discord_app_id.trim().to_owned()
+-                };
+-                Some((
+-                    g.config.discord_rich_presence,
+-                    app_id,
+-                    g.active_game.clone().or_else(|| g.manual_source.clone()),
+-                    g.config.replay_on,
+-                    g.config.resolution.label().to_owned(),
+-                    g.config.fps.as_u32(),
+-                    g.config.steamgriddb_api_key.trim().to_owned(),
+-                ))
+-            } else {
+-                None
+-            }
+-        };
+-
+-        if let Some((enabled, app_id, game, replay_on, res_lbl, fps, api_key)) = snap {
+-            if !enabled || app_id.is_empty() {
+-                if client.is_connected_to(&app_id) || last_key.is_some() {
+-                    client.clear_activity();
+-                    client.disconnect();
+-                    last_key = None;
+-                }
+-            } else {
+-                if game != current_source {
+-                    current_source = game.clone();
+-                    start_unix = unix_now_secs();
+-                }
+-                let key = (enabled, app_id.clone(), game.clone(), replay_on, res_lbl.clone(), fps);
+-                let need_send = !client.is_connected_to(&app_id) || last_key.as_ref() != Some(&key);
+-                if need_send {
+-                    let name = match game.as_deref() {
+-                        Some("Desktop") | None => "Rewind".to_owned(),
+-                        Some(g) => format!("{g} with Rewind"),
+-                    };
+-                    let (details, state) =
+-                        build_activity_strings(game.as_deref(), replay_on, &res_lbl, fps);
+-                    let art_url = match game.as_deref() {
+-                        Some(g)
+-                            if !art_rejected.contains(g)
+-                                && !api_key.is_empty()
+-                                && rewind::game_icons::is_fetchable_game(g) =>
+-                        {
+-                            art_cache
+-                                .entry(g.to_owned())
+-                                .or_insert_with(|| {
+-                                    rewind::game_icons::resolve_game_art_url(g, &api_key)
+-                                })
+-                                .clone()
+-                        }
+-                        _ => None,
+-                    };
+-                    let art = match (&game, &art_url) {
+-                        (Some(g), Some(u)) => {
+-                            let badge = badge_cache
+-                                .get_or_insert_with(|| {
+-                                    rewind::game_icons::fetch_discord_app_icon_url(&app_id)
+-                                })
+-                                .as_deref()
+-                                .unwrap_or("rewind_logo");
+-                            Some((u.as_str(), g.as_str(), badge))
+-                        }
+-                        _ => None,
+-                    };
+-                    if client.set_activity(&app_id, &name, &details, &state, start_unix, art) {
+-                        last_key = Some(key);
+-                    } else if art.is_some() {
+-                        if let Some(g) = game.as_ref() {
+-                            art_rejected.insert(g.clone());
+-                        }
+-                        if client.set_activity(&app_id, &name, &details, &state, start_unix, None)
+-                        {
+-                            last_key = Some(key);
+-                        } else {
+-                            last_key = None;
+-                        }
+-                    } else {
+-                        last_key = None;
+-                    }
+-                }
+-            }
+-        }
+-
+-        for _ in 0..5 {
+-            if stop.load(Ordering::Acquire) {
+-                break;
+-            }
+-            thread::sleep(Duration::from_millis(50));
+-        }
+-    }
+-
+-    client.clear_activity();
+-    client.disconnect();
+-}
 diff --git a/src/config.rs b/src/config.rs
 index 0fc9dc6..502b9c9 100644
 --- a/src/config.rs
@@ -394,6 +520,265 @@ index 0fc9dc6..502b9c9 100644
  fn default_music_app() -> String {
      "Spotify.exe".to_owned()
  }
+diff --git a/src/discord_rpc.rs b/src/discord_rpc.rs
+deleted file mode 100644
+index 5a5130b..0000000
+--- a/src/discord_rpc.rs
++++ /dev/null
+@@ -1,253 +0,0 @@
+-use std::fs::{File, OpenOptions};
+-use std::io::{Read, Write};
+-
+-use serde_json::{json, Value};
+-
+-pub struct DiscordRpcClient {
+-    pipe: Option<File>,
+-    connected_client_id: String,
+-    req_seq: u64,
+-}
+-
+-impl DiscordRpcClient {
+-    pub fn new() -> Self {
+-        Self {
+-            pipe: None,
+-            connected_client_id: String::new(),
+-            req_seq: 0,
+-        }
+-    }
+-
+-    pub fn is_connected_to(&self, client_id: &str) -> bool {
+-        self.pipe.is_some() && self.connected_client_id == client_id
+-    }
+-
+-    pub fn disconnect(&mut self) {
+-        self.pipe = None;
+-        self.connected_client_id.clear();
+-    }
+-
+-    pub fn ensure_connected(&mut self, client_id: &str) -> bool {
+-        let trimmed = client_id.trim();
+-        if trimmed.is_empty() {
+-            self.disconnect();
+-            return false;
+-        }
+-        if self.is_connected_to(trimmed) {
+-            return true;
+-        }
+-        self.disconnect();
+-        for idx in 0..10 {
+-            let path = format!(r"\\.\pipe\discord-ipc-{idx}");
+-            if let Ok(mut f) = OpenOptions::new().read(true).write(true).open(&path) {
+-                let handshake = json!({ "v": 1, "client_id": trimmed }).to_string();
+-                if write_frame(&mut f, 0, handshake.as_bytes()).is_ok()
+-                    && matches!(read_frame(&mut f), Some((1, _)))
+-                {
+-                    self.pipe = Some(f);
+-                    self.connected_client_id = trimmed.to_owned();
+-                    return true;
+-                }
+-            }
+-        }
+-        false
+-    }
+-
+-    pub fn set_activity(
+-        &mut self,
+-        client_id: &str,
+-        name: &str,
+-        details: &str,
+-        state: &str,
+-        start_unix: i64,
+-        art: Option<(&str, &str, &str)>,
+-    ) -> bool {
+-        if !self.ensure_connected(client_id) {
+-            return false;
+-        }
+-        self.req_seq = self.req_seq.wrapping_add(1);
+-        let payload = build_set_activity_json(
+-            std::process::id(),
+-            self.req_seq,
+-            name,
+-            details,
+-            state,
+-            start_unix,
+-            art,
+-        );
+-        let Some(f) = self.pipe.as_mut() else {
+-            return false;
+-        };
+-        if write_frame(f, 1, payload.as_bytes()).is_err() {
+-            self.disconnect();
+-            return false;
+-        }
+-        match read_frame(f) {
+-            Some((1, val))
+-                if val.get("evt").and_then(|v| v.as_str()) != Some("ERROR") =>
+-            {
+-                true
+-            }
+-            Some((op, val)) => {
+-                crate::log::warn(
+-                    "discord_rpc",
+-                    &format!("SET_ACTIVITY rejected (op={op}): {val}"),
+-                );
+-                self.disconnect();
+-                false
+-            }
+-            None => {
+-                self.disconnect();
+-                false
+-            }
+-        }
+-    }
+-
+-    pub fn clear_activity(&mut self) {
+-        let Some(f) = self.pipe.as_mut() else {
+-            return;
+-        };
+-        self.req_seq = self.req_seq.wrapping_add(1);
+-        let payload = json!({
+-            "cmd": "SET_ACTIVITY",
+-            "args": { "pid": std::process::id() },
+-            "nonce": format!("rewind-{}", self.req_seq)
+-        })
+-        .to_string();
+-        if write_frame(f, 1, payload.as_bytes()).is_err() {
+-            self.disconnect();
+-            return;
+-        }
+-        if read_frame(f).is_none() {
+-            self.disconnect();
+-        }
+-    }
+-}
+-
+-impl Default for DiscordRpcClient {
+-    fn default() -> Self {
+-        Self::new()
+-    }
+-}
+-
+-pub fn build_activity_strings(
+-    active_game: Option<&str>,
+-    replay_on: bool,
+-    _resolution_label: &str,
+-    _fps: u32,
+-) -> (String, String) {
+-    let replay_lbl = if replay_on {
+-        "Replay On".to_owned()
+-    } else {
+-        "Replay Paused".to_owned()
+-    };
+-    match active_game {
+-        Some("Desktop") => ("Idle on Desktop".to_owned(), replay_lbl),
+-        Some(g) => (format!("Clipping {g}"), "with Rewind".to_owned()),
+-        None => ("Idle · Ready to Clip".to_owned(), replay_lbl),
+-    }
+-}
+-
+-pub fn build_set_activity_json(
+-    pid: u32,
+-    req_id: u64,
+-    name: &str,
+-    details: &str,
+-    state: &str,
+-    start_unix: i64,
+-    art: Option<(&str, &str, &str)>,
+-) -> String {
+-    let assets = match art {
+-        Some((url, tooltip, badge_url)) => json!({
+-            "large_image": url,
+-            "large_text": tooltip,
+-            "small_image": badge_url,
+-            "small_text": "Rewind"
+-        }),
+-        None => json!({
+-            "large_image": "rewind_logo",
+-            "large_text": "Rewind — A clipping software"
+-        }),
+-    };
+-    let mut activity = json!({
+-        "name": name,
+-        "details": details,
+-        "status_display_type": 0,
+-        "timestamps": { "start": start_unix },
+-        "assets": assets,
+-        "buttons": [
+-            {
+-                "label": "Download Rewind",
+-                "url": "https://github.com/BioBuch/Rewind/releases/latest"
+-            }
+-        ]
+-    });
+-    if !state.is_empty() {
+-        activity["state"] = Value::String(state.to_owned());
+-    }
+-    json!({
+-        "cmd": "SET_ACTIVITY",
+-        "args": {
+-            "pid": pid,
+-            "activity": activity
+-        },
+-        "nonce": format!("rewind-{req_id}")
+-    })
+-    .to_string()
+-}
+-
+-pub fn encode_ipc_frame(opcode: u32, payload: &[u8]) -> Vec<u8> {
+-    let mut buf = Vec::with_capacity(8 + payload.len());
+-    buf.extend_from_slice(&opcode.to_le_bytes());
+-    buf.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+-    buf.extend_from_slice(payload);
+-    buf
+-}
+-
+-fn write_frame(f: &mut File, opcode: u32, payload: &[u8]) -> std::io::Result<()> {
+-    let frame = encode_ipc_frame(opcode, payload);
+-    f.write_all(&frame)?;
+-    f.flush()
+-}
+-
+-fn wait_pipe_readable(f: &File, min_bytes: u32, timeout_ms: u64) -> bool {
+-    use std::os::windows::io::AsRawHandle;
+-    use windows::Win32::Foundation::HANDLE;
+-    use windows::Win32::System::Pipes::PeekNamedPipe;
+-    let handle = HANDLE(f.as_raw_handle());
+-    let start = std::time::Instant::now();
+-    loop {
+-        let mut avail = 0_u32;
+-        let ok = unsafe { PeekNamedPipe(handle, None, 0, None, Some(&mut avail), None).is_ok() };
+-        if !ok {
+-            return false;
+-        }
+-        if avail >= min_bytes {
+-            return true;
+-        }
+-        if start.elapsed().as_millis() as u64 >= timeout_ms {
+-            return false;
+-        }
+-        std::thread::sleep(std::time::Duration::from_millis(10));
+-    }
+-}
+-
+-fn read_frame(f: &mut File) -> Option<(u32, Value)> {
+-    if !wait_pipe_readable(f, 8, 600) {
+-        return None;
+-    }
+-    let mut hdr = [0_u8; 8];
+-    f.read_exact(&mut hdr).ok()?;
+-    let op = u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
+-    let len = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]) as usize;
+-    if len > 256 * 1024 {
+-        return None;
+-    }
+-    if len > 0 && !wait_pipe_readable(f, len as u32, 600) {
+-        return None;
+-    }
+-    let mut body = vec![0_u8; len];
+-    f.read_exact(&mut body).ok()?;
+-    let val = serde_json::from_slice(&body).ok()?;
+-    Some((op, val))
+-}
 diff --git a/src/i18n.rs b/src/i18n.rs
 index b77b9b9..dbbc31a 100644
 --- a/src/i18n.rs
@@ -416,78 +801,100 @@ index b77b9b9..dbbc31a 100644
          "Voice / Comms Track" => "Κανάλι Φωνής / Comms",
          "Running apps" => "Ενεργές εφαρμογές",
          "No running apps found" => "Δεν βρέθηκαν ενεργές εφαρμογές",
-diff --git a/src/ui.rs b/src/ui.rs
-index 6772a1a..f913acb 100644
---- a/src/ui.rs
-+++ b/src/ui.rs
-@@ -4775,7 +4775,39 @@ fn render_settings(
-                             ) {
-                                 cfg_changed = true;
-                             }
-+                            ui.add_space(4.0);
-+                            settings_row(
-+                                ui,
-+                                UiIcon::Mic,
-+                                TEXT_MUTED,
-+                                "Automatic Mic Gain",
-+                                "Boosts quiet microphones to your target level and limits peaks (max +34 dB)",
-+                                |ui| {
-+                                    if toggle_switch(
-+                                        ui,
-+                                        "mic_agc_switch",
-+                                        &mut state.snapshot.config.mic_auto_gain,
-+                                        accent.color(),
-+                                    ) {
-+                                        cfg_changed = true;
-+                                    }
-+                                },
-+                            );
-                         });
-+                        ui.add_enabled_ui(
-+                            state.snapshot.config.mic_enabled
-+                                && state.snapshot.config.mic_auto_gain,
-+                            |ui| {
-+                                if target_level_row(
-+                                    ui,
-+                                    "mic_agc_level_slider",
-+                                    &mut state.snapshot.config.mic_agc_level,
-+                                    accent.color(),
-+                                ) {
-+                                    cfg_changed = true;
-+                                }
-+                            },
-+                        );
- 
-                         settings_divider(ui);
- 
-@@ -10468,6 +10500,27 @@ fn settings_row(
-     });
+diff --git a/src/lib.rs b/src/lib.rs
+index 8e66759..0025b84 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -2,7 +2,6 @@ pub mod app_icon;
+ pub mod audio;
+ pub mod capture;
+ pub mod config;
+-pub mod discord_rpc;
+ pub mod enhance;
+ pub mod game_detector;
+ pub mod game_icons;
+diff --git a/src/state.rs b/src/state.rs
+index f6fd012..ef9d9e4 100644
+--- a/src/state.rs
++++ b/src/state.rs
+@@ -134,13 +134,12 @@ pub enum SettingsCategory {
+     Games,
+     Storage,
+     Personalization,
+-    Discord,
+     System,
+     Updates,
  }
  
-+fn target_level_row(ui: &mut Ui, id_salt: &str, vol: &mut u32, accent: Color32) -> bool {
-+    let mut changed = false;
-+    ui.horizontal(|ui| {
-+        ui.add_space(44.0);
-+        ui.label(RichText::new(tr_ui("Target Loudness")).size(11.0).color(TEXT_MUTED));
-+        ui.add_space(8.0);
-+        let slider_w = (ui.available_width() - 48.0).max(120.0);
-+        ui.allocate_ui(Vec2::new(slider_w, 18.0), |ui| {
-+            let mut v = *vol as f32;
-+            if custom_slider(ui, id_salt, &mut v, 0.0, 100.0, accent) {
-+                *vol = v.round() as u32;
-+                changed = true;
-+            }
-+        });
-+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-+            ui.label(RichText::new(format!("{}%", *vol)).size(12.0).color(TEXT_PRIMARY));
-+        });
-+    });
-+    changed
-+}
-+
- fn volume_row(ui: &mut Ui, id_salt: &str, vol: &mut u32, accent: Color32) -> bool {
-     let mut changed = false;
-     ui.horizontal(|ui| {
+ impl SettingsCategory {
+-    pub const ALL: [Self; 10] = [
++    pub const ALL: [Self; 9] = [
+         Self::Capture,
+         Self::Clipping,
+         Self::Audio,
+@@ -148,7 +147,6 @@ impl SettingsCategory {
+         Self::Games,
+         Self::Storage,
+         Self::Personalization,
+-        Self::Discord,
+         Self::System,
+         Self::Updates,
+     ];
+@@ -162,7 +160,6 @@ impl SettingsCategory {
+             Self::Games => "Game Detection",
+             Self::Storage => "Storage",
+             Self::Personalization => "Personalization",
+-            Self::Discord => "Discord Rich Presence",
+             Self::System => "System & Startup",
+             Self::Updates => "Updates",
+         }
+diff --git a/src/ui.rs b/src/ui.rs
+index 6772a1a..b70dbcf 100644
+--- a/src/ui.rs
++++ b/src/ui.rs
+@@ -3761,7 +3761,6 @@ fn render_settings(
+                         SettingsCategory::Games => UiIcon::Grid,
+                         SettingsCategory::Storage => UiIcon::Folder,
+                         SettingsCategory::Personalization => UiIcon::Palette,
+-                        SettingsCategory::Discord => UiIcon::Codec,
+                         SettingsCategory::System => UiIcon::Gear,
+                         SettingsCategory::Updates => UiIcon::Bell,
+                     };
+@@ -4533,34 +4532,6 @@ fn render_settings(
+                     ui.add_space(18.0);
+                 }
+ 
+-                if show_cat(
+-                    SettingsCategory::Discord,
+-                    "discord rich presence activity status profile",
+-                ) {
+-                    settings_section_header(ui, tr_ui("Discord Rich Presence"), None);
+-                    settings_card(ui, |ui| {
+-                        settings_row(
+-                            ui,
+-                            UiIcon::Codec,
+-                            Color32::from_rgb(88, 101, 242),
+-                            "Show Activity on Discord",
+-                            "Displays active game and Instant Replay status on your Discord profile",
+-                            |ui| {
+-                                if toggle_switch(
+-                                    ui,
+-                                    "discord_rpc_switch",
+-                                    &mut state.snapshot.config.discord_rich_presence,
+-                                    accent.color(),
+-                                ) {
+-                                    cfg_changed = true;
+-                                }
+-                            },
+-                        );
+-                    });
+-
+-                    ui.add_space(18.0);
+-                }
+-
+                 if show_cat(
+                     SettingsCategory::Games,
+                     "game detection custom ignored exe executable",
 diff --git a/src/voice_trigger.rs b/src/voice_trigger.rs
 index 533fb7c..db32885 100644
 --- a/src/voice_trigger.rs
