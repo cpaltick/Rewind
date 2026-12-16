@@ -1,5 +1,5 @@
 diff --git a/src/audio.rs b/src/audio.rs
-index 533a8e8..8f39f9a 100644
+index 533a8e8..a7b77f5 100644
 --- a/src/audio.rs
 +++ b/src/audio.rs
 @@ -491,6 +491,7 @@ pub struct WasapiTrackStream {
@@ -108,7 +108,7 @@ index 533a8e8..8f39f9a 100644
              let slice = &mut self.scratch_pcm[start_len..];
              let mut peak_l = 0_i32;
              let mut peak_r = 0_i32;
-@@ -1131,6 +1161,187 @@ impl WasapiTrackStream {
+@@ -1131,6 +1161,197 @@ impl WasapiTrackStream {
      }
  }
  
@@ -130,16 +130,17 @@ index 533a8e8..8f39f9a 100644
 +const AGC_MAX_FLOOR: f32 = 0.006;
 +/// Most added noise RMS (-44 dBFS): caps the gain in a noisy room.
 +const AGC_NOISE_CEIL: f32 = 0.006;
-+/// Frames the gain is held after sound stops before it eases back to 1.0 (0.5 s).
-+const AGC_HOLD_FRAMES: u32 = 24_000;
++/// Frames the gain is held after sound stops before it eases back to 1.0 (0.62 s).
++const AGC_HOLD_FRAMES: u32 = 30_000;
 +/// Peak level the limiter holds the signal under (-1 dBFS).
 +const AGC_LIMIT_LEVEL: f32 = 0.891;
 +
 +// One-pole smoothing coefficients for 48 kHz frames.
-+const AGC_RMS_SMOOTH: f32 = 0.0014; // ~15 ms, steady RMS of the input
++const AGC_RMS_SMOOTH: f32 = 0.0014; // ~15 ms, level falls slowly after sound stops
++const AGC_RMS_ATTACK: f32 = 0.006; // ~3.5 ms, level rises fast at the start of a word
 +const AGC_GAIN_ATTACK: f32 = 0.00035; // ~60 ms, gain eases down on loud sounds
-+const AGC_GAIN_RELEASE: f32 = 0.00023; // ~90 ms, boost comes back up
-+const AGC_SILENCE_DECAY: f32 = 0.00006; // ~350 ms, gain settles to 1.0 after a pause
++const AGC_GAIN_BOOST: f32 = 0.0035; // ~6 ms, boost comes up fast at the start of a word
++const AGC_SILENCE_DECAY: f32 = 0.00004; // ~520 ms, gain settles to 1.0 after a pause
 +const AGC_LIMIT_ATTACK: f32 = 0.005; // ~5 ms, limiter eases into a loud peak
 +const AGC_LIMIT_RELEASE: f32 = 0.0002; // ~100 ms, limiter lets go
 +const AGC_NOISE_DOWN: f32 = 0.002; // ~10 ms, noise floor follows a quieter room down
@@ -152,8 +153,10 @@ index 533a8e8..8f39f9a 100644
 +/// toward a target level set by the user. A gentle high-pass first removes
 +/// rumble and handling noise, so the boost is spent on the voice. The AGC
 +/// learns the room noise from quiet moments: the floor follows the room, and
-+/// the top gain is capped so the hiss is never amplified past -44 dBFS. In
-+/// short pauses the gain is held, then it eases back to 1.0 in a long pause. A
++/// the top gain is capped so the hiss is never amplified past -44 dBFS. The
++/// level and the boost rise fast when a word starts, so the first syllable is
++/// not lost, and the boost eases down slowly on loud sound. In short pauses
++/// the gain is held, then it eases back to 1.0 in a long pause. A
 +/// smooth peak limiter with a soft knee keeps the boosted signal under
 +/// -1 dBFS. The level is measured before the volume slider is applied, so the
 +/// slider still scales the result it says it does. Only
@@ -218,9 +221,16 @@ index 533a8e8..8f39f9a 100644
 +            self.hp_out_l = hp_l;
 +            self.hp_out_r = hp_r;
 +
-+            // Mean-square of the input over a short window.
++            // Mean-square of the input over a short window. It rises fast so
++            // the first syllable of a sentence is seen at once, and falls
++            // slowly so the boost stays steady between words.
 +            let level = (hp_l * hp_l + hp_r * hp_r) * 0.5;
-+            self.rms += (level - self.rms) * AGC_RMS_SMOOTH;
++            let rms_coef = if level > self.rms {
++                AGC_RMS_ATTACK
++            } else {
++                AGC_RMS_SMOOTH
++            };
++            self.rms += (level - self.rms) * rms_coef;
 +            let rms = self.rms.sqrt();
 +
 +            // Learn the room noise: follow quiet moments down fast and only let
@@ -239,7 +249,7 @@ index 533a8e8..8f39f9a 100644
 +                let gain_coef = if target < self.gain {
 +                    AGC_GAIN_ATTACK
 +                } else {
-+                    AGC_GAIN_RELEASE
++                    AGC_GAIN_BOOST
 +                };
 +                self.gain += (target - self.gain) * gain_coef;
 +                self.quiet_frames = 0;
@@ -296,7 +306,7 @@ index 533a8e8..8f39f9a 100644
  fn read_sample_norm(bytes: &[u8], bits: u16, is_float: bool) -> f32 {
      if is_float && bits == 32 && bytes.len() >= 4 {
          let v = f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
-@@ -1666,7 +1877,7 @@ impl AudioCaptureManager {
+@@ -1666,7 +1887,7 @@ impl AudioCaptureManager {
      ) {
          if muted {
              for s in streams.iter_mut() {
@@ -305,7 +315,7 @@ index 533a8e8..8f39f9a 100644
                  s.pending_pcm.clear();
              }
              *qpc_cursor = 0;
-@@ -1677,13 +1888,13 @@ impl AudioCaptureManager {
+@@ -1677,13 +1898,13 @@ impl AudioCaptureManager {
          }
          if streams.len() == 1 {
              streams[0].pending_pcm.clear();
@@ -321,7 +331,7 @@ index 533a8e8..8f39f9a 100644
              if n > 0 {
                  s.pending_pcm.extend_from_slice(&s.scratch_pcm[..n]);
                  if s.pending_pcm.len() > 38_400 {
-@@ -1818,7 +2029,11 @@ impl AudioCaptureManager {
+@@ -1818,7 +2039,11 @@ impl AudioCaptureManager {
              );
          }
          if let Some(ma) = &mut self.mic_stream {
