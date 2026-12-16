@@ -335,18 +335,36 @@ index 533a8e8..8f39f9a 100644
                  self.mic_qpc = 0;
              } else {
 diff --git a/src/bin/rewind_daemon.rs b/src/bin/rewind_daemon.rs
-index 07ab24b..1258fc1 100644
+index 07ab24b..24a9e07 100644
 --- a/src/bin/rewind_daemon.rs
 +++ b/src/bin/rewind_daemon.rs
-@@ -7,7 +7,6 @@ use std::sync::{Arc, Mutex, OnceLock};
+@@ -7,8 +7,6 @@ use std::sync::{Arc, Mutex, OnceLock};
  use std::thread;
  use std::time::{Duration, Instant};
  
 -use rewind::discord_rpc::{build_activity_strings, DiscordRpcClient};
- 
+-
  use windows::core::PCWSTR;
  use windows::Win32::Foundation::{
-@@ -2851,11 +2850,6 @@ fn main() {
+     CloseHandle, ERROR_ALREADY_EXISTS, HANDLE, HWND, LPARAM, LRESULT, POINT, WPARAM,
+@@ -672,10 +670,14 @@ fn save_clip_immediate(core: &Arc<Mutex<DaemonCore>>, play_feedback: bool) -> Re
+         for _ in 0..45 {
+             live_pkts.extend(temp_pipe.capture_and_encode_frame());
+             if let Some(ga) = &mut temp_ga {
+-                live_pkts.extend(ga.drain_packets(cfg.game_audio_volume, false));
++                live_pkts.extend(ga.drain_packets(cfg.game_audio_volume, false, None));
+             }
+             if let Some(ma) = &mut temp_ma {
+-                live_pkts.extend(ma.drain_packets(cfg.mic_volume, !cfg.mic_enabled));
++                live_pkts.extend(ma.drain_packets(
++                    cfg.mic_volume,
++                    !cfg.mic_enabled,
++                    cfg.mic_auto_gain.then_some(cfg.mic_agc_level),
++                ));
+             }
+             thread::sleep(Duration::from_millis(25));
+         }
+@@ -2851,11 +2853,6 @@ fn main() {
          });
      });
  
@@ -358,7 +376,7 @@ index 07ab24b..1258fc1 100644
  
      unsafe {
          let hinst = GetModuleHandleW(None).unwrap_or_default();
-@@ -2943,7 +2937,6 @@ fn main() {
+@@ -2943,7 +2940,6 @@ fn main() {
          }
      }
      let _ = ipc_thread.join();
@@ -366,7 +384,7 @@ index 07ab24b..1258fc1 100644
      let _ = prune_thread.join();
      let pending: Vec<thread::JoinHandle<()>> = core
          .lock()
-@@ -2964,114 +2957,3 @@ fn main() {
+@@ -2964,114 +2960,3 @@ fn main() {
          let _ = CloseHandle(mutex_handle);
      }
  }
@@ -849,7 +867,7 @@ index f6fd012..ef9d9e4 100644
              Self::Updates => "Updates",
          }
 diff --git a/src/ui.rs b/src/ui.rs
-index 6772a1a..b70dbcf 100644
+index 6772a1a..935e831 100644
 --- a/src/ui.rs
 +++ b/src/ui.rs
 @@ -3761,7 +3761,6 @@ fn render_settings(
@@ -895,6 +913,74 @@ index 6772a1a..b70dbcf 100644
                  if show_cat(
                      SettingsCategory::Games,
                      "game detection custom ignored exe executable",
+@@ -4775,7 +4746,39 @@ fn render_settings(
+                             ) {
+                                 cfg_changed = true;
+                             }
++                            ui.add_space(4.0);
++                            settings_row(
++                                ui,
++                                UiIcon::Mic,
++                                TEXT_MUTED,
++                                "Automatic Mic Gain",
++                                "Boosts quiet microphones to your target level and limits peaks (max +34 dB)",
++                                |ui| {
++                                    if toggle_switch(
++                                        ui,
++                                        "mic_agc_switch",
++                                        &mut state.snapshot.config.mic_auto_gain,
++                                        accent.color(),
++                                    ) {
++                                        cfg_changed = true;
++                                    }
++                                },
++                            );
+                         });
++                        ui.add_enabled_ui(
++                            state.snapshot.config.mic_enabled
++                                && state.snapshot.config.mic_auto_gain,
++                            |ui| {
++                                if target_level_row(
++                                    ui,
++                                    "mic_agc_level_slider",
++                                    &mut state.snapshot.config.mic_agc_level,
++                                    accent.color(),
++                                ) {
++                                    cfg_changed = true;
++                                }
++                            },
++                        );
+ 
+                         settings_divider(ui);
+ 
+@@ -10468,6 +10471,27 @@ fn settings_row(
+     });
+ }
+ 
++fn target_level_row(ui: &mut Ui, id_salt: &str, vol: &mut u32, accent: Color32) -> bool {
++    let mut changed = false;
++    ui.horizontal(|ui| {
++        ui.add_space(44.0);
++        ui.label(RichText::new(tr_ui("Target Loudness")).size(11.0).color(TEXT_MUTED));
++        ui.add_space(8.0);
++        let slider_w = (ui.available_width() - 48.0).max(120.0);
++        ui.allocate_ui(Vec2::new(slider_w, 18.0), |ui| {
++            let mut v = *vol as f32;
++            if custom_slider(ui, id_salt, &mut v, 0.0, 100.0, accent) {
++                *vol = v.round() as u32;
++                changed = true;
++            }
++        });
++        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
++            ui.label(RichText::new(format!("{}%", *vol)).size(12.0).color(TEXT_PRIMARY));
++        });
++    });
++    changed
++}
++
+ fn volume_row(ui: &mut Ui, id_salt: &str, vol: &mut u32, accent: Color32) -> bool {
+     let mut changed = false;
+     ui.horizontal(|ui| {
 diff --git a/src/voice_trigger.rs b/src/voice_trigger.rs
 index 533fb7c..db32885 100644
 --- a/src/voice_trigger.rs
