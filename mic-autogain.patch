@@ -1,5 +1,5 @@
 diff --git a/src/audio.rs b/src/audio.rs
-index 533a8e8..a7b77f5 100644
+index 533a8e8..f595f49 100644
 --- a/src/audio.rs
 +++ b/src/audio.rs
 @@ -491,6 +491,7 @@ pub struct WasapiTrackStream {
@@ -130,8 +130,8 @@ index 533a8e8..a7b77f5 100644
 +const AGC_MAX_FLOOR: f32 = 0.006;
 +/// Most added noise RMS (-44 dBFS): caps the gain in a noisy room.
 +const AGC_NOISE_CEIL: f32 = 0.006;
-+/// Frames the gain is held after sound stops before it eases back to 1.0 (0.62 s).
-+const AGC_HOLD_FRAMES: u32 = 30_000;
++/// Frames the gain is held after sound stops before it eases back to 1.0 (0.15 s).
++const AGC_HOLD_FRAMES: u32 = 7_200; // ~150 ms, short gaps between words keep the boost
 +/// Peak level the limiter holds the signal under (-1 dBFS).
 +const AGC_LIMIT_LEVEL: f32 = 0.891;
 +
@@ -140,7 +140,7 @@ index 533a8e8..a7b77f5 100644
 +const AGC_RMS_ATTACK: f32 = 0.006; // ~3.5 ms, level rises fast at the start of a word
 +const AGC_GAIN_ATTACK: f32 = 0.00035; // ~60 ms, gain eases down on loud sounds
 +const AGC_GAIN_BOOST: f32 = 0.0035; // ~6 ms, boost comes up fast at the start of a word
-+const AGC_SILENCE_DECAY: f32 = 0.00004; // ~520 ms, gain settles to 1.0 after a pause
++const AGC_SILENCE_DECAY: f32 = 0.0008; // ~26 ms, gain settles to 1.0 fast after a pause
 +const AGC_LIMIT_ATTACK: f32 = 0.005; // ~5 ms, limiter eases into a loud peak
 +const AGC_LIMIT_RELEASE: f32 = 0.0002; // ~100 ms, limiter lets go
 +const AGC_NOISE_DOWN: f32 = 0.002; // ~10 ms, noise floor follows a quieter room down
