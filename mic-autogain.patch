@@ -510,7 +510,7 @@ index 07ab24b..24a9e07 100644
 -    client.disconnect();
 -}
 diff --git a/src/config.rs b/src/config.rs
-index 0fc9dc6..502b9c9 100644
+index 0fc9dc6..0a9bbeb 100644
 --- a/src/config.rs
 +++ b/src/config.rs
 @@ -435,6 +435,10 @@ pub struct AppConfig {
@@ -524,7 +524,33 @@ index 0fc9dc6..502b9c9 100644
      #[serde(default)]
      pub clip_editor_enabled: bool,
      #[serde(alias = "multi_track_audio")]
-@@ -577,6 +581,8 @@ impl Default for AppConfig {
+@@ -537,23 +541,16 @@ pub struct AppConfig {
+ #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+ pub enum AppLanguage {
+     #[default]
++    #[serde(alias = "Deutsch", alias = "Greek")]
+     English,
+-    Deutsch,
+-    Greek,
+ }
+ 
+ impl AppLanguage {
+-    pub const ALL: [AppLanguage; 3] = [
+-        AppLanguage::English,
+-        AppLanguage::Deutsch,
+-        AppLanguage::Greek,
+-    ];
++    pub const ALL: [AppLanguage; 1] = [AppLanguage::English];
+ 
+     pub fn label(self) -> &'static str {
+         match self {
+             AppLanguage::English => "English",
+-            AppLanguage::Deutsch => "Deutsch",
+-            AppLanguage::Greek => "Ελληνικά",
+         }
+     }
+ }
+@@ -577,6 +574,8 @@ impl Default for AppConfig {
              mic_device: "Default Input Device".to_owned(),
              mic_enabled: true,
              mic_volume: 85,
@@ -533,7 +559,7 @@ index 0fc9dc6..502b9c9 100644
              clip_editor_enabled: false,
              separate_audio_tracks: false,
              audio_tracks_v2_migrated: true,
-@@ -670,6 +676,14 @@ fn default_voice_audio_volume() -> u32 {
+@@ -670,6 +669,14 @@ fn default_voice_audio_volume() -> u32 {
      100
  }
  
@@ -808,27 +834,689 @@ index 5a5130b..0000000
 -    Some((op, val))
 -}
 diff --git a/src/i18n.rs b/src/i18n.rs
-index b77b9b9..dbbc31a 100644
+index b77b9b9..8b9e3bb 100644
 --- a/src/i18n.rs
 +++ b/src/i18n.rs
-@@ -109,6 +109,8 @@ fn tr_de(en: &str) -> Option<&'static str> {
-         "Lightweight GPU CAS sharpening on recorded frames (~0.1 ms)" => "Leichtes GPU-CAS-Schärfen auf aufgenommenen Frames (~0,1 ms)",
-         "Microphone Device" => "Mikrofon-Gerät",
-         "Input microphone recorded on independent track" => "Mikrofon auf separater Audiospur aufnehmen",
-+        "Automatic Mic Gain" => "Automatische Mikrofon-Verstärkung",
-+        "Boosts quiet microphones to your target level and limits peaks (max +34 dB)" => "Verstärkt leise Mikrofone Richtung -18 dBFS und begrenzt Spitzen (max. +34 dB)",
-         "Voice / Comms Track" => "Sprach- / Comms-Spur",
-         "Running apps" => "Laufende Apps",
-         "No running apps found" => "Keine laufenden Apps gefunden",
-@@ -445,6 +447,8 @@ fn tr_el(en: &str) -> Option<&'static str> {
-         "Lightweight GPU CAS sharpening on recorded frames (~0.1 ms)" => "Ελαφριά όξυνση GPU CAS στα καρέ (~0.1 ms)",
-         "Microphone Device" => "Συσκευή μικροφώνου",
-         "Input microphone recorded on independent track" => "Εγγραφή μικροφώνου σε ξεχωριστό κανάλι",
-+        "Automatic Mic Gain" => "Αυτόματο κέρδος μικροφώνου",
-+        "Boosts quiet microphones to your target level and limits peaks (max +34 dB)" => "Ενισχύει τα αθόρυβα μικρόφωνα προς -18 dBFS και περιορίζει τις κορυφές (έως +34 dB)",
-         "Voice / Comms Track" => "Κανάλι Φωνής / Comms",
-         "Running apps" => "Ενεργές εφαρμογές",
-         "No running apps found" => "Δεν βρέθηκαν ενεργές εφαρμογές",
+@@ -7,679 +7,5 @@ pub fn tr(lang: AppLanguage, en: &'static str) -> &'static str {
+ pub fn tr_dyn(lang: AppLanguage, en: &str) -> &str {
+     match lang {
+         AppLanguage::English => en,
+-        AppLanguage::Deutsch => tr_de(en).unwrap_or(en),
+-        AppLanguage::Greek => tr_el(en).unwrap_or(en),
+     }
+ }
+-
+-fn tr_de(en: &str) -> Option<&'static str> {
+-    Some(match en {
+-        "Home" => "Start",
+-        "All Clips" => "Alle Clips",
+-        "Favorites" => "Favoriten",
+-        "Folders" => "Ordner",
+-        "Settings" => "Einstellungen",
+-        "Your Games" => "Deine Spiele",
+-        "No clips yet" => "Noch keine Clips",
+-        "Replay On" => "Replay Ein",
+-        "Replay Off" => "Replay Aus",
+-        "Ready" => "Bereit",
+-        "Paused" => "Pausiert",
+-        "Desktop" => "Desktop",
+-        "Start Your Game To Record" => "Spiel starten für Aufnahme",
+-        "Restarting Daemon..." => "Dienst startet neu...",
+-        "Auto (Active Game)" => "Auto (Aktives Spiel)",
+-        "Desktop (DXGI / WGC)" => "Desktop (DXGI / WGC)",
+-        "Capture primary monitor" => "Hauptmonitor aufnehmen",
+-        "Auto-Switch to Game" => "Automatisch zu Spiel wechseln",
+-        "Clip" => "Clip",
+-        "Rec" => "Aufn.",
+-        "Stop" => "Stopp",
+-        "clip" => "Clip",
+-        "clips" => "Clips",
+-        "stored" => "gespeichert",
+-        "Search clips or games..." => "Clips oder Spiele suchen...",
+-        "Find a setting" => "Einstellung suchen",
+-        "Newest" => "Neueste",
+-        "Oldest" => "Älteste",
+-        "Quick Trim" => "Schnellschnitt",
+-        "Edit" => "Bearbeiten",
+-        "Favorite" => "Favorit",
+-        "Favorited" => "Favorisiert",
+-        "Unfavorite" => "Entfavorisieren",
+-        "Copy Video" => "Video kopieren",
+-        "Discord 20MB" => "Discord 20MB",
+-        "Export preset" => "Export-Vorlage",
+-        "Discord <20 MB" => "Discord <20 MB",
+-        "Custom size cap" => "Eigene Größenbegrenzung",
+-        "H.264 compatibility" => "H.264-Kompatibilität",
+-        "Original quality" => "Originalqualität",
+-        "Lossless remux, no re-encode" => "Verlustfreies Remux, keine Neukodierung",
+-        "the encoder automatically fits the clip under the size cap" => "der Encoder passt den Clip automatisch unter die Größenbegrenzung an",
+-        "Exports are saved to %APPDATA%\\Rewind\\exports and copied to the clipboard." => "Exporte werden unter %APPDATA%\\Rewind\\exports gespeichert und in die Zwischenablage kopiert.",
+-        "Runs the last used export preset" => "Führt die zuletzt verwendete Export-Vorlage aus",
+-        "Encoding..." => "Kodierung...",
+-        "MP4 clips only" => "Nur MP4-Clips",
+-        "Export" => "Export",
+-        "Longer clips export at reduced quality:" => "Längere Clips werden in reduzierter Qualität exportiert:",
+-        "Previous clip" => "Vorheriges Video",
+-        "Next clip" => "Nächstes Video",
+-        "Delete" => "Löschen",
+-        "Cancel" => "Abbrechen",
+-        "Save" => "Speichern",
+-        "Split" => "Teilen",
+-        "Delete Segment" => "Segment löschen",
+-        "Mute Segment" => "Segment stummschalten",
+-        "Export to Folder" => "In Ordner exportieren",
+-        "Clear" => "Leeren",
+-        "None" => "Keine",
+-        "Capture & Quality" => "Aufnahme & Qualität",
+-        "Clipping" => "Clips",
+-        "Audio" => "Audio",
+-        "Hotkeys" => "Tastenkürzel",
+-        "Games" => "Spiele",
+-        "Storage" => "Speicher",
+-        "Personalization" => "Personalisierung",
+-        "Discord" => "Discord",
+-        "System & Startup" => "System & Start",
+-        "Updates" => "Updates",
+-        "Language" => "Sprache",
+-        "Choose display language for Rewind" => "Anzeigesprache für Rewind wählen",
+-        "Start with Windows" => "Mit Windows starten",
+-        "Launch Rewind capture daemon automatically when Windows starts" => "Rewind-Dienst beim Windows-Start automatisch starten",
+-        "Close UI on Game Launch" => "UI beim Spielstart schließen",
+-        "Automatically close the Rewind window when a game starts and reopen it after you exit the game" => "Rewind-Fenster beim Spielstart schließen und danach wieder öffnen",
+-        "Welcome & Quick Tour" => "Willkommen & Tour",
+-        "Replay the first-run setup questions and interactive feature tour" => "Einrichtung und interaktive Einführung erneut starten",
+-        "Replay Tour" => "Tour starten",
+-        "Post-Clip Tail" => "Clip-Nachlauf",
+-        "Instant Replay" => "Sofort-Replay",
+-        "Clip Editor" => "Clip-Editor",
+-        "Show Edit mode in the clip player (split clips, cut segments, mute audio tracks)" => "Bearbeitungsmodus im Player anzeigen (Teilen, Schneiden, Spuren stummschalten)",
+-        "Voice Clip Trigger (\"Rewind, clip that\")" => "Sprachauslöser (\"Rewind, clip das\")",
+-        "Resolution & Frame Rate" => "Auflösung & Bildrate",
+-        "Synced live with the top bar quality selector" => "Live mit der Qualitätsauswahl oben synchronisiert",
+-        "Video Codec & Container" => "Videocodec & Container",
+-        "Zero-copy D3D11 hardware MFT encoding with 1–2s IDR GOP" => "Zero-Copy D3D11-Hardware-Encoding mit 1–2s IDR-GOP",
+-        "Hardware Encoder & Rate Control" => "Hardware-Encoder & Bitrate",
+-        "CQP (~18–20) keeps fast motion sharp and static frames small" => "CQP (~18–20) hält schnelle Bewegungen scharf und Standbilder klein",
+-        "CQP Quality Target" => "CQP-Qualitätsziel",
+-        "Lower QP means higher visual fidelity (~18–20 recommended)" => "Niedrigerer QP = höhere Bildqualität (~18–20 empfohlen)",
+-        "Capture Sharpening (Experimental)" => "Aufnahme-Schärfe (Experimentell)",
+-        "Lightweight GPU CAS sharpening on recorded frames (~0.1 ms)" => "Leichtes GPU-CAS-Schärfen auf aufgenommenen Frames (~0,1 ms)",
+-        "Microphone Device" => "Mikrofon-Gerät",
+-        "Input microphone recorded on independent track" => "Mikrofon auf separater Audiospur aufnehmen",
+-        "Voice / Comms Track" => "Sprach- / Comms-Spur",
+-        "Running apps" => "Laufende Apps",
+-        "No running apps found" => "Keine laufenden Apps gefunden",
+-        "Active" => "Aktiv",
+-        "In Recognized" => "In Erkannt",
+-        "In Ignored" => "In Ignoriert",
+-        "Isolate Discord or comms app onto Track 3 (excluded from Game Audio)" => "Discord/Comms auf Spur 3 isolieren (aus Spiel-Audio entfernt)",
+-        "Music / Media Track" => "Musik- / Medien-Spur",
+-        "Isolate music or browser onto Track 4 (excluded from Game Audio)" => "Musik/Browser auf Spur 4 isolieren (aus Spiel-Audio entfernt)",
+-        "Audio Diagnostics Log" => "Audio-Diagnoseprotokoll",
+-        "Logs WASAPI endpoints, formats, and packet stats to audio_diag.log" => "Protokolliert WASAPI-Geräte, Formate und Pakete in audio_diag.log",
+-        "Open Audio Log" => "Audio-Log öffnen",
+-        "Save Instant Replay" => "Sofort-Replay speichern",
+-        "Toggle Microphone" => "Mikrofon umschalten",
+-        "Add Bookmark" => "Lesezeichen setzen",
+-        "Toggle Instant Replay" => "Sofort-Replay umschalten",
+-        "Turn instant replay buffer on or off" => "Sofort-Replay-Puffer ein- oder ausschalten",
+-        "Clips Folder" => "Clip-Ordner",
+-        "Auto-Delete Oldest" => "Älteste automatisch löschen",
+-        "Discord Rich Presence" => "Discord Rich Presence",
+-        "Show Activity on Discord" => "Aktivität in Discord anzeigen",
+-        "Displays active game and Instant Replay status on your Discord profile" => "Zeigt aktuelles Spiel und Replay-Status im Discord-Profil",
+-        "Volume" => "Lautstärke",
+-        "Off" => "Aus",
+-        "Light" => "Leicht",
+-        "Medium" => "Mittel",
+-        "Browse" => "Durchsuchen",
+-        "Default System Output" => "Standard-Systemausgabe",
+-        "Default Input Device" => "Standard-Eingabegerät",
+-        "CAPTURE SOURCE" => "AUFNAHMEQUELLE",
+-        "Switch from Desktop on launch" => "Beim Start vom Desktop wechseln",
+-        "RESOLUTION" => "AUFLÖSUNG",
+-        "Native" => "Nativ",
+-        "Matches active screen or game resolution (1:1)" => "Entspricht der aktiven Bildschirm- oder Spielauflösung (1:1)",
+-        "FRAME RATE" => "BILDRATE",
+-        "More Capture Settings" => "Weitere Aufnahmeeinstellungen",
+-        "Recent Events" => "Letzte Ereignisse",
+-        "View Library" => "Bibliothek anzeigen",
+-        "Click a keycap to rebind  •  Esc to disable" => "Taste anklicken zum Ändern  •  Esc zum Deaktivieren",
+-        "Save Clip" => "Clip speichern",
+-        "Snapshot ring buffer to lossless MP4/MKV immediately" => "Ringpuffer sofort als verlustfreies MP4/MKV speichern",
+-        "Mute or unmute microphone recording globally" => "Mikrofonaufnahme global stummschalten oder aktivieren",
+-        "Place a highlight timestamp in active buffer" => "Highlight-Zeitstempel im aktiven Puffer setzen",
+-        "Toggle Recording" => "Aufnahme umschalten",
+-        "Start or stop continuous manual game/screen recording" => "Manuelle Spiel-/Bildschirmaufnahme starten oder stoppen",
+-        "Press key..." => "Taste drücken...",
+-        "Checking GitHub Releases..." => "GitHub-Releases werden geprüft...",
+-        "Check Now" => "Jetzt prüfen",
+-        "Checking..." => "Prüfe...",
+-        "Releases" => "Releases",
+-        "Installed version:" => "Installierte Version:",
+-        "Profile Picture" => "Profilbild",
+-        "Using default user icon" => "Standard-Benutzersymbol wird verwendet",
+-        "Change Picture" => "Bild ändern",
+-        "Reset" => "Zurücksetzen",
+-        "Display Name" => "Anzeigename",
+-        "How would you like to be called?" => "Wie möchtest du genannt werden?",
+-        "Background Picture" => "Hintergrundbild",
+-        "Choose Image..." => "Bild wählen...",
+-        "Background Blur" => "Hintergrundunschärfe",
+-        "Soften custom background image behind cards and navigation" => "Eigenes Hintergrundbild hinter Karten und Navigation weichzeichnen",
+-        "Background Brightness" => "Hintergrundhelligkeit",
+-        "Adjust wallpaper dimming for contrast behind translucent UI" => "Hintergrundabdunkelung für besseren Kontrast anpassen",
+-        "Auto-Adjust Palette from Background" => "Farbpalette automatisch anpassen",
+-        "Automatically theme accent and gradients from your chosen image" => "Akzentfarben automatisch an dein gewähltes Bild anpassen",
+-        "SteamGridDB Game Icons (Optional)" => "SteamGridDB-Spielsymbole (Optional)",
+-        "Fetches real game cover icons for library cards instead of letter badges" => "Lädt echte Spielcover für Bibliothekskarten statt Buchstaben-Badges",
+-        "Paste API key..." => "API-Schlüssel einfügen...",
+-        "Get Key" => "Schlüssel holen",
+-        "Refresh" => "Aktualisieren",
+-        "Import from Another Clipper" => "Aus anderem Clipper importieren",
+-        "Detect Medal, ShadowPlay, OBS, SteelSeries, Outplayed, or Xbox Game Bar clips" => "Erkennt Clips von Medal, ShadowPlay, OBS, SteelSeries, Outplayed oder Xbox Game Bar",
+-        "Scan & Import" => "Scannen & Import",
+-        "Maximum Storage Limit" => "Maximales Speicherlimit",
+-        "Unlimited" => "Unbegrenzt",
+-        "Auto-Delete Oldest Clips" => "Älteste Clips automatisch löschen",
+-        "Automatically free space when reaching quota (Favorites are protected)" => "Gibt bei vollem Speicher automatisch Platz frei (Favoriten sind geschützt)",
+-        "used of" => "belegt von",
+-        "Game Folders" => "Spieleordner",
+-        "Storage Root:" => "Speicherpfad:",
+-        "Edit Profile" => "Profil bearbeiten",
+-        "Manage Storage" => "Speicher verwalten",
+-        "Recorder Settings" => "Aufnahmeeinstellungen",
+-        "Rescan Clips Folder" => "Clip-Ordner neu scannen",
+-        "Click the pen icon or right-click a card to customize covers.\nRecommended: 16:9 (e.g. 640×360 or 1280×720) • PNG, JPG, WebP, BMP, GIF.\nOther sizes like 400×400 are center-cropped cleanly." => "Stiftsymbol anklicken oder Rechtsklick auf eine Karte für eigene Cover.\nEmpfohlen: 16:9 (z. B. 640×360 oder 1280×720) • PNG, JPG, WebP, BMP, GIF.\nAndere Formate wie 400×400 werden sauber zentriert zugeschnitten.",
+-        "Game Audio" => "Spiel-Audio",
+-        "Mic" => "Mikrofon",
+-        "Voice" => "Stimme",
+-        "Music" => "Musik",
+-        "(Muted)" => "(Stumm)",
+-        "Loading audio tracks..." => "Audiospuren werden geladen...",
+-        "Game Detection" => "Spielerkennung",
+-        "Window-only matching — never inspects game processes or memory" => "Nur Fensterabgleich — prüft niemals Spielprozesse oder Speicher",
+-        "Recognized Game Executables" => "Erkannte Spiel-Dateien (.exe)",
+-        "Always treat windows matching these .exe or game names as capturable games" => "Fenster mit diesen .exe- oder Spielnamen immer als Spiel erkennen",
+-        "Game.exe or title..." => "Spiel.exe oder Titel...",
+-        "Add" => "Hinzufügen",
+-        "Browse .exe..." => ".exe wählen...",
+-        "None configured" => "Nichts konfiguriert",
+-        "Ignored Executables & Apps" => "Ignorierte Programme & Apps",
+-        "Exclude false-positive windows (e.g. Yapfast.exe) from Auto game detection" => "Falsch erkannte Fenster (z. B. Yapfast.exe) von der Erkennung ausschließen",
+-        "App.exe (e.g. Yapfast.exe)..." => "App.exe (z. B. Yapfast.exe)...",
+-        "Ignore" => "Ignorieren",
+-        "Open Storage Settings" => "Speichereinstellungen öffnen",
+-        "Launch a game and press" => "Spiel starten und",
+-        "to capture an instant replay." => "drücken, um ein Sofort-Replay aufzunehmen.",
+-        "No game folders yet — saved clips are organized automatically by game." => "Noch keine Spielordner — gespeicherte Clips werden automatisch nach Spiel sortiert.",
+-        "No clips match your current filter" => "Keine Clips passen zum aktuellen Filter",
+-        "Click to rename" => "Zum Umbenennen klicken",
+-        "Delete permanently?" => "Dauerhaft löschen?",
+-        "Upload custom cover (16:9 recommended, e.g. 640×360)" => "Eigenes Cover hochladen (16:9 empfohlen, z. B. 640×360)",
+-        "Set Custom Cover..." => "Eigenes Cover festlegen...",
+-        "Refresh SteamGridDB Cover" => "SteamGridDB-Cover aktualisieren",
+-        "Use SteamGridDB Covers..." => "SteamGridDB-Cover verwenden...",
+-        "Remove Cover (Use Latest Clip)" => "Cover entfernen (neuesten Clip nutzen)",
+-        "Restore SteamGridDB Cover" => "SteamGridDB-Cover wiederherstellen",
+-        "Recommended: 16:9 (640×360 or 1280×720)" => "Empfohlen: 16:9 (640×360 oder 1280×720)",
+-        "Supports PNG, JPG, WebP, BMP, GIF" => "Unterstützt PNG, JPG, WebP, BMP, GIF",
+-        "No captures or daemon events yet." => "Noch keine Aufnahmen oder Dienst-Ereignisse.",
+-        "Unsaved edits" => "Ungespeicherte Änderungen",
+-        "You have unsaved changes to this clip. Continue editing or exit?" => "Ungespeicherte Änderungen an diesem Clip. Weiter bearbeiten oder beenden?",
+-        "Binaries are unsigned and updates are verified by SHA-256 digest only." => "Binärdateien sind unsigniert; Updates werden nur per SHA-256-Prüfsumme verifiziert.",
+-        "Estimated for active game motion. Static desktop scenes compress much smaller under CQP." => "Schätzung für aktive Spielbewegung. Statische Desktop-Szenen komprimieren unter CQP deutlich kleiner.",
+-        "Change profile picture" => "Profilbild ändern",
+-        "Enter your name..." => "Namen eingeben...",
+-        "Optional: paste a free API key from steamgriddb.com/profile/preferences/api to download real game cover icons for Home, Folders, and filter pills. Leave blank for default letter badges." => "Optional: kostenlosen API-Schlüssel von steamgriddb.com/profile/preferences/api einfügen, um echte Spielcover für Start, Ordner und Filter zu laden. Leer lassen für Standard-Badges.",
+-        "Undo" => "Rückgängig",
+-        "High encoder load" => "Hohe Encoder-Last",
+-        "This mode is above your GPU encoder's measured capacity. Recording still runs; steps are taken automatically if frames are dropped." => "Dieser Modus überschreitet die gemessene GPU-Encoder-Kapazität. Aufnahme läuft weiter; bei Frame-Verlusten wird automatisch gegengesteuert.",
+-        "Edit Clip Name" => "Clip-Namen bearbeiten",
+-        "Move files" => "Dateien verschieben",
+-        "Skip" => "Überspringen",
+-        "Skip Setup" => "Setup überspringen",
+-        "Welcome to Rewind" => "Willkommen bei Rewind",
+-        "A clipping software. Set up your profile & preferences:" => "Eine Clip-Software. Richte Profil & Einstellungen ein:",
+-        "Click to choose a profile picture" => "Klicken, um ein Profilbild zu wählen",
+-        "Clip Preferences" => "Clip-Einstellungen",
+-        "You can always adjust these later in Settings." => "Du kannst diese später jederzeit in den Einstellungen ändern.",
+-        "Default Replay Clip Length" => "Standard-Replay-Cliplänge",
+-        "Save Instant Replay Hotkey" => "Hotkey für Sofort-Replay speichern",
+-        "Press anytime in-game to save a clip" => "Jederzeit im Spiel drücken, um einen Clip zu speichern",
+-        "Coming from another clipper?" => "Wechselst du von einem anderen Clipper?",
+-        "We can import your existing clips into Rewind with your permission." => "Wir können deine vorhandenen Clips mit deiner Erlaubnis in Rewind importieren.",
+-        "You're all set" => "Alles bereit",
+-        "Take a 15-second interactive tour to see where Capture, Library, Discord export, and Settings live." => "Starte eine 15-Sekunden-Tour zu Aufnahme, Bibliothek, Discord-Export und Einstellungen.",
+-        "Export separate audio tracks (advanced — most players use the mixed track)" => "Separate Audiospuren exportieren (Erweitert — die meisten Player nutzen den Mix)",
+-        "Rewind Mix + isolated Game, Voice, Music, and Microphone tracks" => "Rewind Mix + isolierte Spiel-, Sprach-, Musik- und Mikrofonspuren",
+-        "Show in folder" => "Im Ordner anzeigen",
+-        "Show folder location" => "Ordnerort anzeigen",
+-        "Couldn't open the folder — the file may have been moved" => "Ordner konnte nicht geöffnet werden — Datei wurde eventuell verschoben",
+-        "Save as Copy" => "Als Kopie speichern",
+-        "Save Trim" => "Schnitt speichern",
+-        "Save & Replace" => "Speichern & Ersetzen",
+-        "Replace the original clip? This cannot be undone." => "Originalclip ersetzen? Dies kann nicht rückgängig gemacht werden.",
+-        "Longest" => "Längste",
+-        "Clip moved to trash" => "Clip in den Papierkorb verschoben",
+-        "Manual recording is active" => "Manuelle Aufnahme aktiv",
+-        "Closing this window keeps Rewind recording in your system tray until you stop it via hotkey or tray menu." => "Beim Schließen dieses Fensters nimmt Rewind im Infobereich weiter auf, bis du über Hotkey oder Tray-Menü stoppst.",
+-        "Rewind is still running" => "Rewind läuft noch",
+-        "Closing this window keeps Rewind running in your system tray so your hotkeys stay active. Open it anytime from the tray icon." => "Beim Schließen bleibt Rewind im Infobereich aktiv, damit deine Hotkeys funktionieren. Öffne es jederzeit über das Tray-Symbol.",
+-        "Don't remind me again" => "Nicht mehr erinnern",
+-        "Okay" => "Okay",
+-        "TOUR" => "TOUR",
+-        "Capture & Instant Replay" => "Aufnahme & Sofort-Replay",
+-        "Choose your capture source, replay length, and toggle Instant Replay on or off anytime." => "Wähle deine Aufnahmequelle, Replay-Länge und schalte Sofort-Replay jederzeit ein oder aus.",
+-        "Games & Clip Library" => "Spiele & Clip-Bibliothek",
+-        "Browse your games on Home, filter All Clips or Favorites, and right-click any clip for quick actions." => "Durchstöbere Spiele auf Start, filtere Alle Clips oder Favoriten und nutze Rechtsklick für Schnellaktionen.",
+-        "Clip Editor & Exports" => "Clip-Editor & Exporte",
+-        "Click any clip to trim frame-by-frame or choose an export preset; longer clips export at reduced quality." => "Klicke einen Clip an, um bildgenau zu schneiden oder eine Export-Vorlage zu wählen; längere Clips werden in reduzierter Qualität exportiert.",
+-        "Settings & Customization" => "Einstellungen & Anpassung",
+-        "Configure hotkeys, 120fps quality, custom games, or replay this tour whenever you want." => "Konfiguriere Hotkeys, 120fps-Qualität, eigene Spiele oder starte diese Tour jederzeit erneut.",
+-        "Next" => "Weiter",
+-        "Get Started" => "Los geht's",
+-        "Back" => "Zurück",
+-        "Continue" => "Weiter",
+-        "Start Quick Tour" => "Kurze Tour starten",
+-        "Skip Tour" => "Tour überspringen",
+-        "Start Rewind with Windows" => "Rewind mit Windows starten",
+-        "Keeps instant replay ready automatically when you turn on your PC." => "Hält Sofort-Replay automatisch bereit, sobald du deinen PC einschaltest.",
+-        "Hide UI when a game launches" => "UI beim Spielstart ausblenden",
+-        "Closes this window while you play and reopens it when you exit." => "Schließt dieses Fenster beim Spielen und öffnet es beim Beenden wieder.",
+-        "30 seconds" => "30 Sekunden",
+-        "1 minute" => "1 Minute",
+-        "2 minutes" => "2 Minuten",
+-        "Press any key..." => "Taste drücken...",
+-        "Mic On" => "Mikro Ein",
+-        "Mic Muted" => "Mikro Stumm",
+-        "Microphone recording enabled globally (click to mute)" => "Mikrofonaufnahme global aktiv (Klick zum Stummschalten)",
+-        "Microphone recording muted globally (click to unmute)" => "Mikrofonaufnahme global stumm (Klick zum Aktivieren)",
+-        "Stop manual recording and save to library" => "Manuelle Aufnahme stoppen und speichern",
+-        "Start manual recording (game or screen)" => "Manuelle Aufnahme starten (Spiel oder Bildschirm)",
+-        "Ready to clip!" => "Bereit zum Clippen!",
+-        "Open any game" => "Spiel starten",
+-        "Press" => "Drücke",
+-        "Click a clip to trim or share to Discord" => "Clip anklicken zum Schneiden oder für Discord",
+-        "Save Test Clip" => "Test-Clip speichern",
+-        "Saves a quick clip right now so you can test video and audio" => "Speichert sofort einen kurzen Clip zum Testen von Video & Audio",
+-        "No account needed. Check your setup below — takes 10 seconds." => "Kein Konto nötig. Prüfe dein Setup unten — dauert 10 Sekunden.",
+-        "Start Clipping" => "Loslegen",
+-        "Never miss the clip." => "Verpasse keinen Clip.",
+-        "Zero bloat. Zero accounts. Hit" => "Kein Bloat. Kein Konto. Drücke",
+-        "when something crazy happens." => "sobald was Krasses passiert.",
+-        "Make it yours." => "Mach es zu deinem.",
+-        "Drop in a wallpaper, match your accent, or keep it stealth dark." => "Wähle ein Hintergrundbild, passe die Akzentfarbe an oder bleib schlicht dunkel.",
+-        "No background image" => "Kein Hintergrundbild",
+-        "Auto-Adjust Palette" => "Palette automatisch anpassen",
+-        "Pulls your accent color straight from your wallpaper." => "Zieht deine Akzentfarbe direkt aus deinem Hintergrundbild.",
+-        "Pick a background above to unlock auto palette." => "Wähle oben ein Bild, um die Auto-Palette zu nutzen.",
+-        "Accent Color" => "Akzentfarbe",
+-        "Auto from wallpaper" => "Automatisch vom Bild",
+-        "Blur" => "Weichzeichner",
+-        "Brightness" => "Helligkeit",
+-        "Clip Length" => "Cliplänge",
+-        "Frame Rate" => "Bildrate",
+-        "Resolution" => "Auflösung",
+-        "Toggle Mic" => "Mikrofon",
+-        "Capture Preset" => "Aufnahme-Preset",
+-        "Lite" => "Leicht",
+-        "Balanced" => "Ausgewogen",
+-        "High" => "Hoch",
+-        "Max" => "Maximal",
+-        "Your shortcuts, your way." => "Deine Shortcuts, dein Stil.",
+-        "Pick a preset or click any keycap to rebind. Press Esc to disable." => "Wähle ein Preset oder klicke eine Taste zum Belegen. Esc zum Deaktivieren.",
+-        "Rewind Default" => "Rewind Standard",
+-        "Save instant replay immediately" => "Sofort-Wiederholung direkt speichern",
+-        "Mute or unmute mic globally" => "Mikrofon global stummschalten",
+-        "Mark a highlight in the active buffer" => "Highlight im aktiven Puffer markieren",
+-        "Start or stop manual recording" => "Manuelle Aufnahme starten oder stoppen",
+-        "READY" => "BEREIT",
+-        "Click to switch microphone" => "Klicken zum Mikrofonwechsel",
+-        "No external clippers detected" => "Keine anderen Clipper gefunden",
+-        "Checked Medal, ShadowPlay, OBS, SteelSeries, Outplayed, and Game Bar" => "Geprüft: Medal, ShadowPlay, OBS, SteelSeries, Outplayed & Game Bar",
+-        "Hide" => "Ausblenden",
+-        "Preview" => "Vorschau",
+-        "Capturing Desktop..." => "Nehme Desktop auf...",
+-        _ => return None,
+-    })
+-}
+-
+-fn tr_el(en: &str) -> Option<&'static str> {
+-    Some(match en {
+-        "Home" => "Αρχική",
+-        "All Clips" => "Όλα τα κλιπ",
+-        "Favorites" => "Αγαπημένα",
+-        "Folders" => "Φάκελοι",
+-        "Settings" => "Ρυθμίσεις",
+-        "Your Games" => "Τα παιχνίδια σου",
+-        "No clips yet" => "Δεν υπάρχουν κλιπ",
+-        "Replay On" => "Replay Ενεργό",
+-        "Replay Off" => "Replay Ανενεργό",
+-        "Ready" => "Έτοιμο",
+-        "Paused" => "Παύση",
+-        "Desktop" => "Επιφάνεια εργασίας",
+-        "Start Your Game To Record" => "Άνοιξε ένα παιχνίδι για εγγραφή",
+-        "Restarting Daemon..." => "Επανεκκίνηση υπηρεσίας...",
+-        "Auto (Active Game)" => "Αυτόματο (Ενεργό παιχνίδι)",
+-        "Desktop (DXGI / WGC)" => "Επιφάνεια εργασίας (DXGI / WGC)",
+-        "Capture primary monitor" => "Εγγραφή κύριας οθόνης",
+-        "Auto-Switch to Game" => "Αυτόματη αλλαγή σε παιχνίδι",
+-        "Clip" => "Κλιπ",
+-        "Rec" => "Εγγρ.",
+-        "Stop" => "Στοπ",
+-        "clip" => "κλιπ",
+-        "clips" => "κλιπ",
+-        "stored" => "αποθηκευμένα",
+-        "Search clips or games..." => "Αναζήτηση κλιπ ή παιχνιδιών...",
+-        "Find a setting" => "Εύρεση ρύθμισης",
+-        "Newest" => "Νεότερα",
+-        "Oldest" => "Παλαιότερα",
+-        "Quick Trim" => "Γρήγορη περικοπή",
+-        "Edit" => "Επεξεργασία",
+-        "Favorite" => "Αγαπημένο",
+-        "Favorited" => "Στα αγαπημένα",
+-        "Unfavorite" => "Αφαίρεση",
+-        "Copy Video" => "Αντιγραφή βίντεο",
+-        "Discord 20MB" => "Discord 20MB",
+-        "Export preset" => "Προεπιλογή εξαγωγής",
+-        "Discord <20 MB" => "Discord <20 MB",
+-        "Custom size cap" => "Προσαρμοσμένο όριο μεγέθους",
+-        "H.264 compatibility" => "Συμβατότητα H.264",
+-        "Original quality" => "Αρχική ποιότητα",
+-        "Lossless remux, no re-encode" => "Χωρίς απώλειες, χωρίς επανεκκωδικοποίηση",
+-        "the encoder automatically fits the clip under the size cap" => "ο κωδικοποιητής προσαρμόζει αυτόματα το κλιπ κάτω από το όριο μεγέθους",
+-        "Exports are saved to %APPDATA%\\Rewind\\exports and copied to the clipboard." => "Οι εξαγωγές αποθηκεύονται στο %APPDATA%\\Rewind\\exports και αντιγράφονται στο πρόχειρο.",
+-        "Runs the last used export preset" => "Εκτελεί την τελευταία προεπιλογή εξαγωγής",
+-        "Encoding..." => "Κωδικοποίηση...",
+-        "MP4 clips only" => "Μόνο κλιπ MP4",
+-        "Export" => "Εξαγωγή",
+-        "Longer clips export at reduced quality:" => "Τα μεγαλύτερα κλιπ εξάγονται σε μειωμένη ποιότητα:",
+-        "Previous clip" => "Προηγούμενο κλιπ",
+-        "Next clip" => "Επόμενο κλιπ",
+-        "Delete" => "Διαγραφή",
+-        "Cancel" => "Ακύρωση",
+-        "Save" => "Αποθήκευση",
+-        "Split" => "Διαχωρισμός",
+-        "Delete Segment" => "Διαγραφή τμήματος",
+-        "Mute Segment" => "Σίγαση τμήματος",
+-        "Export to Folder" => "Εξαγωγή σε φάκελο",
+-        "Clear" => "Καθαρισμός",
+-        "None" => "Κανένα",
+-        "Capture & Quality" => "Εγγραφή & Ποιότητα",
+-        "Clipping" => "Κλιπ",
+-        "Audio" => "Ήχος",
+-        "Hotkeys" => "Συντομεύσεις",
+-        "Games" => "Παιχνίδια",
+-        "Storage" => "Αποθήκευση",
+-        "Personalization" => "Εξατομίκευση",
+-        "Discord" => "Discord",
+-        "System & Startup" => "Σύστημα & Εκκίνηση",
+-        "Updates" => "Ενημερώσεις",
+-        "Language" => "Γλώσσα",
+-        "Choose display language for Rewind" => "Επιλογή γλώσσας εμφάνισης για το Rewind",
+-        "Start with Windows" => "Εκκίνηση με τα Windows",
+-        "Launch Rewind capture daemon automatically when Windows starts" => "Αυτόματη εκκίνηση του Rewind κατά την εκκίνηση των Windows",
+-        "Close UI on Game Launch" => "Κλείσιμο UI κατά την εκκίνηση παιχνιδιού",
+-        "Automatically close the Rewind window when a game starts and reopen it after you exit the game" => "Κλείνει αυτόματα το παράθυρο του Rewind όταν ξεκινάει παιχνίδι",
+-        "Welcome & Quick Tour" => "Καλώς ήρθατε & Ξενάγηση",
+-        "Replay the first-run setup questions and interactive feature tour" => "Επανάληψη αρχικής ρύθμισης και διαδραστικής ξενάγησης",
+-        "Replay Tour" => "Επανάληψη ξενάγησης",
+-        "Post-Clip Tail" => "Επιπλέον δευτερόλεπτα",
+-        "Instant Replay" => "Άμεσο Replay",
+-        "Clip Editor" => "Επεξεργαστής κλιπ",
+-        "Show Edit mode in the clip player (split clips, cut segments, mute audio tracks)" => "Εμφάνιση λειτουργίας Επεξεργασίας στον player",
+-        "Voice Clip Trigger (\"Rewind, clip that\")" => "Φωνητική εντολή (\"Rewind, κόψε το\")",
+-        "Resolution & Frame Rate" => "Ανάλυση & FPS",
+-        "Synced live with the top bar quality selector" => "Συγχρονισμένο με την επιλογή ποιότητας επάνω",
+-        "Video Codec & Container" => "Codec βίντεο & Μορφή",
+-        "Zero-copy D3D11 hardware MFT encoding with 1–2s IDR GOP" => "Κωδικοποίηση GPU D3D11 zero-copy με 1–2s IDR GOP",
+-        "Hardware Encoder & Rate Control" => "Κωδικοποιητής GPU & Ρυθμός bit",
+-        "CQP (~18–20) keeps fast motion sharp and static frames small" => "Το CQP (~18–20) κρατά καθαρή την κίνηση και μικρά τα στατικά καρέ",
+-        "CQP Quality Target" => "Στόχος ποιότητας CQP",
+-        "Lower QP means higher visual fidelity (~18–20 recommended)" => "Χαμηλότερο QP = υψηλότερη ποιότητα (~18–20 προτείνεται)",
+-        "Capture Sharpening (Experimental)" => "Όξυνση εικόνας (Πειραματικό)",
+-        "Lightweight GPU CAS sharpening on recorded frames (~0.1 ms)" => "Ελαφριά όξυνση GPU CAS στα καρέ (~0.1 ms)",
+-        "Microphone Device" => "Συσκευή μικροφώνου",
+-        "Input microphone recorded on independent track" => "Εγγραφή μικροφώνου σε ξεχωριστό κανάλι",
+-        "Voice / Comms Track" => "Κανάλι Φωνής / Comms",
+-        "Running apps" => "Ενεργές εφαρμογές",
+-        "No running apps found" => "Δεν βρέθηκαν ενεργές εφαρμογές",
+-        "Active" => "Ενεργό",
+-        "In Recognized" => "Στα Αναγνωρισμένα",
+-        "In Ignored" => "Στα Αγνοημένα",
+-        "Isolate Discord or comms app onto Track 3 (excluded from Game Audio)" => "Απομόνωση Discord/Comms στο Κανάλι 3 (εκτός ήχου παιχνιδιού)",
+-        "Music / Media Track" => "Κανάλι Μουσικής / Media",
+-        "Isolate music or browser onto Track 4 (excluded from Game Audio)" => "Απομόνωση μουσικής/browser στο Κανάλι 4 (εκτός ήχου παιχνιδιού)",
+-        "Audio Diagnostics Log" => "Αρχείο καταγραφής ήχου",
+-        "Logs WASAPI endpoints, formats, and packet stats to audio_diag.log" => "Καταγραφή συσκευών και πακέτων WASAPI στο audio_diag.log",
+-        "Open Audio Log" => "Άνοιγμα αρχείου ήχου",
+-        "Save Instant Replay" => "Αποθήκευση Replay",
+-        "Toggle Microphone" => "Εναλλαγή μικροφώνου",
+-        "Add Bookmark" => "Προσθήκη σελιδοδείκτη",
+-        "Toggle Instant Replay" => "Εναλλαγή Replay",
+-        "Turn instant replay buffer on or off" => "Ενεργοποίηση ή απενεργοποίηση του Replay",
+-        "Clips Folder" => "Φάκελος κλιπ",
+-        "Auto-Delete Oldest" => "Αυτόματη διαγραφή παλαιότερων",
+-        "Discord Rich Presence" => "Discord Rich Presence",
+-        "Show Activity on Discord" => "Εμφάνιση δραστηριότητας στο Discord",
+-        "Displays active game and Instant Replay status on your Discord profile" => "Εμφανίζει το ενεργό παιχνίδι και την κατάσταση Replay στο προφίλ Discord",
+-        "Volume" => "Ένταση",
+-        "Off" => "Κλειστό",
+-        "Light" => "Ελαφρύ",
+-        "Medium" => "Μεσαίο",
+-        "Browse" => "Αναζήτηση",
+-        "Default System Output" => "Προεπιλεγμένη έξοδος συστήματος",
+-        "Default Input Device" => "Προεπιλεγμένη συσκευή εισόδου",
+-        "CAPTURE SOURCE" => "ΠΗΓΗ ΕΓΓΡΑΦΗΣ",
+-        "Switch from Desktop on launch" => "Αλλαγή από επιφάνεια εργασίας στην εκκίνηση",
+-        "RESOLUTION" => "ΑΝΑΛΥΣΗ",
+-        "Native" => "Εγγενής",
+-        "Matches active screen or game resolution (1:1)" => "Ταιριάζει με την ανάλυση οθόνης ή παιχνιδιού (1:1)",
+-        "FRAME RATE" => "ΡΥΘΜΟΣ ΚΑΡΕ",
+-        "More Capture Settings" => "Περισσότερες ρυθμίσεις εγγραφής",
+-        "Recent Events" => "Πρόσφατα συμβάντα",
+-        "View Library" => "Προβολή βιβλιοθήκης",
+-        "Click a keycap to rebind  •  Esc to disable" => "Κλικ σε πλήκτρο για αλλαγή  •  Esc για απενεργοποίηση",
+-        "Save Clip" => "Αποθήκευση κλιπ",
+-        "Snapshot ring buffer to lossless MP4/MKV immediately" => "Άμεση αποθήκευση buffer σε MP4/MKV χωρίς απώλειες",
+-        "Mute or unmute microphone recording globally" => "Καθολική σίγαση ή ενεργοποίηση μικροφώνου",
+-        "Place a highlight timestamp in active buffer" => "Προσθήκη χρονικής σήμανσης στον ενεργό buffer",
+-        "Toggle Recording" => "Εναλλαγή εγγραφής",
+-        "Start or stop continuous manual game/screen recording" => "Έναρξη ή διακοπή συνεχούς χειροκίνητης εγγραφής",
+-        "Press key..." => "Πατήστε πλήκτρο...",
+-        "Checking GitHub Releases..." => "Έλεγχος εκδόσεων GitHub...",
+-        "Check Now" => "Έλεγχος τώρα",
+-        "Checking..." => "Έλεγχος...",
+-        "Releases" => "Εκδόσεις",
+-        "Installed version:" => "Εγκατεστημένη έκδοση:",
+-        "Profile Picture" => "Εικόνα προφίλ",
+-        "Using default user icon" => "Χρήση προεπιλεγμένου εικονιδίου",
+-        "Change Picture" => "Αλλαγή εικόνας",
+-        "Reset" => "Επαναφορά",
+-        "Display Name" => "Όνομα εμφάνισης",
+-        "How would you like to be called?" => "Πώς θέλετε να σας αποκαλούν;",
+-        "Background Picture" => "Εικόνα φόντου",
+-        "Choose Image..." => "Επιλογή εικόνας...",
+-        "Background Blur" => "Θόλωμα φόντου",
+-        "Soften custom background image behind cards and navigation" => "Απαλό θόλωμα φόντου πίσω από κάρτες και μενού",
+-        "Background Brightness" => "Φωτεινότητα φόντου",
+-        "Adjust wallpaper dimming for contrast behind translucent UI" => "Ρύθμιση φωτεινότητας φόντου για καλύτερη αντίθεση",
+-        "Auto-Adjust Palette from Background" => "Αυτόματη προσαρμογή χρωμάτων από φόντο",
+-        "Automatically theme accent and gradients from your chosen image" => "Αυτόματη προσαρμογή τόνων από την επιλεγμένη εικόνα",
+-        "SteamGridDB Game Icons (Optional)" => "Εικονίδια SteamGridDB (Προαιρετικό)",
+-        "Fetches real game cover icons for library cards instead of letter badges" => "Λήψη πραγματικών εξωφύλλων παιχνιδιών αντί για γράμματα",
+-        "Paste API key..." => "Επικόλληση κλειδιού API...",
+-        "Get Key" => "Λήψη κλειδιού",
+-        "Refresh" => "Ανανέωση",
+-        "Import from Another Clipper" => "Εισαγωγή από άλλο πρόγραμμα",
+-        "Detect Medal, ShadowPlay, OBS, SteelSeries, Outplayed, or Xbox Game Bar clips" => "Εντοπισμός κλιπ από Medal, ShadowPlay, OBS, SteelSeries, Outplayed ή Xbox Game Bar",
+-        "Scan & Import" => "Σάρωση & Εισαγωγή",
+-        "Maximum Storage Limit" => "Μέγιστο όριο χώρου",
+-        "Unlimited" => "Απεριόριστο",
+-        "Auto-Delete Oldest Clips" => "Αυτόματη διαγραφή παλαιότερων κλιπ",
+-        "Automatically free space when reaching quota (Favorites are protected)" => "Αυτόματη απελευθέρωση χώρου στο όριο (τα αγαπημένα προστατεύονται)",
+-        "used of" => "σε χρήση από",
+-        "Game Folders" => "Φάκελοι παιχνιδιών",
+-        "Storage Root:" => "Ριζικός φάκελος:",
+-        "Edit Profile" => "Επεξεργασία προφίλ",
+-        "Manage Storage" => "Διαχείριση χώρου",
+-        "Recorder Settings" => "Ρυθμίσεις εγγραφής",
+-        "Rescan Clips Folder" => "Επανασάρωση φακέλου κλιπ",
+-        "Click the pen icon or right-click a card to customize covers.\nRecommended: 16:9 (e.g. 640×360 or 1280×720) • PNG, JPG, WebP, BMP, GIF.\nOther sizes like 400×400 are center-cropped cleanly." => "Κάντε κλικ στο εικονίδιο στυλό ή δεξί κλικ σε κάρτα για εξώφυλλο.\nΠροτεινόμενο: 16:9 (π.χ. 640×360 ή 1280×720) • PNG, JPG, WebP, BMP, GIF.\nΆλλα μεγέθη όπως 400×400 περικόπτονται καθαρά στο κέντρο.",
+-        "Game Audio" => "Ήχος παιχνιδιού",
+-        "Mic" => "Μικρόφωνο",
+-        "Voice" => "Φωνή",
+-        "Music" => "Μουσική",
+-        "(Muted)" => "(Σε σίγαση)",
+-        "Loading audio tracks..." => "Φόρτωση καναλιών ήχου...",
+-        "Game Detection" => "Εντοπισμός παιχνιδιών",
+-        "Window-only matching — never inspects game processes or memory" => "Αντιστοίχιση μόνο παραθύρων — δεν ελέγχει διεργασίες ή μνήμη",
+-        "Recognized Game Executables" => "Αναγνωρισμένα εκτελέσιμα παιχνιδιών",
+-        "Always treat windows matching these .exe or game names as capturable games" => "Αναγνώριση παραθύρων με αυτά τα .exe ή ονόματα ως παιχνίδια",
+-        "Game.exe or title..." => "Game.exe ή τίτλος...",
+-        "Add" => "Προσθήκη",
+-        "Browse .exe..." => "Επιλογή .exe...",
+-        "None configured" => "Δεν έχει οριστεί",
+-        "Ignored Executables & Apps" => "Αγνοημένα εκτελέσιμα & εφαρμογές",
+-        "Exclude false-positive windows (e.g. Yapfast.exe) from Auto game detection" => "Εξαίρεση ψευδών παραθύρων (π.χ. Yapfast.exe) από τον αυτόματο εντοπισμό",
+-        "App.exe (e.g. Yapfast.exe)..." => "App.exe (π.χ. Yapfast.exe)...",
+-        "Ignore" => "Αγνόηση",
+-        "Open Storage Settings" => "Άνοιγμα ρυθμίσεων αποθήκευσης",
+-        "Launch a game and press" => "Ξεκινήστε ένα παιχνίδι και πατήστε",
+-        "to capture an instant replay." => "για να αποθηκεύσετε ένα άμεσο replay.",
+-        "No game folders yet — saved clips are organized automatically by game." => "Δεν υπάρχουν φάκελοι παιχνιδιών ακόμα — τα κλιπ οργανώνονται αυτόματα ανά παιχνίδι.",
+-        "No clips match your current filter" => "Κανένα κλιπ δεν ταιριάζει με το φίλτρο",
+-        "Click to rename" => "Κλικ για μετονομασία",
+-        "Delete permanently?" => "Οριστική διαγραφή;",
+-        "Upload custom cover (16:9 recommended, e.g. 640×360)" => "Μεταφόρτωση προσαρμοσμένου εξωφύλλου (προτείνεται 16:9, π.χ. 640×360)",
+-        "Set Custom Cover..." => "Ορισμός προσαρμοσμένου εξωφύλλου...",
+-        "Refresh SteamGridDB Cover" => "Ανανέωση εξωφύλλου SteamGridDB",
+-        "Use SteamGridDB Covers..." => "Χρήση εξωφύλλων SteamGridDB...",
+-        "Remove Cover (Use Latest Clip)" => "Αφαίρεση εξωφύλλου (χρήση τελευταίου κλιπ)",
+-        "Restore SteamGridDB Cover" => "Επαναφορά εξωφύλλου SteamGridDB",
+-        "Recommended: 16:9 (640×360 or 1280×720)" => "Προτείνεται: 16:9 (640×360 ή 1280×720)",
+-        "Supports PNG, JPG, WebP, BMP, GIF" => "Υποστηρίζει PNG, JPG, WebP, BMP, GIF",
+-        "No captures or daemon events yet." => "Δεν υπάρχουν καταγραφές ή συμβάντα ακόμα.",
+-        "Unsaved edits" => "Μη αποθηκευμένες αλλαγές",
+-        "You have unsaved changes to this clip. Continue editing or exit?" => "Υπάρχουν μη αποθηκευμένες αλλαγές σε αυτό το κλιπ. Συνέχεια επεξεργασίας ή έξοδος;",
+-        "Binaries are unsigned and updates are verified by SHA-256 digest only." => "Τα εκτελέσιμα δεν είναι υπογεγραμμένα και οι ενημερώσεις επαληθεύονται μόνο με SHA-256.",
+-        "Estimated for active game motion. Static desktop scenes compress much smaller under CQP." => "Εκτίμηση για ενεργή κίνηση παιχνιδιού. Στατικές σκηνές συμπιέζονται πολύ μικρότερα με CQP.",
+-        "Change profile picture" => "Αλλαγή εικόνας προφίλ",
+-        "Enter your name..." => "Εισάγετε το όνομά σας...",
+-        "Optional: paste a free API key from steamgriddb.com/profile/preferences/api to download real game cover icons for Home, Folders, and filter pills. Leave blank for default letter badges." => "Προαιρετικό: επικολλήστε ένα δωρεάν κλειδί API από steamgriddb.com/profile/preferences/api για εξώφυλλα παιχνιδιών. Αφήστε κενό για προεπιλεγμένα εικονίδια.",
+-        "Undo" => "Αναίρεση",
+-        "High encoder load" => "Υψηλό φορτίο κωδικοποιητή",
+-        "This mode is above your GPU encoder's measured capacity. Recording still runs; steps are taken automatically if frames are dropped." => "Αυτή η λειτουργία υπερβαίνει τη μετρημένη ικανότητα του κωδικοποιητή GPU. Η εγγραφή συνεχίζεται με αυτόματη προσαρμογή αν χαθούν καρέ.",
+-        "Edit Clip Name" => "Επεξεργασία ονόματος κλιπ",
+-        "Move files" => "Μετακίνηση αρχείων",
+-        "Skip" => "Παράλειψη",
+-        "Skip Setup" => "Παράλειψη ρύθμισης",
+-        "Welcome to Rewind" => "Καλώς ήρθατε στο Rewind",
+-        "A clipping software. Set up your profile & preferences:" => "Λογισμικό καταγραφής κλιπ. Ρυθμίστε το προφίλ και τις προτιμήσεις σας:",
+-        "Click to choose a profile picture" => "Κλικ για επιλογή εικόνας προφίλ",
+-        "Clip Preferences" => "Προτιμήσεις κλιπ",
+-        "You can always adjust these later in Settings." => "Μπορείτε πάντα να τα προσαρμόσετε αργότερα στις Ρυθμίσεις.",
+-        "Default Replay Clip Length" => "Προεπιλεγμένη διάρκεια κλιπ replay",
+-        "Save Instant Replay Hotkey" => "Πλήκτρο αποθήκευσης άμεσου replay",
+-        "Press anytime in-game to save a clip" => "Πατήστε οποτεδήποτε στο παιχνίδι για αποθήκευση κλιπ",
+-        "Coming from another clipper?" => "Έρχεστε από άλλο clipper;",
+-        "We can import your existing clips into Rewind with your permission." => "Μπορούμε να εισάγουμε τα υπάρχοντα κλιπ σας στο Rewind με την άδειά σας.",
+-        "You're all set" => "Όλα είναι έτοιμα",
+-        "Take a 15-second interactive tour to see where Capture, Library, Discord export, and Settings live." => "Κάντε μια διαδραστική ξενάγηση 15 δευτερολέπτων για Καταγραφή, Βιβλιοθήκη, Discord και Ρυθμίσεις.",
+-        "Export separate audio tracks (advanced — most players use the mixed track)" => "Εξαγωγή ξεχωριστών καναλιών ήχου (για προχωρημένους — οι περισσότεροι players χρησιμοποιούν τη μίξη)",
+-        "Rewind Mix + isolated Game, Voice, Music, and Microphone tracks" => "Rewind Mix + ξεχωριστά κανάλια Παιχνιδιού, Φωνής, Μουσικής και Μικροφώνου",
+-        "Show in folder" => "Εμφάνιση στον φάκελο",
+-        "Show folder location" => "Εμφάνιση τοποθεσίας φακέλου",
+-        "Couldn't open the folder — the file may have been moved" => "Δεν ήταν δυνατό το άνοιγμα του φακέλου — το αρχείο ίσως μετακινήθηκε",
+-        "Save as Copy" => "Αποθήκευση ως αντίγραφο",
+-        "Save Trim" => "Αποθήκευση κοπής",
+-        "Save & Replace" => "Αποθήκευση & Αντικατάσταση",
+-        "Replace the original clip? This cannot be undone." => "Αντικατάσταση του αρχικού κλιπ; Αυτή η ενέργεια δεν αναιρείται.",
+-        "Longest" => "Μεγαλύτερη διάρκεια",
+-        "Clip moved to trash" => "Το κλιπ μεταφέρθηκε στον κάδο",
+-        "Manual recording is active" => "Η χειροκίνητη εγγραφή είναι ενεργή",
+-        "Closing this window keeps Rewind recording in your system tray until you stop it via hotkey or tray menu." => "Κλείνοντας αυτό το παράθυρο, το Rewind συνεχίζει την εγγραφή στο system tray μέχρι να τη σταματήσετε από το πλήκτρο ή το μενού.",
+-        "Rewind is still running" => "Το Rewind εκτελείται ακόμα",
+-        "Closing this window keeps Rewind running in your system tray so your hotkeys stay active. Open it anytime from the tray icon." => "Κλείνοντας αυτό το παράθυρο, το Rewind παραμένει ενεργό στο system tray ώστε τα πλήκτρα σας να λειτουργούν. Ανοίξτε το οποτεδήποτε από το εικονίδιο.",
+-        "Don't remind me again" => "Να μην εμφανιστεί ξανά",
+-        "Okay" => "Εντάξει",
+-        "TOUR" => "ΞΕΝΑΓΗΣΗ",
+-        "Capture & Instant Replay" => "Καταγραφή & Άμεσο Replay",
+-        "Choose your capture source, replay length, and toggle Instant Replay on or off anytime." => "Επιλέξτε πηγή καταγραφής, διάρκεια replay και ενεργοποιήστε ή απενεργοποιήστε το Άμεσο Replay οποτεδήποτε.",
+-        "Games & Clip Library" => "Παιχνίδια & Βιβλιοθήκη κλιπ",
+-        "Browse your games on Home, filter All Clips or Favorites, and right-click any clip for quick actions." => "Περιηγηθείτε στα παιχνίδια στην Αρχική, φιλτράρετε Όλα τα κλιπ ή Αγαπημένα και κάντε δεξί κλικ για γρήγορες ενέργειες.",
+-        "Clip Editor & Exports" => "Επεξεργαστής κλιπ & Εξαγωγές",
+-        "Click any clip to trim frame-by-frame or choose an export preset; longer clips export at reduced quality." => "Κάντε κλικ σε οποιοδήποτε κλιπ για κοπή καρέ-καρέ ή επιλέξτε προεπιλογή εξαγωγής· τα μεγαλύτερα κλιπ εξάγονται σε μειωμένη ποιότητα.",
+-        "Settings & Customization" => "Ρυθμίσεις & Προσαρμογή",
+-        "Configure hotkeys, 120fps quality, custom games, or replay this tour whenever you want." => "Ρυθμίστε πλήκτρα, ποιότητα 120fps, προσαρμοσμένα παιχνίδια ή ξαναδείτε αυτή την ξενάγηση όποτε θέλετε.",
+-        "Next" => "Επόμενο",
+-        "Get Started" => "Έναρξη",
+-        "Back" => "Πίσω",
+-        "Continue" => "Συνέχεια",
+-        "Start Quick Tour" => "Έναρξη ξενάγησης",
+-        "Skip Tour" => "Παράλειψη ξενάγησης",
+-        "Start Rewind with Windows" => "Εκκίνηση Rewind με τα Windows",
+-        "Keeps instant replay ready automatically when you turn on your PC." => "Διατηρεί το άμεσο replay έτοιμο αυτόματα όταν ανοίγετε τον υπολογιστή σας.",
+-        "Hide UI when a game launches" => "Απόκρυψη παραθύρου στην εκκίνηση παιχνιδιού",
+-        "Closes this window while you play and reopens it when you exit." => "Κλείνει αυτό το παράθυρο όσο παίζετε και το ανοίγει ξανά όταν βγείτε.",
+-        "30 seconds" => "30 δευτερόλεπτα",
+-        "1 minute" => "1 λεπτό",
+-        "2 minutes" => "2 λεπτά",
+-        "Press any key..." => "Πατήστε οποιοδήποτε πλήκτρο...",
+-        "Mic On" => "Μικρόφωνο Ενεργό",
+-        "Mic Muted" => "Μικρόφωνο Σίγαση",
+-        "Microphone recording enabled globally (click to mute)" => "Η εγγραφή μικροφώνου είναι ενεργή (κλικ για σίγαση)",
+-        "Microphone recording muted globally (click to unmute)" => "Η εγγραφή μικροφώνου είναι σε σίγαση (κλικ για ενεργοποίηση)",
+-        "Stop manual recording and save to library" => "Διακοπή χειροκίνητης εγγραφής και αποθήκευση",
+-        "Start manual recording (game or screen)" => "Έναρξη χειροκίνητης εγγραφής (παιχνίδι ή οθόνη)",
+-        "Ready to clip!" => "Έτοιμο για κλιπ!",
+-        "Open any game" => "Ανοίξτε ένα παιχνίδι",
+-        "Press" => "Πατήστε",
+-        "Click a clip to trim or share to Discord" => "Κλικ σε κλιπ για κοπή ή Discord",
+-        "Save Test Clip" => "Δοκιμαστικό κλιπ",
+-        "Saves a quick clip right now so you can test video and audio" => "Αποθηκεύει ένα γρήγορο κλιπ τώρα για δοκιμή εικόνας και ήχου",
+-        "No account needed. Check your setup below — takes 10 seconds." => "Χωρίς λογαριασμό. Ελέγξτε τις ρυθμίσεις παρακάτω — διαρκεί 10 δευτερόλεπτα.",
+-        "Start Clipping" => "Έναρξη καταγραφής",
+-        "Never miss the clip." => "Μην χάσεις κανένα κλιπ.",
+-        "Zero bloat. Zero accounts. Hit" => "Χωρίς bloat. Χωρίς λογαριασμό. Πάτα",
+-        "when something crazy happens." => "όταν γίνει κάτι τρελό.",
+-        "Make it yours." => "Κάνε το δικό σου.",
+-        "Drop in a wallpaper, match your accent, or keep it stealth dark." => "Βάλε ταπετσαρία, διάλεξε χρώμα έμφασης ή κράτα το σκοτεινό.",
+-        "No background image" => "Χωρίς εικόνα φόντου",
+-        "Auto-Adjust Palette" => "Αυτόματη παλέτα",
+-        "Pulls your accent color straight from your wallpaper." => "Επιλέγει αυτόματα χρώμα έμφασης από την ταπετσαρία σου.",
+-        "Pick a background above to unlock auto palette." => "Διάλεξε εικόνα παραπάνω για αυτόματη παλέτα.",
+-        "Accent Color" => "Χρώμα έμφασης",
+-        "Auto from wallpaper" => "Αυτόματα από φόντο",
+-        "Blur" => "Θόλωμα",
+-        "Brightness" => "Φωτεινότητα",
+-        "Clip Length" => "Διάρκεια κλιπ",
+-        "Frame Rate" => "Ρυθμός καρέ",
+-        "Resolution" => "Ανάλυση",
+-        "Toggle Mic" => "Μικρόφωνο",
+-        "Capture Preset" => "Προεπιλογή καταγραφής",
+-        "Lite" => "Ελαφρύ",
+-        "Balanced" => "Ισορροπημένο",
+-        "High" => "Υψηλό",
+-        "Max" => "Μέγιστο",
+-        "Your shortcuts, your way." => "Οι συντομεύσεις σου.",
+-        "Pick a preset or click any keycap to rebind. Press Esc to disable." => "Διάλεξε προεπιλογή ή πάτα ένα πλήκτρο για αλλαγή. Esc για απενεργοποίηση.",
+-        "Rewind Default" => "Προεπιλογή Rewind",
+-        "Save instant replay immediately" => "Άμεση αποθήκευση επανάληψης",
+-        "Mute or unmute mic globally" => "Σίγαση/ενεργοποίηση μικροφώνου",
+-        "Mark a highlight in the active buffer" => "Σημείωση στιγμιότυπου στην εγγραφή",
+-        "Start or stop manual recording" => "Έναρξη ή διακοπή χειροκίνητης εγγραφής",
+-        "READY" => "ΕΤΟΙΜΟ",
+-        "Click to switch microphone" => "Κλικ για αλλαγή μικροφώνου",
+-        "No external clippers detected" => "Δεν βρέθηκαν άλλα προγράμματα κλιπ",
+-        "Checked Medal, ShadowPlay, OBS, SteelSeries, Outplayed, and Game Bar" => "Ελέγχθηκαν: Medal, ShadowPlay, OBS, SteelSeries, Outplayed & Game Bar",
+-        "Hide" => "Απόκρυψη",
+-        "Preview" => "Προεπισκόπηση",
+-        "Capturing Desktop..." => "Καταγραφή επιφάνειας...",
+-        _ => return None,
+-    })
+-}
 diff --git a/src/lib.rs b/src/lib.rs
 index 8e66759..0025b84 100644
 --- a/src/lib.rs
@@ -842,10 +1530,18 @@ index 8e66759..0025b84 100644
  pub mod game_detector;
  pub mod game_icons;
 diff --git a/src/state.rs b/src/state.rs
-index f6fd012..ef9d9e4 100644
+index f6fd012..5052baa 100644
 --- a/src/state.rs
 +++ b/src/state.rs
-@@ -134,13 +134,12 @@ pub enum SettingsCategory {
+@@ -103,7 +103,6 @@ pub enum ActivePopup {
+     SettingsMusicApp,
+     SettingsCustomGameApp,
+     SettingsIgnoredGameApp,
+-    SettingsLanguage,
+ }
+ 
+ #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+@@ -134,13 +133,12 @@ pub enum SettingsCategory {
      Games,
      Storage,
      Personalization,
@@ -860,7 +1556,7 @@ index f6fd012..ef9d9e4 100644
          Self::Capture,
          Self::Clipping,
          Self::Audio,
-@@ -148,7 +147,6 @@ impl SettingsCategory {
+@@ -148,7 +146,6 @@ impl SettingsCategory {
          Self::Games,
          Self::Storage,
          Self::Personalization,
@@ -868,7 +1564,7 @@ index f6fd012..ef9d9e4 100644
          Self::System,
          Self::Updates,
      ];
-@@ -162,7 +160,6 @@ impl SettingsCategory {
+@@ -162,7 +159,6 @@ impl SettingsCategory {
              Self::Games => "Game Detection",
              Self::Storage => "Storage",
              Self::Personalization => "Personalization",
@@ -877,7 +1573,7 @@ index f6fd012..ef9d9e4 100644
              Self::Updates => "Updates",
          }
 diff --git a/src/ui.rs b/src/ui.rs
-index 6772a1a..935e831 100644
+index 6772a1a..1b93c5b 100644
 --- a/src/ui.rs
 +++ b/src/ui.rs
 @@ -3761,7 +3761,6 @@ fn render_settings(
@@ -888,7 +1584,54 @@ index 6772a1a..935e831 100644
                          SettingsCategory::System => UiIcon::Gear,
                          SettingsCategory::Updates => UiIcon::Bell,
                      };
-@@ -4533,34 +4532,6 @@ fn render_settings(
+@@ -4040,11 +4039,7 @@ fn render_settings(
+                             rewind::i18n::tr(lang, "Voice Clip Trigger (\"Rewind, clip that\")"),
+                             &format!(
+                                 "{} · {voice_status}",
+-                                match lang {
+-                                    rewind::config::AppLanguage::Deutsch => "Sag \"Rewind, clip das\" oder \"Rewind, clip that\"",
+-                                    rewind::config::AppLanguage::Greek => "Πείτε \"Rewind, κόψε το\" ή \"Rewind, clip that\"",
+-                                    rewind::config::AppLanguage::English => "Say \"Rewind, clip that\" or \"Rewind, clip it\"",
+-                                }
++                                "Say \"Rewind, clip that\" or \"Rewind, clip it\""
+                             ),
+                             |ui| {
+                                 if toggle_switch(
+@@ -4424,33 +4419,6 @@ fn render_settings(
+                     let lang = state.snapshot.config.language;
+                     settings_section_header(ui, tr_sys(lang, "System & Startup"), None);
+                     settings_card(ui, |ui| {
+-                        settings_row(
+-                            ui,
+-                            UiIcon::Gear,
+-                            accent.color(),
+-                            tr_sys(lang, "Language"),
+-                            tr_sys(lang, "Choose display language for Rewind"),
+-                            |ui| {
+-                                let resp = dropdown_pill(
+-                                    ui,
+-                                    lang.label(),
+-                                    None,
+-                                    None,
+-                                    state.active_popup == ActivePopup::SettingsLanguage,
+-                                    184.0,
+-                                );
+-                                if resp.clicked() {
+-                                    state.toggle_popup(ActivePopup::SettingsLanguage);
+-                                    pop.toggled_this_frame = true;
+-                                }
+-                                if state.active_popup == ActivePopup::SettingsLanguage {
+-                                    pop.anchor = Some(resp.rect);
+-                                }
+-                            },
+-                        );
+-
+-                        settings_divider(ui);
+-
+                         settings_row(
+                             ui,
+                             UiIcon::Gear,
+@@ -4533,34 +4501,6 @@ fn render_settings(
                      ui.add_space(18.0);
                  }
  
@@ -923,7 +1666,7 @@ index 6772a1a..935e831 100644
                  if show_cat(
                      SettingsCategory::Games,
                      "game detection custom ignored exe executable",
-@@ -4775,7 +4746,39 @@ fn render_settings(
+@@ -4775,7 +4715,39 @@ fn render_settings(
                              ) {
                                  cfg_changed = true;
                              }
@@ -963,7 +1706,32 @@ index 6772a1a..935e831 100644
  
                          settings_divider(ui);
  
-@@ -10468,6 +10471,27 @@ fn settings_row(
+@@ -5870,7 +5842,6 @@ fn render_active_popover(
+         | ActivePopup::SettingsVoiceApp
+         | ActivePopup::SettingsMusicApp => (240.0, true),
+         ActivePopup::SettingsCustomGameApp | ActivePopup::SettingsIgnoredGameApp => (284.0, true),
+-        ActivePopup::SettingsLanguage => (184.0, true),
+         ActivePopup::None => return None,
+     };
+ 
+@@ -6543,16 +6514,6 @@ fn render_active_popover(
+                                     });
+                             }
+                         }
+-                        ActivePopup::SettingsLanguage => {
+-                            for lang in rewind::config::AppLanguage::ALL {
+-                                let sel = state.snapshot.config.language == lang;
+-                                if popover_check_item(ui, lang.label(), None, sel, accent) {
+-                                    state.snapshot.config.language = lang;
+-                                    state.push_config_update(now_secs);
+-                                    state.active_popup = ActivePopup::None;
+-                                }
+-                            }
+-                        }
+                         ActivePopup::None => {}
+                     }
+                 });
+@@ -10468,6 +10429,27 @@ fn settings_row(
      });
  }
  
@@ -991,11 +1759,114 @@ index 6772a1a..935e831 100644
  fn volume_row(ui: &mut Ui, id_salt: &str, vol: &mut u32, accent: Color32) -> bool {
      let mut changed = false;
      ui.horizontal(|ui| {
+@@ -12758,31 +12740,6 @@ fn render_onboarding_and_tour(ctx: &egui::Context, state: &mut RewindUiState, no
+                                     state.snapshot.config.onboarding_completed = true;
+                                     state.push_config_update(now_secs);
+                                 }
+-                                ui.add_space(10.0);
+-                                let lang_code = match state.snapshot.config.language {
+-                                    rewind::config::AppLanguage::English => "EN",
+-                                    rewind::config::AppLanguage::Deutsch => "DE",
+-                                    rewind::config::AppLanguage::Greek => "EL",
+-                                };
+-                                let lang_resp = ui.add(
+-                                    egui::Label::new(
+-                                        RichText::new(lang_code).size(11.0).strong().color(TEXT_MUTED),
+-                                    )
+-                                    .sense(Sense::click()),
+-                                );
+-                                if lang_resp
+-                                    .on_hover_cursor(CursorIcon::PointingHand)
+-                                    .on_hover_text(state.snapshot.config.language.label())
+-                                    .clicked()
+-                                {
+-                                    let idx = rewind::config::AppLanguage::ALL
+-                                        .iter()
+-                                        .position(|l| *l == state.snapshot.config.language)
+-                                        .unwrap_or(0);
+-                                    state.snapshot.config.language = rewind::config::AppLanguage::ALL
+-                                        [(idx + 1) % rewind::config::AppLanguage::ALL.len()];
+-                                    state.push_config_update(now_secs);
+-                                }
+                             });
+                         });
+                         ui.add_space(14.0);
 diff --git a/src/voice_trigger.rs b/src/voice_trigger.rs
-index 533fb7c..db32885 100644
+index 533fb7c..5ac58bf 100644
 --- a/src/voice_trigger.rs
 +++ b/src/voice_trigger.rs
-@@ -966,7 +966,8 @@ fn run_sherpa_kws_loop(
+@@ -63,17 +63,7 @@ fn build_phrase_aliases(lang: AppLanguage) -> Vec<String> {
+         "rewind clip det".to_owned(),
+         "rewind clipped that".to_owned(),
+     ];
+-    match lang {
+-        AppLanguage::Deutsch => {
+-            out.push("rewind clip das".to_owned());
+-            out.push("rewind clip es".to_owned());
+-        }
+-        AppLanguage::Greek => {
+-            out.push("rewind kopse to".to_owned());
+-            out.push("rewind kopse afto".to_owned());
+-        }
+-        AppLanguage::English => {}
+-    }
++    let _ = lang;
+     out
+ }
+ 
+@@ -130,30 +120,7 @@ pub fn build_kws_keywords_buf_for_lang(_en_phone_txt: &str, lang: AppLanguage) -
+         "R IH0 W AY1 N D K L IH1 P DH AE1 @rewind_clip_that",
+         "R IY1 W AY0 N K L IH1 P DH AE1 @rewind_clip_that",
+     ];
+-    match lang {
+-        AppLanguage::Deutsch => {
+-            lines.extend_from_slice(&[
+-                "R IY1 W AY0 N D K L IH1 P D AH0 S @rewind_clip_that",
+-                "R IY1 W AY0 N D K L IH1 P D AE1 S @rewind_clip_that",
+-                "R IY1 W AY0 N D K L IH1 P D AA1 S @rewind_clip_that",
+-                "R IY1 W AY0 N K L IH1 P D AH0 S @rewind_clip_that",
+-                "R IY1 W AY0 N K L IH1 P D AE1 S @rewind_clip_that",
+-                "R IY1 W AY0 N D K L IH1 P EH1 S @rewind_clip_that",
+-                "R IY1 W AY0 N K L IH1 P EH1 S @rewind_clip_that",
+-            ]);
+-        }
+-        AppLanguage::Greek => {
+-            lines.extend_from_slice(&[
+-                "R IY1 W AY0 N D K AO1 P S EH0 T OW1 @rewind_clip_that",
+-                "R IY1 W AY0 N D K OW1 P S EH0 T OW1 @rewind_clip_that",
+-                "R IY1 W AY0 N K AO1 P S EH0 T OW1 @rewind_clip_that",
+-                "R IY1 W AY0 N D K AO1 P S EH0 AA0 F T AO1 @rewind_clip_that",
+-                "R IY1 W AY0 N K AO1 P S EH0 AA0 F T AO1 @rewind_clip_that",
+-                "R IY1 W AY0 N D S AO1 S EH0 T OW1 @rewind_clip_that",
+-            ]);
+-        }
+-        AppLanguage::English => {}
+-    }
++    let _ = lang;
+     lines.join("\n")
+ }
+ 
+@@ -778,17 +745,8 @@ impl VoiceFrontEnd {
+ }
+ 
+ fn listening_status_msg(language: AppLanguage) -> &'static str {
+-    match language {
+-        AppLanguage::Deutsch => {
+-            "Bereit für \"Rewind, clip das\" / \"Rewind, clip that\" (Neural KWS)"
+-        }
+-        AppLanguage::Greek => {
+-            "Έτοιμο για \"Rewind, κόψε το\" / \"Rewind, clip that\" (Neural KWS)"
+-        }
+-        AppLanguage::English => {
+-            "Listening for \"Rewind, clip that\" / \"Rewind, clip it\" (Neural KWS)"
+-        }
+-    }
++    let _ = language;
++    "Listening for \"Rewind, clip that\" / \"Rewind, clip it\" (Neural KWS)"
+ }
+ 
+ #[allow(clippy::too_many_arguments)]
+@@ -966,7 +924,8 @@ fn run_sherpa_kws_loop(
              set_status(status, "Microphone busy or unavailable — retrying");
              continue;
          }
