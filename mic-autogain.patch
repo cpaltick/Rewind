@@ -1,8 +1,15 @@
 diff --git a/src/audio.rs b/src/audio.rs
-index 533a8e8..f595f49 100644
+index 533a8e8..3f5ef8a 100644
 --- a/src/audio.rs
 +++ b/src/audio.rs
-@@ -491,6 +491,7 @@ pub struct WasapiTrackStream {
+@@ -1,5 +1,6 @@
+ use std::collections::VecDeque;
+ use std::f32::consts::TAU;
++use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+ use std::sync::{Arc, Mutex, OnceLock};
+ 
+ use windows::core::{implement, Interface, GUID, HRESULT, PCWSTR, PROPVARIANT};
+@@ -491,6 +492,7 @@ pub struct WasapiTrackStream {
      scratch_pcm: Vec<u8>,
      pending_pcm: Vec<u8>,
      resampler: StreamResampler,
@@ -10,7 +17,7 @@ index 533a8e8..f595f49 100644
      diag_frames_total: u64,
      diag_frames_silent: u64,
      diag_peak_pcm: i32,
-@@ -627,6 +628,7 @@ impl WasapiTrackStream {
+@@ -627,6 +629,7 @@ impl WasapiTrackStream {
                  scratch_pcm: Vec::with_capacity(65_536),
                  pending_pcm: Vec::with_capacity(65_536),
                  resampler: StreamResampler::default(),
@@ -18,7 +25,7 @@ index 533a8e8..f595f49 100644
                  diag_frames_total: 0,
                  diag_frames_silent: 0,
                  diag_peak_pcm: 0,
-@@ -681,6 +683,7 @@ impl WasapiTrackStream {
+@@ -681,6 +684,7 @@ impl WasapiTrackStream {
                                      scratch_pcm: Vec::with_capacity(65_536),
                                      pending_pcm: Vec::with_capacity(65_536),
                  resampler: StreamResampler::default(),
@@ -26,7 +33,7 @@ index 533a8e8..f595f49 100644
                                      diag_frames_total: 0,
                                      diag_frames_silent: 0,
                                      diag_peak_pcm: 0,
-@@ -718,6 +721,7 @@ impl WasapiTrackStream {
+@@ -718,6 +722,7 @@ impl WasapiTrackStream {
              scratch_pcm: Vec::with_capacity(65_536),
              pending_pcm: Vec::with_capacity(65_536),
              resampler: StreamResampler::default(),
@@ -34,7 +41,7 @@ index 533a8e8..f595f49 100644
              diag_frames_total: 0,
              diag_frames_silent: 0,
              diag_peak_pcm: 0,
-@@ -851,6 +855,7 @@ impl WasapiTrackStream {
+@@ -851,6 +856,7 @@ impl WasapiTrackStream {
                  scratch_pcm: Vec::with_capacity(65_536),
                  pending_pcm: Vec::with_capacity(65_536),
                  resampler: StreamResampler::default(),
@@ -42,7 +49,7 @@ index 533a8e8..f595f49 100644
                  diag_frames_total: 0,
                  diag_frames_silent: 0,
                  diag_peak_pcm: 0,
-@@ -859,7 +864,15 @@ impl WasapiTrackStream {
+@@ -859,7 +865,15 @@ impl WasapiTrackStream {
          }
      }
  
@@ -59,7 +66,7 @@ index 533a8e8..f595f49 100644
          unsafe {
              match self.capture_client.GetNextPacketSize() {
                  Ok(0) => {
-@@ -910,7 +923,7 @@ impl WasapiTrackStream {
+@@ -910,7 +924,7 @@ impl WasapiTrackStream {
  
                  let frames = num_frames as usize;
                  let silent = (flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32) != 0 || data_ptr.is_null();
@@ -68,7 +75,7 @@ index 533a8e8..f595f49 100644
                      (Vec::new(), 0)
                  } else if silent {
                      let out_f = if fmt.sample_rate == 48_000 {
-@@ -993,6 +1006,11 @@ impl WasapiTrackStream {
+@@ -993,6 +1007,11 @@ impl WasapiTrackStream {
                              self.diag_peak_pcm = self.diag_peak_pcm.max(s.abs());
                          }
                      }
@@ -80,7 +87,7 @@ index 533a8e8..f595f49 100644
                      let dur_100ns = (((out_frames as i64) * 10_000_000 + 24_000) / 48_000).max(1);
                      raw_chunks.push((pcm, dur_100ns));
                  }
-@@ -1048,7 +1066,15 @@ impl WasapiTrackStream {
+@@ -1048,7 +1067,15 @@ impl WasapiTrackStream {
          packets
      }
  
@@ -97,7 +104,7 @@ index 533a8e8..f595f49 100644
          self.scratch_pcm.clear();
          unsafe {
              match self.capture_client.GetNextPacketSize() {
-@@ -1118,6 +1144,10 @@ impl WasapiTrackStream {
+@@ -1118,6 +1145,10 @@ impl WasapiTrackStream {
              }
          }
          if self.track == PacketTrack::MicAudio && self.scratch_pcm.len() > start_len {
@@ -108,7 +115,23 @@ index 533a8e8..f595f49 100644
              let slice = &mut self.scratch_pcm[start_len..];
              let mut peak_l = 0_i32;
              let mut peak_r = 0_i32;
-@@ -1131,6 +1161,197 @@ impl WasapiTrackStream {
+@@ -1126,11 +1157,244 @@ impl WasapiTrackStream {
+                 peak_r = peak_r.max((i16::from_le_bytes([stereo[2], stereo[3]]) as i32).abs());
+             }
+             mirror_silent_mic_channel(slice, peak_l, peak_r);
++            let mut sum_sq = 0.0_f64;
++            let mut n = 0_u64;
++            for stereo in slice.as_chunks::<4>().0 {
++                let l = i16::from_le_bytes([stereo[0], stereo[1]]) as f64 / 32768.0;
++                let r = i16::from_le_bytes([stereo[2], stereo[3]]) as f64 / 32768.0;
++                sum_sq += l * l + r * r;
++                n += 2;
++            }
++            if n > 0 {
++                set_mic_level((sum_sq / n as f64).sqrt() as f32);
++            }
+         }
+         &self.scratch_pcm
      }
  }
  
@@ -291,6 +314,37 @@ index 533a8e8..f595f49 100644
 +    }
 +}
 +
++// Live microphone level for the settings meter.
++static MIC_LEVEL_BITS: AtomicU32 = AtomicU32::new(0);
++static MIC_LEVEL_TICK_MS: AtomicU64 = AtomicU64::new(0);
++static MIC_LEVEL_CLOCK: OnceLock<std::time::Instant> = OnceLock::new();
++
++fn mic_level_now_ms() -> u64 {
++    MIC_LEVEL_CLOCK
++        .get_or_init(std::time::Instant::now)
++        .elapsed()
++        .as_millis() as u64
++}
++
++fn set_mic_level(rms: f32) {
++    let prev = f32::from_bits(MIC_LEVEL_BITS.load(Ordering::Relaxed));
++    let coef = if rms > prev { 0.6 } else { 0.45 };
++    let smooth = prev + (rms - prev) * coef;
++    MIC_LEVEL_BITS.store(smooth.to_bits(), Ordering::Relaxed);
++    MIC_LEVEL_TICK_MS.store(mic_level_now_ms(), Ordering::Relaxed);
++}
++
++/// Current microphone output level as RMS amplitude, 0.0 to 1.0.
++/// It is measured after the volume slider and automatic gain, so it shows
++/// what gets recorded. It reads 0 when no microphone audio is arriving.
++pub fn mic_level() -> f32 {
++    let tick = MIC_LEVEL_TICK_MS.load(Ordering::Relaxed);
++    if tick == 0 || mic_level_now_ms().saturating_sub(tick) > 300 {
++        return 0.0;
++    }
++    f32::from_bits(MIC_LEVEL_BITS.load(Ordering::Relaxed)).clamp(0.0, 1.0)
++}
++
 +/// Round off the top of the waveform between -0.9 and -0 dBFS.
 +fn soft_limit(sample: f32) -> f32 {
 +    const KNEE: f32 = 0.9;
@@ -306,7 +360,7 @@ index 533a8e8..f595f49 100644
  fn read_sample_norm(bytes: &[u8], bits: u16, is_float: bool) -> f32 {
      if is_float && bits == 32 && bytes.len() >= 4 {
          let v = f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
-@@ -1666,7 +1887,7 @@ impl AudioCaptureManager {
+@@ -1666,7 +1930,7 @@ impl AudioCaptureManager {
      ) {
          if muted {
              for s in streams.iter_mut() {
@@ -315,7 +369,7 @@ index 533a8e8..f595f49 100644
                  s.pending_pcm.clear();
              }
              *qpc_cursor = 0;
-@@ -1677,13 +1898,13 @@ impl AudioCaptureManager {
+@@ -1677,13 +1941,13 @@ impl AudioCaptureManager {
          }
          if streams.len() == 1 {
              streams[0].pending_pcm.clear();
@@ -331,7 +385,7 @@ index 533a8e8..f595f49 100644
              if n > 0 {
                  s.pending_pcm.extend_from_slice(&s.scratch_pcm[..n]);
                  if s.pending_pcm.len() > 38_400 {
-@@ -1818,7 +2039,11 @@ impl AudioCaptureManager {
+@@ -1818,7 +2082,11 @@ impl AudioCaptureManager {
              );
          }
          if let Some(ma) = &mut self.mic_stream {
@@ -345,7 +399,7 @@ index 533a8e8..f595f49 100644
                  self.mic_qpc = 0;
              } else {
 diff --git a/src/bin/rewind_daemon.rs b/src/bin/rewind_daemon.rs
-index 07ab24b..24a9e07 100644
+index 07ab24b..6312023 100644
 --- a/src/bin/rewind_daemon.rs
 +++ b/src/bin/rewind_daemon.rs
 @@ -7,8 +7,6 @@ use std::sync::{Arc, Mutex, OnceLock};
@@ -357,7 +411,15 @@ index 07ab24b..24a9e07 100644
  use windows::core::PCWSTR;
  use windows::Win32::Foundation::{
      CloseHandle, ERROR_ALREADY_EXISTS, HANDLE, HWND, LPARAM, LRESULT, POINT, WPARAM,
-@@ -672,10 +670,14 @@ fn save_clip_immediate(core: &Arc<Mutex<DaemonCore>>, play_feedback: bool) -> Re
+@@ -494,6 +492,7 @@ impl DaemonCore {
+             recording_target_name: self.recording_target_name.clone(),
+             active_audio_apps: self.active_audio_apps.clone(),
+             voice_trigger_status: self.voice_trigger.status(),
++            mic_level: rewind::audio::mic_level(),
+         }
+     }
+ }
+@@ -672,10 +671,14 @@ fn save_clip_immediate(core: &Arc<Mutex<DaemonCore>>, play_feedback: bool) -> Re
          for _ in 0..45 {
              live_pkts.extend(temp_pipe.capture_and_encode_frame());
              if let Some(ga) = &mut temp_ga {
@@ -374,7 +436,7 @@ index 07ab24b..24a9e07 100644
              }
              thread::sleep(Duration::from_millis(25));
          }
-@@ -2851,11 +2853,6 @@ fn main() {
+@@ -2851,11 +2854,6 @@ fn main() {
          });
      });
  
@@ -386,7 +448,7 @@ index 07ab24b..24a9e07 100644
  
      unsafe {
          let hinst = GetModuleHandleW(None).unwrap_or_default();
-@@ -2943,7 +2940,6 @@ fn main() {
+@@ -2943,7 +2941,6 @@ fn main() {
          }
      }
      let _ = ipc_thread.join();
@@ -394,7 +456,7 @@ index 07ab24b..24a9e07 100644
      let _ = prune_thread.join();
      let pending: Vec<thread::JoinHandle<()>> = core
          .lock()
-@@ -2964,114 +2960,3 @@ fn main() {
+@@ -2964,114 +2961,3 @@ fn main() {
          let _ = CloseHandle(mutex_handle);
      }
  }
@@ -1517,6 +1579,19 @@ index b77b9b9..8b9e3bb 100644
 -        _ => return None,
 -    })
 -}
+diff --git a/src/ipc.rs b/src/ipc.rs
+index 6f06e32..5e4362a 100644
+--- a/src/ipc.rs
++++ b/src/ipc.rs
+@@ -79,6 +79,8 @@ pub struct DaemonSnapshot {
+     pub active_audio_apps: Vec<String>,
+     #[serde(default)]
+     pub voice_trigger_status: Option<String>,
++    #[serde(default)]
++    pub mic_level: f32,
+ }
+ 
+ #[allow(clippy::large_enum_variant)]
 diff --git a/src/lib.rs b/src/lib.rs
 index 8e66759..0025b84 100644
 --- a/src/lib.rs
@@ -1530,7 +1605,7 @@ index 8e66759..0025b84 100644
  pub mod game_detector;
  pub mod game_icons;
 diff --git a/src/state.rs b/src/state.rs
-index f6fd012..5052baa 100644
+index f6fd012..737f624 100644
 --- a/src/state.rs
 +++ b/src/state.rs
 @@ -103,7 +103,6 @@ pub enum ActivePopup {
@@ -1572,8 +1647,37 @@ index f6fd012..5052baa 100644
              Self::System => "System & Startup",
              Self::Updates => "Updates",
          }
+@@ -1120,6 +1116,10 @@ impl RewindUiState {
+             0.25
+         } else if minimized || !focused {
+             1.5
++        } else if self.active_tab == NavTab::Settings
++            && self.settings_category == SettingsCategory::Audio
++        {
++            0.1
+         } else if self.snapshot.recording_active || self.export_rx.is_some() {
+             0.25
+         } else {
+@@ -1137,6 +1137,10 @@ impl RewindUiState {
+             1500
+         } else if self.snapshot.recording_active {
+             150
++        } else if self.active_tab == NavTab::Settings
++            && self.settings_category == SettingsCategory::Audio
++        {
++            80
+         } else {
+             1000
+         };
+@@ -2278,5 +2282,6 @@ fn empty_snapshot() -> DaemonSnapshot {
+         recording_target_name: None,
+         active_audio_apps: Vec::new(),
+         voice_trigger_status: None,
++        mic_level: 0.0,
+     }
+ }
 diff --git a/src/ui.rs b/src/ui.rs
-index 6772a1a..1b93c5b 100644
+index 6772a1a..1c5eb60 100644
 --- a/src/ui.rs
 +++ b/src/ui.rs
 @@ -3761,7 +3761,6 @@ fn render_settings(
@@ -1666,10 +1770,12 @@ index 6772a1a..1b93c5b 100644
                  if show_cat(
                      SettingsCategory::Games,
                      "game detection custom ignored exe executable",
-@@ -4775,7 +4715,39 @@ fn render_settings(
+@@ -4775,7 +4715,41 @@ fn render_settings(
                              ) {
                                  cfg_changed = true;
                              }
++                            ui.add_space(6.0);
++                            mic_level_row(ui, state.snapshot.mic_level, accent.color());
 +                            ui.add_space(4.0);
 +                            settings_row(
 +                                ui,
@@ -1706,7 +1812,7 @@ index 6772a1a..1b93c5b 100644
  
                          settings_divider(ui);
  
-@@ -5870,7 +5842,6 @@ fn render_active_popover(
+@@ -5870,7 +5844,6 @@ fn render_active_popover(
          | ActivePopup::SettingsVoiceApp
          | ActivePopup::SettingsMusicApp => (240.0, true),
          ActivePopup::SettingsCustomGameApp | ActivePopup::SettingsIgnoredGameApp => (284.0, true),
@@ -1714,7 +1820,7 @@ index 6772a1a..1b93c5b 100644
          ActivePopup::None => return None,
      };
  
-@@ -6543,16 +6514,6 @@ fn render_active_popover(
+@@ -6543,16 +6516,6 @@ fn render_active_popover(
                                      });
                              }
                          }
@@ -1731,7 +1837,7 @@ index 6772a1a..1b93c5b 100644
                          ActivePopup::None => {}
                      }
                  });
-@@ -10468,6 +10429,27 @@ fn settings_row(
+@@ -10468,6 +10431,73 @@ fn settings_row(
      });
  }
  
@@ -1756,10 +1862,56 @@ index 6772a1a..1b93c5b 100644
 +    changed
 +}
 +
++fn mic_level_row(ui: &mut Ui, level: f32, accent: Color32) {
++    let level = if level.is_finite() { level.clamp(0.0, 1.0) } else { 0.0 };
++    let db = if level > 0.0005 {
++        20.0 * level.log10()
++    } else {
++        -60.0
++    };
++    let frac = ((db + 60.0) / 60.0).clamp(0.0, 1.0);
++    let db_text = format!("{:.0} dB", db.round());
++    ui.horizontal(|ui| {
++        ui.add_space(44.0);
++        ui.label(RichText::new(tr_ui("Mic Level")).size(11.0).color(TEXT_MUTED));
++        ui.add_space(8.0);
++        let slider_w = (ui.available_width() - 48.0).max(120.0);
++        ui.allocate_ui(Vec2::new(slider_w, 18.0), |ui| {
++            let (rect, _) =
++                ui.allocate_exact_size(Vec2::new(ui.available_width().max(60.0), 18.0), Sense::hover());
++            let track_r = Rect::from_min_max(
++                Pos2::new(rect.left() + 6.0, rect.center().y - 3.0),
++                Pos2::new(rect.right() - 6.0, rect.center().y + 3.0),
++            );
++            ui.painter()
++                .rect_filled(track_r, Rounding::same(3.0), track_bg());
++            if frac > 0.001 {
++                let fill_r = Rect::from_min_max(
++                    track_r.left_top(),
++                    Pos2::new(track_r.left() + frac * track_r.width(), track_r.bottom()),
++                );
++                let fill_color = if db > -3.0 {
++                    Color32::from_rgb(232, 96, 96)
++                } else if db > -12.0 {
++                    Color32::from_rgb(236, 190, 92)
++                } else {
++                    accent
++                };
++                ui.painter()
++                    .rect_filled(fill_r, Rounding::same(3.0), fill_color);
++            }
++        });
++        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
++            ui.label(RichText::new(db_text).size(12.0).color(TEXT_PRIMARY));
++        });
++    });
++    ui.ctx().request_repaint_after(std::time::Duration::from_millis(80));
++}
++
  fn volume_row(ui: &mut Ui, id_salt: &str, vol: &mut u32, accent: Color32) -> bool {
      let mut changed = false;
      ui.horizontal(|ui| {
-@@ -12758,31 +12740,6 @@ fn render_onboarding_and_tour(ctx: &egui::Context, state: &mut RewindUiState, no
+@@ -12758,31 +12788,6 @@ fn render_onboarding_and_tour(ctx: &egui::Context, state: &mut RewindUiState, no
                                      state.snapshot.config.onboarding_completed = true;
                                      state.push_config_update(now_secs);
                                  }
