@@ -1,5 +1,5 @@
 diff --git a/src/audio.rs b/src/audio.rs
-index 533a8e8..3f5ef8a 100644
+index 533a8e8..e8b26ad 100644
 --- a/src/audio.rs
 +++ b/src/audio.rs
 @@ -1,5 +1,6 @@
@@ -104,7 +104,7 @@ index 533a8e8..3f5ef8a 100644
          self.scratch_pcm.clear();
          unsafe {
              match self.capture_client.GetNextPacketSize() {
-@@ -1118,6 +1145,10 @@ impl WasapiTrackStream {
+@@ -1118,19 +1145,256 @@ impl WasapiTrackStream {
              }
          }
          if self.track == PacketTrack::MicAudio && self.scratch_pcm.len() > start_len {
@@ -115,18 +115,21 @@ index 533a8e8..3f5ef8a 100644
              let slice = &mut self.scratch_pcm[start_len..];
              let mut peak_l = 0_i32;
              let mut peak_r = 0_i32;
-@@ -1126,11 +1157,244 @@ impl WasapiTrackStream {
-                 peak_r = peak_r.max((i16::from_le_bytes([stereo[2], stereo[3]]) as i32).abs());
-             }
-             mirror_silent_mic_channel(slice, peak_l, peak_r);
 +            let mut sum_sq = 0.0_f64;
 +            let mut n = 0_u64;
-+            for stereo in slice.as_chunks::<4>().0 {
-+                let l = i16::from_le_bytes([stereo[0], stereo[1]]) as f64 / 32768.0;
-+                let r = i16::from_le_bytes([stereo[2], stereo[3]]) as f64 / 32768.0;
-+                sum_sq += l * l + r * r;
+             for stereo in slice.as_chunks::<4>().0 {
+-                peak_l = peak_l.max((i16::from_le_bytes([stereo[0], stereo[1]]) as i32).abs());
+-                peak_r = peak_r.max((i16::from_le_bytes([stereo[2], stereo[3]]) as i32).abs());
++                let l = i16::from_le_bytes([stereo[0], stereo[1]]) as i32;
++                let r = i16::from_le_bytes([stereo[2], stereo[3]]) as i32;
++                peak_l = peak_l.max(l.abs());
++                peak_r = peak_r.max(r.abs());
++                let lf = l as f64 / 32768.0;
++                let rf = r as f64 / 32768.0;
++                sum_sq += lf * lf + rf * rf;
 +                n += 2;
-+            }
+             }
+             mirror_silent_mic_channel(slice, peak_l, peak_r);
 +            if n > 0 {
 +                set_mic_level((sum_sq / n as f64).sqrt() as f32);
 +            }
@@ -572,7 +575,7 @@ index 07ab24b..6312023 100644
 -    client.disconnect();
 -}
 diff --git a/src/config.rs b/src/config.rs
-index 0fc9dc6..0a9bbeb 100644
+index 0fc9dc6..2873b6f 100644
 --- a/src/config.rs
 +++ b/src/config.rs
 @@ -435,6 +435,10 @@ pub struct AppConfig {
@@ -586,7 +589,16 @@ index 0fc9dc6..0a9bbeb 100644
      #[serde(default)]
      pub clip_editor_enabled: bool,
      #[serde(alias = "multi_track_audio")]
-@@ -537,23 +541,16 @@ pub struct AppConfig {
+@@ -486,8 +490,6 @@ pub struct AppConfig {
+     pub custom_games: Vec<String>,
+     pub ignored_games: Vec<String>,
+     pub onboarding_completed: bool,
+-    pub discord_rich_presence: bool,
+-    pub discord_app_id: String,
+     #[serde(default)]
+     pub clip_post_buffer_secs: u32,
+     #[serde(default)]
+@@ -537,23 +539,16 @@ pub struct AppConfig {
  #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
  pub enum AppLanguage {
      #[default]
@@ -612,7 +624,7 @@ index 0fc9dc6..0a9bbeb 100644
          }
      }
  }
-@@ -577,6 +574,8 @@ impl Default for AppConfig {
+@@ -577,6 +572,8 @@ impl Default for AppConfig {
              mic_device: "Default Input Device".to_owned(),
              mic_enabled: true,
              mic_volume: 85,
@@ -621,7 +633,25 @@ index 0fc9dc6..0a9bbeb 100644
              clip_editor_enabled: false,
              separate_audio_tracks: false,
              audio_tracks_v2_migrated: true,
-@@ -670,6 +669,14 @@ fn default_voice_audio_volume() -> u32 {
+@@ -611,8 +608,6 @@ impl Default for AppConfig {
+             custom_games: Vec::new(),
+             ignored_games: Vec::new(),
+             onboarding_completed: false,
+-            discord_rich_presence: true,
+-            discord_app_id: DEFAULT_DISCORD_APP_ID.to_owned(),
+             clip_post_buffer_secs: 0,
+             suppress_recording_close_prompt: false,
+             capture_sharpen: SharpenLevel::Off,
+@@ -648,8 +643,6 @@ fn default_last_export_preset() -> String {
+     "discord".to_owned()
+ }
+ 
+-pub const DEFAULT_DISCORD_APP_ID: &str = "1574498981218746409";
+-
+ fn default_hotkey_toggle_recording() -> String {
+     "F10".to_owned()
+ }
+@@ -670,6 +663,14 @@ fn default_voice_audio_volume() -> u32 {
      100
  }
  
@@ -636,6 +666,16 @@ index 0fc9dc6..0a9bbeb 100644
  fn default_music_app() -> String {
      "Spotify.exe".to_owned()
  }
+@@ -687,9 +688,6 @@ pub fn normalize_loaded_config(mut cfg: AppConfig) -> AppConfig {
+         cfg.separate_audio_tracks = false;
+         cfg.audio_tracks_v2_migrated = true;
+     }
+-    if cfg.discord_app_id.trim().is_empty() {
+-        cfg.discord_app_id = DEFAULT_DISCORD_APP_ID.to_owned();
+-    }
+     if cfg.clips_folder.trim().is_empty() {
+         cfg.clips_folder = default_clips_folder().to_string_lossy().into_owned();
+     }
 diff --git a/src/discord_rpc.rs b/src/discord_rpc.rs
 deleted file mode 100644
 index 5a5130b..0000000
@@ -1605,7 +1645,7 @@ index 8e66759..0025b84 100644
  pub mod game_detector;
  pub mod game_icons;
 diff --git a/src/state.rs b/src/state.rs
-index f6fd012..737f624 100644
+index f6fd012..3a6caff 100644
 --- a/src/state.rs
 +++ b/src/state.rs
 @@ -103,7 +103,6 @@ pub enum ActivePopup {
@@ -1647,29 +1687,33 @@ index f6fd012..737f624 100644
              Self::System => "System & Startup",
              Self::Updates => "Updates",
          }
-@@ -1120,6 +1116,10 @@ impl RewindUiState {
+@@ -1120,6 +1116,12 @@ impl RewindUiState {
              0.25
          } else if minimized || !focused {
              1.5
 +        } else if self.active_tab == NavTab::Settings
 +            && self.settings_category == SettingsCategory::Audio
++            && self.snapshot.capture_active
++            && self.snapshot.config.mic_enabled
 +        {
 +            0.1
          } else if self.snapshot.recording_active || self.export_rx.is_some() {
              0.25
          } else {
-@@ -1137,6 +1137,10 @@ impl RewindUiState {
+@@ -1137,6 +1139,12 @@ impl RewindUiState {
              1500
          } else if self.snapshot.recording_active {
              150
 +        } else if self.active_tab == NavTab::Settings
 +            && self.settings_category == SettingsCategory::Audio
++            && self.snapshot.capture_active
++            && self.snapshot.config.mic_enabled
 +        {
 +            80
          } else {
              1000
          };
-@@ -2278,5 +2282,6 @@ fn empty_snapshot() -> DaemonSnapshot {
+@@ -2278,5 +2286,6 @@ fn empty_snapshot() -> DaemonSnapshot {
          recording_target_name: None,
          active_audio_apps: Vec::new(),
          voice_trigger_status: None,
