@@ -1,5 +1,5 @@
 diff --git a/src/audio.rs b/src/audio.rs
-index 55af2c6..9240260 100644
+index 55af2c6..efa293d 100644
 --- a/src/audio.rs
 +++ b/src/audio.rs
 @@ -1,5 +1,6 @@
@@ -147,7 +147,7 @@ index 55af2c6..9240260 100644
 +/// Target RMS level (-12 dBFS) when the target level slider is at 100%.
 +const AGC_TARGET_MAX: f32 = 0.25;
 +/// Lower gain clamp (-12 dB): loud input is only pulled down gently.
-+const AGC_MIN_GAIN: f32 = 0.25;
++const AGC_MIN_GAIN: f32 = 0.5;
 +/// Upper gain clamp (+34 dB): silence is never amplified into a wall of noise.
 +const AGC_MAX_GAIN: f32 = 50.0;
 +/// Lowest noise floor (-62 dBFS RMS) the AGC uses.
@@ -157,20 +157,20 @@ index 55af2c6..9240260 100644
 +/// Most added noise RMS (-44 dBFS): caps the gain in a noisy room.
 +const AGC_NOISE_CEIL: f32 = 0.006;
 +/// Frames the gain is held after sound stops before it eases back to 1.0 (0.15 s).
-+const AGC_HOLD_FRAMES: u32 = 7_200; // ~150 ms, short gaps between words keep the boost
++const AGC_HOLD_FRAMES: u32 = 14_400; // ~300 ms, pauses in noisy game chat keep the boost
 +/// Peak level the limiter holds the signal under (-1 dBFS).
 +const AGC_LIMIT_LEVEL: f32 = 0.891;
 +
 +// One-pole smoothing coefficients for 48 kHz frames.
 +const AGC_RMS_SMOOTH: f32 = 0.0014; // ~15 ms, level falls slowly after sound stops
 +const AGC_RMS_ATTACK: f32 = 0.006; // ~3.5 ms, level rises fast at the start of a word
-+const AGC_GAIN_ATTACK: f32 = 0.001; // ~21 ms, gain eases down on loud sounds
++const AGC_GAIN_ATTACK: f32 = 0.0006; // ~35 ms, gain eases down on loud sounds
 +const AGC_GAIN_BOOST: f32 = 0.0035; // ~6 ms, boost comes up fast at the start of a word
-+const AGC_SILENCE_DECAY: f32 = 0.0008; // ~26 ms, gain settles to 1.0 fast after a pause
++const AGC_SILENCE_DECAY: f32 = 0.0004; // ~50 ms, gain settles to 1.0 after a long pause
 +const AGC_LIMIT_ATTACK: f32 = 0.005; // ~5 ms, limiter eases into a loud peak
 +const AGC_LIMIT_RELEASE: f32 = 0.0002; // ~100 ms, limiter lets go
 +const AGC_NOISE_DOWN: f32 = 0.002; // ~10 ms, noise floor follows a quieter room down
-+const AGC_NOISE_UP: f32 = 0.00003; // ~0.7 s, noise floor follows a slightly louder room up
++const AGC_NOISE_UP: f32 = 0.000008; // ~2.6 s, noise floor follows a slightly louder room up slowly
 +const AGC_HP_COEF: f32 = 0.98958; // one-pole ~80 Hz high-pass on the input
 +
 +/// Per-stream automatic gain control for the microphone track.
@@ -264,7 +264,7 @@ index 55af2c6..9240260 100644
 +            // never raises it.
 +            if rms < self.noise {
 +                self.noise += (rms - self.noise) * AGC_NOISE_DOWN;
-+            } else if rms < self.noise * 3.0 {
++            } else if rms < self.noise * 1.8 {
 +                self.noise += (rms - self.noise) * AGC_NOISE_UP;
 +            }
 +            let floor = (self.noise * 1.6).clamp(AGC_MIN_FLOOR, AGC_MAX_FLOOR);
@@ -1846,10 +1846,169 @@ index 53f02c4..33114d2 100644
              120
          } else if minimized || !focused {
 diff --git a/src/ui.rs b/src/ui.rs
-index 4643eaf..1fbc2d8 100644
+index 4643eaf..15df6cf 100644
 --- a/src/ui.rs
 +++ b/src/ui.rs
-@@ -6831,7 +6831,6 @@ fn settings_medal_icon(cat: SettingsCategory) -> UiIcon {
+@@ -3950,77 +3950,11 @@ fn render_medal_card(
+         ui.ctx()
+             .data_mut(|d| d.insert_temp(Id::new("medal_card_hover_seen"), true));
+     }
+-    if ptr_over && state.card_hover_id != Some(clip.id) {
+-        state.card_hover_id = Some(clip.id);
+-        state.card_hover_since = grid.now_secs;
+-        state.clear_card_preview();
+-    }
+-    if !ptr_over && state.card_hover_id == Some(clip.id) {
++    if state.card_hover_id == Some(clip.id) && !ptr_over {
+         state.card_hover_id = None;
+         state.clear_card_preview();
+     }
+-    let preview_active = state.card_hover_id == Some(clip.id)
+-        && !grid.selection_active
+-        && (grid.now_secs - state.card_hover_since) >= 0.55;
+-    if state.card_hover_id == Some(clip.id) {
+-        if preview_active {
+-            if state.card_preview_path.as_deref() != Some(clip.file_path.as_str()) {
+-                let max_w = ((card_w * ui.ctx().pixels_per_point()) as u32).clamp(480, 960);
+-                state.card_preview = rewind::player::PreviewPlaybackDecoder::open(
+-                    std::path::Path::new(&clip.file_path),
+-                    max_w,
+-                    Some(ui.ctx().clone()),
+-                );
+-                state.card_preview_audio = if state.card_preview_muted {
+-                    None
+-                } else {
+-                    rewind::player::PreviewAudioPlayer::start(
+-                        std::path::Path::new(&clip.file_path),
+-                        clip.duration_secs,
+-                    )
+-                };
+-                state.card_preview_path = Some(clip.file_path.clone());
+-                state.card_preview_tex = None;
+-            }
+-            let mut got = None;
+-            if let Some(dec) = &state.card_preview {
+-                got = dec.take_latest();
+-            }
+-            if let Some((_seq, w, h, rgba)) = got {
+-                let sz = [w as usize, h as usize];
+-                let img = egui::ColorImage::from_rgba_unmultiplied(sz, &rgba);
+-                match state.card_preview_tex.as_mut() {
+-                    Some((p, tex)) if p == &clip.file_path && tex.size() == sz => {
+-                        tex.set(img, egui::TextureOptions::LINEAR);
+-                    }
+-                    _ => {
+-                        let tex = ui.ctx().load_texture(
+-                            format!("card_preview_{}", clip.id),
+-                            img,
+-                            egui::TextureOptions::LINEAR,
+-                        );
+-                        state.card_preview_tex = Some((clip.file_path.clone(), tex));
+-                    }
+-                }
+-            }
+-            ui.ctx().request_repaint();
+-        } else {
+-            ui.ctx().request_repaint();
+-        }
+-    }
+-    let preview_tex = if preview_active {
+-        state
+-            .card_preview_tex
+-            .as_ref()
+-            .filter(|(p, _)| p == &clip.file_path)
+-            .map(|(_, t)| t.clone())
+-    } else {
+-        None
+-    };
+-    let thumb_tex = match preview_tex {
+-        Some(t) => Some(t),
+-        None => state.get_or_load_thumbnail(ui.ctx(), &clip.thumb_path),
+-    };
++    let thumb_tex = state.get_or_load_thumbnail(ui.ctx(), &clip.thumb_path);
+     let thumb_fade = ui.ctx().animate_bool_with_time(
+         Id::new(("medal_thumb_fade", clip.id)),
+         thumb_tex.is_some(),
+@@ -4165,68 +4099,6 @@ fn render_medal_card(
+         );
+     }
+ 
+-    let mut mute_clicked = false;
+-    if hover_t > 0.01 {
+-        let mute_c = Pos2::new(thumb_rect.left() + 20.0, thumb_rect.bottom() - 20.0);
+-        let mute_hit = Rect::from_center_size(mute_c, Vec2::splat(36.0));
+-        let mute_resp = ui.interact(
+-            mute_hit,
+-            Id::new(("medal_mute", slot.salt, clip.id)),
+-            Sense::click(),
+-        );
+-        let mute_h = ui.ctx().animate_bool_with_time(
+-            Id::new(("medal_mute_h", slot.salt, clip.id)),
+-            mute_resp.hovered(),
+-            0.12,
+-        );
+-        let p = ui.painter();
+-        let fill_a = ((150.0 + 35.0 * mute_h) * hover_t) as u8;
+-        p.circle_filled(mute_c, 14.0, Color32::from_rgba_unmultiplied(10, 10, 12, fill_a));
+-        let glyph_col = Color32::from_rgba_unmultiplied(255, 255, 255, (255.0 * hover_t) as u8);
+-        if state.card_preview_muted {
+-            paint_medal_svg(
+-                p,
+-                mute_c,
+-                18.0,
+-                glyph_col,
+-                MEDAL_SVG_VOL_MUTED_VERTS,
+-                MEDAL_SVG_VOL_MUTED_TRIS,
+-            );
+-        } else {
+-            paint_medal_svg(
+-                p,
+-                mute_c,
+-                18.0,
+-                glyph_col,
+-                MEDAL_SVG_VOL_HIGH_VERTS,
+-                MEDAL_SVG_VOL_HIGH_TRIS,
+-            );
+-        }
+-        let mute_tip = if state.card_preview_muted {
+-            "Unmute"
+-        } else {
+-            "Mute"
+-        };
+-        mute_clicked = mute_resp
+-            .on_hover_text(mute_tip)
+-            .on_hover_cursor(CursorIcon::PointingHand)
+-            .clicked();
+-    }
+-    if mute_clicked {
+-        state.card_preview_muted = !state.card_preview_muted;
+-        if state.card_preview_muted {
+-            state.card_preview_audio = None;
+-        } else if preview_active
+-            && state.card_preview_audio.is_none()
+-            && state.card_preview_path.as_deref() == Some(clip.file_path.as_str())
+-        {
+-            state.card_preview_audio = rewind::player::PreviewAudioPlayer::start(
+-                std::path::Path::new(&clip.file_path),
+-                clip.duration_secs,
+-            );
+-        }
+-    }
+-
+     let footer_top = thumb_rect.bottom() + 10.0;
+     let tile = Rect::from_min_size(
+         Pos2::new(card_rect.left(), footer_top),
+@@ -4292,9 +4164,6 @@ fn render_medal_card(
+         state.dispatch_ipc(IpcRequest::ToggleFavorite { id: clip.id }, grid.now_secs);
+         return true;
+     }
+-    if mute_clicked {
+-        return true;
+-    }
+     if card_resp.secondary_clicked() {
+         if let Some(pos) = ui.ctx().pointer_interact_pos() {
+             state.clip_context_menu = Some((clip.id, pos));
+@@ -6831,7 +6700,6 @@ fn settings_medal_icon(cat: SettingsCategory) -> UiIcon {
          SettingsCategory::Games => UiIcon::Grid,
          SettingsCategory::Storage => UiIcon::Folder,
          SettingsCategory::Personalization => UiIcon::Palette,
@@ -1857,7 +2016,7 @@ index 4643eaf..1fbc2d8 100644
          SettingsCategory::System => UiIcon::Gear,
          SettingsCategory::Updates => UiIcon::Bell,
      }
-@@ -6854,9 +6853,6 @@ fn settings_medal_description(cat: SettingsCategory) -> &'static str {
+@@ -6854,9 +6722,6 @@ fn settings_medal_description(cat: SettingsCategory) -> &'static str {
          SettingsCategory::Personalization => {
              "Change how Rewind looks, including theme, profile, background, and accent color."
          }
@@ -1867,7 +2026,7 @@ index 4643eaf..1fbc2d8 100644
          SettingsCategory::System => "Control startup, tray, language, and system-level behavior.",
          SettingsCategory::Updates => "Check for updates and see what's new in Rewind.",
      }
-@@ -6878,7 +6874,6 @@ const MEDAL_SETTINGS_GROUPS: &[(&str, &[SettingsCategory])] = &[
+@@ -6878,7 +6743,6 @@ const MEDAL_SETTINGS_GROUPS: &[(&str, &[SettingsCategory])] = &[
          "USER SETTINGS",
          &[
              SettingsCategory::Personalization,
@@ -1875,7 +2034,7 @@ index 4643eaf..1fbc2d8 100644
          ],
      ),
      (
-@@ -7142,7 +7137,6 @@ fn render_settings(
+@@ -7142,7 +7006,6 @@ fn render_settings(
                          SettingsCategory::Games => UiIcon::Grid,
                          SettingsCategory::Storage => UiIcon::Folder,
                          SettingsCategory::Personalization => UiIcon::Palette,
@@ -1883,7 +2042,7 @@ index 4643eaf..1fbc2d8 100644
                          SettingsCategory::System => UiIcon::Gear,
                          SettingsCategory::Updates => UiIcon::Bell,
                      };
-@@ -7479,11 +7473,7 @@ fn render_settings(
+@@ -7479,11 +7342,7 @@ fn render_settings(
                              rewind::i18n::tr(lang, "Voice Clip Trigger (\"Rewind, clip that\")"),
                              &format!(
                                  "{} · {voice_status}",
@@ -1896,7 +2055,7 @@ index 4643eaf..1fbc2d8 100644
                              ),
                              |ui| {
                                  if toggle_switch(
-@@ -7908,33 +7898,6 @@ fn render_settings(
+@@ -7908,33 +7767,6 @@ fn render_settings(
                      let lang = state.snapshot.config.language;
                      settings_section_header(ui, tr_sys(lang, "System & Startup"), None);
                      settings_card(ui, |ui| {
@@ -1930,7 +2089,7 @@ index 4643eaf..1fbc2d8 100644
                          settings_row(
                              ui,
                              UiIcon::Gear,
-@@ -8017,34 +7980,6 @@ fn render_settings(
+@@ -8017,34 +7849,6 @@ fn render_settings(
                      ui.add_space(18.0);
                  }
  
@@ -1965,7 +2124,7 @@ index 4643eaf..1fbc2d8 100644
                  if show_cat(
                      SettingsCategory::Games,
                      "game detection custom ignored exe executable",
-@@ -8259,7 +8194,46 @@ fn render_settings(
+@@ -8259,7 +8063,46 @@ fn render_settings(
                              ) {
                                  cfg_changed = true;
                              }
@@ -2012,7 +2171,7 @@ index 4643eaf..1fbc2d8 100644
  
                          settings_divider(ui);
  
-@@ -9477,7 +9451,6 @@ fn render_active_popover(
+@@ -9477,7 +9320,6 @@ fn render_active_popover(
          | ActivePopup::SettingsVoiceApp
          | ActivePopup::SettingsMusicApp => (240.0, true),
          ActivePopup::SettingsCustomGameApp | ActivePopup::SettingsIgnoredGameApp => (284.0, true),
@@ -2020,7 +2179,7 @@ index 4643eaf..1fbc2d8 100644
          ActivePopup::None => return None,
      };
  
-@@ -10155,16 +10128,6 @@ fn render_active_popover(
+@@ -10155,16 +9997,6 @@ fn render_active_popover(
                                      });
                              }
                          }
@@ -2037,7 +2196,7 @@ index 4643eaf..1fbc2d8 100644
                          ActivePopup::None => {}
                      }
                  });
-@@ -16136,6 +16099,83 @@ fn settings_row(
+@@ -16136,6 +15968,83 @@ fn settings_row(
      });
  }
  
@@ -2121,7 +2280,7 @@ index 4643eaf..1fbc2d8 100644
  fn volume_row(ui: &mut Ui, id_salt: &str, vol: &mut u32, accent: Color32) -> bool {
      let mut changed = false;
      ui.horizontal(|ui| {
-@@ -18953,31 +18993,6 @@ fn render_onboarding_and_tour(ctx: &egui::Context, state: &mut RewindUiState, no
+@@ -18953,31 +18862,6 @@ fn render_onboarding_and_tour(ctx: &egui::Context, state: &mut RewindUiState, no
                                      state.snapshot.config.onboarding_completed = true;
                                      state.push_config_update(now_secs);
                                  }
