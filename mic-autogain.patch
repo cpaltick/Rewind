@@ -1846,10 +1846,36 @@ index 53f02c4..33114d2 100644
              120
          } else if minimized || !focused {
 diff --git a/src/ui.rs b/src/ui.rs
-index 4643eaf..20b6f0c 100644
+index 4643eaf..1fbc2d8 100644
 --- a/src/ui.rs
 +++ b/src/ui.rs
-@@ -7142,7 +7142,6 @@ fn render_settings(
+@@ -6831,7 +6831,6 @@ fn settings_medal_icon(cat: SettingsCategory) -> UiIcon {
+         SettingsCategory::Games => UiIcon::Grid,
+         SettingsCategory::Storage => UiIcon::Folder,
+         SettingsCategory::Personalization => UiIcon::Palette,
+-        SettingsCategory::Discord => UiIcon::Codec,
+         SettingsCategory::System => UiIcon::Gear,
+         SettingsCategory::Updates => UiIcon::Bell,
+     }
+@@ -6854,9 +6853,6 @@ fn settings_medal_description(cat: SettingsCategory) -> &'static str {
+         SettingsCategory::Personalization => {
+             "Change how Rewind looks, including theme, profile, background, and accent color."
+         }
+-        SettingsCategory::Discord => {
+-            "Show what you are playing in Discord while Rewind is running."
+-        }
+         SettingsCategory::System => "Control startup, tray, language, and system-level behavior.",
+         SettingsCategory::Updates => "Check for updates and see what's new in Rewind.",
+     }
+@@ -6878,7 +6874,6 @@ const MEDAL_SETTINGS_GROUPS: &[(&str, &[SettingsCategory])] = &[
+         "USER SETTINGS",
+         &[
+             SettingsCategory::Personalization,
+-            SettingsCategory::Discord,
+         ],
+     ),
+     (
+@@ -7142,7 +7137,6 @@ fn render_settings(
                          SettingsCategory::Games => UiIcon::Grid,
                          SettingsCategory::Storage => UiIcon::Folder,
                          SettingsCategory::Personalization => UiIcon::Palette,
@@ -1857,7 +1883,7 @@ index 4643eaf..20b6f0c 100644
                          SettingsCategory::System => UiIcon::Gear,
                          SettingsCategory::Updates => UiIcon::Bell,
                      };
-@@ -7479,11 +7478,7 @@ fn render_settings(
+@@ -7479,11 +7473,7 @@ fn render_settings(
                              rewind::i18n::tr(lang, "Voice Clip Trigger (\"Rewind, clip that\")"),
                              &format!(
                                  "{} · {voice_status}",
@@ -1870,7 +1896,7 @@ index 4643eaf..20b6f0c 100644
                              ),
                              |ui| {
                                  if toggle_switch(
-@@ -7908,33 +7903,6 @@ fn render_settings(
+@@ -7908,33 +7898,6 @@ fn render_settings(
                      let lang = state.snapshot.config.language;
                      settings_section_header(ui, tr_sys(lang, "System & Startup"), None);
                      settings_card(ui, |ui| {
@@ -1904,7 +1930,7 @@ index 4643eaf..20b6f0c 100644
                          settings_row(
                              ui,
                              UiIcon::Gear,
-@@ -8017,34 +7985,6 @@ fn render_settings(
+@@ -8017,34 +7980,6 @@ fn render_settings(
                      ui.add_space(18.0);
                  }
  
@@ -1939,7 +1965,7 @@ index 4643eaf..20b6f0c 100644
                  if show_cat(
                      SettingsCategory::Games,
                      "game detection custom ignored exe executable",
-@@ -8259,7 +8199,46 @@ fn render_settings(
+@@ -8259,7 +8194,46 @@ fn render_settings(
                              ) {
                                  cfg_changed = true;
                              }
@@ -1954,7 +1980,7 @@ index 4643eaf..20b6f0c 100644
 +                            settings_row(
 +                                ui,
 +                                UiIcon::Mic,
-+                                TEXT_MUTED,
++                                text_muted(),
 +                                "Automatic Mic Gain",
 +                                "Boosts quiet microphones to your target level and limits peaks (max +34 dB)",
 +                                |ui| {
@@ -1986,7 +2012,7 @@ index 4643eaf..20b6f0c 100644
  
                          settings_divider(ui);
  
-@@ -9477,7 +9456,6 @@ fn render_active_popover(
+@@ -9477,7 +9451,6 @@ fn render_active_popover(
          | ActivePopup::SettingsVoiceApp
          | ActivePopup::SettingsMusicApp => (240.0, true),
          ActivePopup::SettingsCustomGameApp | ActivePopup::SettingsIgnoredGameApp => (284.0, true),
@@ -1994,7 +2020,7 @@ index 4643eaf..20b6f0c 100644
          ActivePopup::None => return None,
      };
  
-@@ -10155,16 +10133,6 @@ fn render_active_popover(
+@@ -10155,16 +10128,6 @@ fn render_active_popover(
                                      });
                              }
                          }
@@ -2011,7 +2037,7 @@ index 4643eaf..20b6f0c 100644
                          ActivePopup::None => {}
                      }
                  });
-@@ -16136,6 +16104,83 @@ fn settings_row(
+@@ -16136,6 +16099,83 @@ fn settings_row(
      });
  }
  
@@ -2019,7 +2045,7 @@ index 4643eaf..20b6f0c 100644
 +    let mut changed = false;
 +    ui.horizontal(|ui| {
 +        ui.add_space(44.0);
-+        ui.label(RichText::new(tr_ui("Target Loudness")).size(11.0).color(TEXT_MUTED));
++        ui.label(RichText::new(tr_ui("Target Loudness")).size(11.0).color(text_muted()));
 +        ui.add_space(8.0);
 +        let slider_w = (ui.available_width() - 48.0).max(120.0);
 +        ui.allocate_ui(Vec2::new(slider_w, 18.0), |ui| {
@@ -2030,7 +2056,7 @@ index 4643eaf..20b6f0c 100644
 +            }
 +        });
 +        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-+            ui.label(RichText::new(format!("{}%", *vol)).size(12.0).color(TEXT_PRIMARY));
++            ui.label(RichText::new(format!("{}%", *vol)).size(12.0).color(text_primary()));
 +        });
 +    });
 +    changed
@@ -2047,7 +2073,7 @@ index 4643eaf..20b6f0c 100644
 +    let db_text = format!("{:.0} dB", db.round());
 +    ui.horizontal(|ui| {
 +        ui.add_space(44.0);
-+        ui.label(RichText::new(tr_ui("Mic Level")).size(11.0).color(TEXT_MUTED));
++        ui.label(RichText::new(tr_ui("Mic Level")).size(11.0).color(text_muted()));
 +        ui.add_space(8.0);
 +        let slider_w = (ui.available_width() - 48.0).max(120.0);
 +        ui.allocate_ui(Vec2::new(slider_w, 18.0), |ui| {
@@ -2076,7 +2102,7 @@ index 4643eaf..20b6f0c 100644
 +            }
 +        });
 +        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-+            ui.label(RichText::new(db_text).size(12.0).color(TEXT_PRIMARY));
++            ui.label(RichText::new(db_text).size(12.0).color(text_primary()));
 +        });
 +    });
 +    if !capture_active {
@@ -2085,7 +2111,7 @@ index 4643eaf..20b6f0c 100644
 +            ui.label(
 +                RichText::new(tr_ui("Start replay to see your mic level"))
 +                    .size(10.0)
-+                    .color(TEXT_MUTED),
++                    .color(text_muted()),
 +            );
 +        });
 +    }
@@ -2095,7 +2121,7 @@ index 4643eaf..20b6f0c 100644
  fn volume_row(ui: &mut Ui, id_salt: &str, vol: &mut u32, accent: Color32) -> bool {
      let mut changed = false;
      ui.horizontal(|ui| {
-@@ -18953,31 +18998,6 @@ fn render_onboarding_and_tour(ctx: &egui::Context, state: &mut RewindUiState, no
+@@ -18953,31 +18993,6 @@ fn render_onboarding_and_tour(ctx: &egui::Context, state: &mut RewindUiState, no
                                      state.snapshot.config.onboarding_completed = true;
                                      state.push_config_update(now_secs);
                                  }
