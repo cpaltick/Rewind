@@ -402,7 +402,7 @@ index 55af2c6..efa293d 100644
                  self.mic_qpc = 0;
              } else {
 diff --git a/src/bin/rewind_daemon.rs b/src/bin/rewind_daemon.rs
-index 4bb8b2e..3cda999 100644
+index 0291b86..897a696 100644
 --- a/src/bin/rewind_daemon.rs
 +++ b/src/bin/rewind_daemon.rs
 @@ -7,8 +7,6 @@ use std::sync::{Arc, Mutex, OnceLock};
@@ -414,7 +414,7 @@ index 4bb8b2e..3cda999 100644
  use windows::core::PCWSTR;
  use windows::Win32::Foundation::{
      CloseHandle, ERROR_ALREADY_EXISTS, HANDLE, HWND, LPARAM, LRESULT, POINT, WPARAM,
-@@ -688,10 +686,14 @@ fn save_clip_immediate(core: &Arc<Mutex<DaemonCore>>, play_feedback: bool) -> Re
+@@ -998,10 +996,14 @@ fn save_clip_immediate_with_meta(
          for _ in 0..45 {
              live_pkts.extend(temp_pipe.capture_and_encode_frame());
              if let Some(ga) = &mut temp_ga {
@@ -431,7 +431,7 @@ index 4bb8b2e..3cda999 100644
              }
              thread::sleep(Duration::from_millis(25));
          }
-@@ -1058,6 +1060,7 @@ fn handle_ipc_request(
+@@ -1384,6 +1386,7 @@ fn handle_ipc_request(
              };
              IpcResponse::ok_snapshot(g.snapshot(), None)
          }
@@ -439,7 +439,7 @@ index 4bb8b2e..3cda999 100644
          IpcRequest::SetReplay(on) => {
              let Ok(mut g) = core.lock() else {
                  return IpcResponse::err("Daemon lock failed");
-@@ -1122,6 +1125,7 @@ fn handle_ipc_request(
+@@ -1461,6 +1464,7 @@ fn handle_ipc_request(
              snapshot: None,
              restarting: false,
              external_sources: None,
@@ -447,7 +447,7 @@ index 4bb8b2e..3cda999 100644
          },
          IpcRequest::SaveClipNow => match trigger_save_clip(core) {
              Ok(msg) => {
-@@ -1687,6 +1691,7 @@ fn handle_ipc_request(
+@@ -2027,6 +2031,7 @@ fn handle_ipc_request(
                  snapshot: None,
                  restarting: false,
                  external_sources: None,
@@ -455,7 +455,7 @@ index 4bb8b2e..3cda999 100644
              }
          }
      }
-@@ -3005,11 +3010,6 @@ fn main() {
+@@ -3390,11 +3395,6 @@ fn main() {
          });
      });
  
@@ -465,17 +465,17 @@ index 4bb8b2e..3cda999 100644
 -        run_discord_rpc_loop(rpc_core.clone(), rpc_stop.clone());
 -    });
  
-     unsafe {
-         let hinst = GetModuleHandleW(None).unwrap_or_default();
-@@ -3097,7 +3097,6 @@ fn main() {
+     let ac_core = core.clone();
+     let ac_stop = stop.clone();
+@@ -3488,7 +3488,6 @@ fn main() {
          }
      }
      let _ = ipc_thread.join();
 -    let _ = rpc_thread.join();
+     let _ = auto_clip_thread.join();
      let _ = prune_thread.join();
      let pending: Vec<thread::JoinHandle<()>> = core
-         .lock()
-@@ -3118,114 +3117,3 @@ fn main() {
+@@ -3510,114 +3509,3 @@ fn main() {
          let _ = CloseHandle(mutex_handle);
      }
  }
@@ -591,7 +591,7 @@ index 4bb8b2e..3cda999 100644
 -    client.disconnect();
 -}
 diff --git a/src/config.rs b/src/config.rs
-index 4e80708..1184eb1 100644
+index 7bd3d7e..b2c2352 100644
 --- a/src/config.rs
 +++ b/src/config.rs
 @@ -454,6 +454,10 @@ pub struct AppConfig {
@@ -614,7 +614,7 @@ index 4e80708..1184eb1 100644
      #[serde(default)]
      pub clip_post_buffer_secs: u32,
      #[serde(default)]
-@@ -560,23 +562,16 @@ pub struct AppConfig {
+@@ -789,23 +791,16 @@ impl AutoClipConfig {
  #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
  pub enum AppLanguage {
      #[default]
@@ -640,7 +640,7 @@ index 4e80708..1184eb1 100644
          }
      }
  }
-@@ -600,6 +595,8 @@ impl Default for AppConfig {
+@@ -829,6 +824,8 @@ impl Default for AppConfig {
              mic_device: "Default Input Device".to_owned(),
              mic_enabled: true,
              mic_volume: 85,
@@ -649,7 +649,7 @@ index 4e80708..1184eb1 100644
              clip_editor_enabled: false,
              separate_audio_tracks: false,
              audio_tracks_v2_migrated: true,
-@@ -635,8 +632,6 @@ impl Default for AppConfig {
+@@ -864,8 +861,6 @@ impl Default for AppConfig {
              custom_games: Vec::new(),
              ignored_games: Vec::new(),
              onboarding_completed: false,
@@ -658,7 +658,7 @@ index 4e80708..1184eb1 100644
              clip_post_buffer_secs: 0,
              suppress_recording_close_prompt: false,
              capture_sharpen: SharpenLevel::Off,
-@@ -673,8 +668,6 @@ fn default_last_export_preset() -> String {
+@@ -904,8 +899,6 @@ fn default_last_export_preset() -> String {
      "discord".to_owned()
  }
  
@@ -667,7 +667,7 @@ index 4e80708..1184eb1 100644
  fn default_hotkey_toggle_recording() -> String {
      "F10".to_owned()
  }
-@@ -695,6 +688,14 @@ fn default_voice_audio_volume() -> u32 {
+@@ -926,6 +919,14 @@ fn default_voice_audio_volume() -> u32 {
      100
  }
  
@@ -682,7 +682,7 @@ index 4e80708..1184eb1 100644
  fn default_music_app() -> String {
      "Spotify.exe".to_owned()
  }
-@@ -712,9 +713,6 @@ pub fn normalize_loaded_config(mut cfg: AppConfig) -> AppConfig {
+@@ -943,9 +944,6 @@ pub fn normalize_loaded_config(mut cfg: AppConfig) -> AppConfig {
          cfg.separate_audio_tracks = false;
          cfg.audio_tracks_v2_migrated = true;
      }
@@ -952,10 +952,10 @@ index 5a5130b..0000000
 -    Some((op, val))
 -}
 diff --git a/src/i18n.rs b/src/i18n.rs
-index 985d02e..8b9e3bb 100644
+index 851ef7d..8b9e3bb 100644
 --- a/src/i18n.rs
 +++ b/src/i18n.rs
-@@ -7,679 +7,5 @@ pub fn tr(lang: AppLanguage, en: &'static str) -> &'static str {
+@@ -7,735 +7,5 @@ pub fn tr(lang: AppLanguage, en: &'static str) -> &'static str {
  pub fn tr_dyn(lang: AppLanguage, en: &str) -> &str {
      match lang {
          AppLanguage::English => en,
@@ -1296,6 +1296,34 @@ index 985d02e..8b9e3bb 100644
 -        "Hide" => "Ausblenden",
 -        "Preview" => "Vorschau",
 -        "Capturing Desktop..." => "Nehme Desktop auf...",
+-        "Auto Clipper" => "Auto-Clipper",
+-        "Auto Clips" => "Auto-Clips",
+-        "Auto On" => "Auto Ein",
+-        "Auto" => "Auto",
+-        "Auto Clipper is enabled (click to turn off)" => "Auto-Clipper ist aktiviert (klicken zum Ausschalten)",
+-        "Auto Clipper is off (click to turn on)" => "Auto-Clipper ist aus (klicken zum Einschalten)",
+-        "click to toggle" => "klicken zum Umschalten",
+-        "Automatically save clips on game events" => "Clips bei Spielereignissen automatisch speichern",
+-        "CS2 Game State Integration (GSI)" => "CS2 Game State Integration (GSI)",
+-        "Detect CS2 kills, multi-kills, aces, and round wins via local GSI" => "CS2-Kills, Multi-Kills, Aces und Rundensiege per lokalem GSI erkennen",
+-        "League of Legends Live Client" => "League of Legends Live Client",
+-        "Detect League of Legends kills, multi-kills, and victories via Live Client API" => "LoL-Kills, Multi-Kills und Siege per Live Client API erkennen",
+-        "Audio Excitement Spikes" => "Audio-Spannungsspitzen",
+-        "Trigger clips on sudden game/mic excitement peaks" => "Clips bei plötzlichen Spiel-/Mikrofon-Peaks auslösen",
+-        "Kills" => "Kills",
+-        "Save clips for individual eliminations" => "Clips für einzelne Eliminierungen speichern",
+-        "Multi-Kills" => "Multi-Kills",
+-        "Save clips for double kills, triples, and aces" => "Clips für Doppel-, Dreifach-Kills und Aces speichern",
+-        "Wins / Clutch" => "Siege / Clutch",
+-        "Save clips for round wins, clutches, and match victories" => "Clips für Rundensiege, Clutches und Matchsiege speichern",
+-        "Merge Window" => "Zusammenführungsfenster",
+-        "Combine consecutive events within this window into one clip" => "Aufeinanderfolgende Ereignisse in diesem Fenster zu einem Clip verbinden",
+-        "Cooldown" => "Abklingzeit",
+-        "Minimum wait after saving an auto clip before starting another" => "Mindestwartezeit nach einem Auto-Clip bis zum nächsten",
+-        "Auto Clipping" => "Automatisches Clippen",
+-        "Automatic Event Detection" => "Automatische Ereigniserkennung",
+-        "Auto Clipping Games" => "Auto-Clipping-Spiele",
+-        "Search Games" => "Spiele suchen",
 -        _ => return None,
 -    })
 -}
@@ -1632,22 +1660,50 @@ index 985d02e..8b9e3bb 100644
 -        "Hide" => "Απόκρυψη",
 -        "Preview" => "Προεπισκόπηση",
 -        "Capturing Desktop..." => "Καταγραφή επιφάνειας...",
+-        "Auto Clipper" => "Αυτόματο Κλιπ",
+-        "Auto Clips" => "Αυτόματα Κλιπ",
+-        "Auto On" => "Αυτόματο Ενεργό",
+-        "Auto" => "Αυτόματο",
+-        "Auto Clipper is enabled (click to turn off)" => "Το Αυτόματο Κλιπ είναι ενεργό (κλικ για απενεργοποίηση)",
+-        "Auto Clipper is off (click to turn on)" => "Το Αυτόματο Κλιπ είναι ανενεργό (κλικ για ενεργοποίηση)",
+-        "click to toggle" => "κλικ για εναλλαγή",
+-        "Automatically save clips on game events" => "Αυτόματη αποθήκευση κλιπ σε συμβάντα παιχνιδιού",
+-        "CS2 Game State Integration (GSI)" => "CS2 Game State Integration (GSI)",
+-        "Detect CS2 kills, multi-kills, aces, and round wins via local GSI" => "Εντοπισμός kills, multi-kills, aces και νικών γύρου στο CS2 μέσω τοπικού GSI",
+-        "League of Legends Live Client" => "League of Legends Live Client",
+-        "Detect League of Legends kills, multi-kills, and victories via Live Client API" => "Εντοπισμός kills, multi-kills και νικών στο LoL μέσω Live Client API",
+-        "Audio Excitement Spikes" => "Κορυφώσεις έντασης ήχου",
+-        "Trigger clips on sudden game/mic excitement peaks" => "Ενεργοποίηση κλιπ σε απότομες κορυφώσεις ήχου παιχνιδιού/μικροφώνου",
+-        "Kills" => "Kills",
+-        "Save clips for individual eliminations" => "Αποθήκευση κλιπ για μεμονωμένα kills",
+-        "Multi-Kills" => "Multi-Kills",
+-        "Save clips for double kills, triples, and aces" => "Αποθήκευση κλιπ για double, triple kills και aces",
+-        "Wins / Clutch" => "Νίκες / Clutch",
+-        "Save clips for round wins, clutches, and match victories" => "Αποθήκευση κλιπ για νίκες γύρου, clutches και νίκες αγώνα",
+-        "Merge Window" => "Παράθυρο συγχώνευσης",
+-        "Combine consecutive events within this window into one clip" => "Συνδυασμός διαδοχικών συμβάντων σε ένα κλιπ εντός αυτού του παραθύρου",
+-        "Cooldown" => "Χρόνος αναμονής",
+-        "Minimum wait after saving an auto clip before starting another" => "Ελάχιστη αναμονή μετά από ένα αυτόματο κλιπ πριν το επόμενο",
+-        "Auto Clipping" => "Αυτόματο Κλιπάρισμα",
+-        "Automatic Event Detection" => "Αυτόματος Εντοπισμός Συμβάντων",
+-        "Auto Clipping Games" => "Παιχνίδια Αυτόματου Κλιπ",
+-        "Search Games" => "Αναζήτηση παιχνιδιών",
 -        _ => return None,
 -    })
 -}
 diff --git a/src/ipc.rs b/src/ipc.rs
-index 8d799f9..f224778 100644
+index 4066b71..b79ec3a 100644
 --- a/src/ipc.rs
 +++ b/src/ipc.rs
-@@ -86,6 +86,7 @@ pub struct DaemonSnapshot {
+@@ -88,6 +88,7 @@ pub struct DaemonSnapshot {
  #[serde(tag = "cmd", content = "payload")]
  pub enum IpcRequest {
      GetSnapshot,
 +    GetMicLevel,
      SetReplay(bool),
      SetMicEnabled(bool),
-     SetCaptureSource(Option<String>),
-@@ -132,6 +133,8 @@ pub struct IpcResponse {
+     SetAutoClipEnabled(bool),
+@@ -135,6 +136,8 @@ pub struct IpcResponse {
      pub restarting: bool,
      #[serde(default)]
      pub external_sources: Option<Vec<ExternalClipSource>>,
@@ -1656,7 +1712,7 @@ index 8d799f9..f224778 100644
  }
  
  impl IpcResponse {
-@@ -143,6 +146,19 @@ impl IpcResponse {
+@@ -146,6 +149,19 @@ impl IpcResponse {
              snapshot: Some(snapshot),
              restarting: false,
              external_sources: None,
@@ -1676,7 +1732,7 @@ index 8d799f9..f224778 100644
          }
      }
  
-@@ -154,6 +170,7 @@ impl IpcResponse {
+@@ -157,6 +173,7 @@ impl IpcResponse {
              snapshot: None,
              restarting: false,
              external_sources: None,
@@ -1685,11 +1741,11 @@ index 8d799f9..f224778 100644
      }
  }
 diff --git a/src/lib.rs b/src/lib.rs
-index 8e66759..0025b84 100644
+index 6da9e75..da9c377 100644
 --- a/src/lib.rs
 +++ b/src/lib.rs
-@@ -2,7 +2,6 @@ pub mod app_icon;
- pub mod audio;
+@@ -3,7 +3,6 @@ pub mod audio;
+ pub mod auto_clip;
  pub mod capture;
  pub mod config;
 -pub mod discord_rpc;
@@ -1697,10 +1753,10 @@ index 8e66759..0025b84 100644
  pub mod game_detector;
  pub mod game_icons;
 diff --git a/src/state.rs b/src/state.rs
-index 53f02c4..33114d2 100644
+index d337821..94cda26 100644
 --- a/src/state.rs
 +++ b/src/state.rs
-@@ -131,7 +131,6 @@ pub enum ActivePopup {
+@@ -134,7 +134,6 @@ pub enum ActivePopup {
      SettingsMusicApp,
      SettingsCustomGameApp,
      SettingsIgnoredGameApp,
@@ -1708,7 +1764,7 @@ index 53f02c4..33114d2 100644
  }
  
  #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-@@ -162,13 +161,12 @@ pub enum SettingsCategory {
+@@ -166,13 +165,12 @@ pub enum SettingsCategory {
      Games,
      Storage,
      Personalization,
@@ -1718,12 +1774,12 @@ index 53f02c4..33114d2 100644
  }
  
  impl SettingsCategory {
--    pub const ALL: [Self; 10] = [
-+    pub const ALL: [Self; 9] = [
+-    pub const ALL: [Self; 11] = [
++    pub const ALL: [Self; 10] = [
          Self::Capture,
          Self::Clipping,
-         Self::Audio,
-@@ -176,7 +174,6 @@ impl SettingsCategory {
+         Self::AutoClipping,
+@@ -181,7 +179,6 @@ impl SettingsCategory {
          Self::Games,
          Self::Storage,
          Self::Personalization,
@@ -1731,7 +1787,7 @@ index 53f02c4..33114d2 100644
          Self::System,
          Self::Updates,
      ];
-@@ -190,7 +187,6 @@ impl SettingsCategory {
+@@ -196,7 +193,6 @@ impl SettingsCategory {
              Self::Games => "Game Detection",
              Self::Storage => "Storage",
              Self::Personalization => "Personalization",
@@ -1739,7 +1795,7 @@ index 53f02c4..33114d2 100644
              Self::System => "System & Startup",
              Self::Updates => "Updates",
          }
-@@ -362,6 +358,9 @@ pub struct RewindUiState {
+@@ -368,6 +364,9 @@ pub struct RewindUiState {
      pub snapshot_loaded: bool,
      pub daemon_connecting_since: Option<f64>,
      pub last_poll_secs: f64,
@@ -1749,7 +1805,7 @@ index 53f02c4..33114d2 100644
  
      pub active_tab: NavTab,
      pub history: Vec<NavTab>,
-@@ -566,13 +565,17 @@ impl RewindUiState {
+@@ -577,13 +576,17 @@ impl RewindUiState {
          let (avatar_tx, avatar_rx) = mpsc::channel::<(String, Option<ColorImage>)>();
          let (reveal_tx, reveal_rx) = mpsc::channel::<bool>();
          let snapshot_inflight = Arc::new(AtomicBool::new(false));
@@ -1767,7 +1823,7 @@ index 53f02c4..33114d2 100644
                  mutations: Arc<AtomicU32>,
                  armed: bool,
              }
-@@ -581,6 +584,8 @@ impl RewindUiState {
+@@ -592,6 +595,8 @@ impl RewindUiState {
                      if self.armed {
                          if self.is_snap {
                              self.inflight.store(false, Ordering::Release);
@@ -1776,7 +1832,7 @@ index 53f02c4..33114d2 100644
                          } else {
                              self.mutations.fetch_sub(1, Ordering::AcqRel);
                          }
-@@ -590,9 +595,12 @@ impl RewindUiState {
+@@ -601,9 +606,12 @@ impl RewindUiState {
              thread::spawn(move || {
                  while let Ok(req) = req_rx.recv() {
                      let is_snap = matches!(req, IpcRequest::GetSnapshot);
@@ -1789,7 +1845,7 @@ index 53f02c4..33114d2 100644
                          mutations: Arc::clone(&mutations_bg),
                          armed: true,
                      };
-@@ -610,6 +618,8 @@ impl RewindUiState {
+@@ -621,6 +629,8 @@ impl RewindUiState {
                      guard.armed = false;
                      if is_snap {
                          inflight_bg.store(false, Ordering::Release);
@@ -1798,7 +1854,7 @@ index 53f02c4..33114d2 100644
                      } else {
                          mutations_bg.fetch_sub(1, Ordering::AcqRel);
                      }
-@@ -626,6 +636,9 @@ impl RewindUiState {
+@@ -637,6 +647,9 @@ impl RewindUiState {
              daemon_connected: connected,
              snapshot_loaded: false,
              last_poll_secs: 0.0,
@@ -1808,7 +1864,7 @@ index 53f02c4..33114d2 100644
              snapshot_inflight,
              ipc_mutations_inflight,
  
-@@ -823,7 +836,7 @@ impl RewindUiState {
+@@ -839,7 +852,7 @@ impl RewindUiState {
      }
  
      pub fn send_async(&self, req: IpcRequest) {
@@ -1817,7 +1873,7 @@ index 53f02c4..33114d2 100644
          if is_mutation {
              self.ipc_mutations_inflight.fetch_add(1, Ordering::AcqRel);
          }
-@@ -1052,6 +1065,9 @@ impl RewindUiState {
+@@ -1071,6 +1084,9 @@ impl RewindUiState {
                              self.apply_snapshot(snap, now_secs);
                          }
                      }
@@ -1827,7 +1883,7 @@ index 53f02c4..33114d2 100644
                      if let Some(sources) = resp.external_sources {
                          self.external_selected = vec![true; sources.len()];
                          self.external_sources = sources;
-@@ -1192,6 +1208,17 @@ impl RewindUiState {
+@@ -1211,6 +1227,17 @@ impl RewindUiState {
              self.last_poll_secs = now_secs;
              self.send_async(IpcRequest::GetSnapshot);
          }
@@ -1846,10 +1902,10 @@ index 53f02c4..33114d2 100644
              120
          } else if minimized || !focused {
 diff --git a/src/ui.rs b/src/ui.rs
-index 4643eaf..15df6cf 100644
+index f383323..506d3a9 100644
 --- a/src/ui.rs
 +++ b/src/ui.rs
-@@ -3950,77 +3950,11 @@ fn render_medal_card(
+@@ -3881,77 +3881,11 @@ fn render_medal_card(
          ui.ctx()
              .data_mut(|d| d.insert_temp(Id::new("medal_card_hover_seen"), true));
      }
@@ -1929,7 +1985,7 @@ index 4643eaf..15df6cf 100644
      let thumb_fade = ui.ctx().animate_bool_with_time(
          Id::new(("medal_thumb_fade", clip.id)),
          thumb_tex.is_some(),
-@@ -4165,68 +4099,6 @@ fn render_medal_card(
+@@ -4098,68 +4032,6 @@ fn render_medal_card(
          );
      }
  
@@ -1998,7 +2054,7 @@ index 4643eaf..15df6cf 100644
      let footer_top = thumb_rect.bottom() + 10.0;
      let tile = Rect::from_min_size(
          Pos2::new(card_rect.left(), footer_top),
-@@ -4292,9 +4164,6 @@ fn render_medal_card(
+@@ -4225,9 +4097,6 @@ fn render_medal_card(
          state.dispatch_ipc(IpcRequest::ToggleFavorite { id: clip.id }, grid.now_secs);
          return true;
      }
@@ -2008,7 +2064,7 @@ index 4643eaf..15df6cf 100644
      if card_resp.secondary_clicked() {
          if let Some(pos) = ui.ctx().pointer_interact_pos() {
              state.clip_context_menu = Some((clip.id, pos));
-@@ -6831,7 +6700,6 @@ fn settings_medal_icon(cat: SettingsCategory) -> UiIcon {
+@@ -6768,7 +6637,6 @@ fn settings_medal_icon(cat: SettingsCategory) -> UiIcon {
          SettingsCategory::Games => UiIcon::Grid,
          SettingsCategory::Storage => UiIcon::Folder,
          SettingsCategory::Personalization => UiIcon::Palette,
@@ -2016,7 +2072,7 @@ index 4643eaf..15df6cf 100644
          SettingsCategory::System => UiIcon::Gear,
          SettingsCategory::Updates => UiIcon::Bell,
      }
-@@ -6854,9 +6722,6 @@ fn settings_medal_description(cat: SettingsCategory) -> &'static str {
+@@ -6794,9 +6662,6 @@ fn settings_medal_description(cat: SettingsCategory) -> &'static str {
          SettingsCategory::Personalization => {
              "Change how Rewind looks, including theme, profile, background, and accent color."
          }
@@ -2026,7 +2082,7 @@ index 4643eaf..15df6cf 100644
          SettingsCategory::System => "Control startup, tray, language, and system-level behavior.",
          SettingsCategory::Updates => "Check for updates and see what's new in Rewind.",
      }
-@@ -6878,7 +6743,6 @@ const MEDAL_SETTINGS_GROUPS: &[(&str, &[SettingsCategory])] = &[
+@@ -6819,7 +6684,6 @@ const MEDAL_SETTINGS_GROUPS: &[(&str, &[SettingsCategory])] = &[
          "USER SETTINGS",
          &[
              SettingsCategory::Personalization,
@@ -2034,7 +2090,7 @@ index 4643eaf..15df6cf 100644
          ],
      ),
      (
-@@ -7142,7 +7006,6 @@ fn render_settings(
+@@ -7084,7 +6948,6 @@ fn render_settings(
                          SettingsCategory::Games => UiIcon::Grid,
                          SettingsCategory::Storage => UiIcon::Folder,
                          SettingsCategory::Personalization => UiIcon::Palette,
@@ -2042,7 +2098,7 @@ index 4643eaf..15df6cf 100644
                          SettingsCategory::System => UiIcon::Gear,
                          SettingsCategory::Updates => UiIcon::Bell,
                      };
-@@ -7479,11 +7342,7 @@ fn render_settings(
+@@ -7421,11 +7284,7 @@ fn render_settings(
                              rewind::i18n::tr(lang, "Voice Clip Trigger (\"Rewind, clip that\")"),
                              &format!(
                                  "{} · {voice_status}",
@@ -2055,7 +2111,7 @@ index 4643eaf..15df6cf 100644
                              ),
                              |ui| {
                                  if toggle_switch(
-@@ -7908,33 +7767,6 @@ fn render_settings(
+@@ -8291,33 +8150,6 @@ fn render_settings(
                      let lang = state.snapshot.config.language;
                      settings_section_header(ui, tr_sys(lang, "System & Startup"), None);
                      settings_card(ui, |ui| {
@@ -2089,7 +2145,7 @@ index 4643eaf..15df6cf 100644
                          settings_row(
                              ui,
                              UiIcon::Gear,
-@@ -8017,34 +7849,6 @@ fn render_settings(
+@@ -8400,34 +8232,6 @@ fn render_settings(
                      ui.add_space(18.0);
                  }
  
@@ -2124,7 +2180,7 @@ index 4643eaf..15df6cf 100644
                  if show_cat(
                      SettingsCategory::Games,
                      "game detection custom ignored exe executable",
-@@ -8259,7 +8063,46 @@ fn render_settings(
+@@ -8642,7 +8446,46 @@ fn render_settings(
                              ) {
                                  cfg_changed = true;
                              }
@@ -2171,7 +2227,7 @@ index 4643eaf..15df6cf 100644
  
                          settings_divider(ui);
  
-@@ -9477,7 +9320,6 @@ fn render_active_popover(
+@@ -9861,7 +9704,6 @@ fn render_active_popover(
          | ActivePopup::SettingsVoiceApp
          | ActivePopup::SettingsMusicApp => (240.0, true),
          ActivePopup::SettingsCustomGameApp | ActivePopup::SettingsIgnoredGameApp => (284.0, true),
@@ -2179,7 +2235,7 @@ index 4643eaf..15df6cf 100644
          ActivePopup::None => return None,
      };
  
-@@ -10155,16 +9997,6 @@ fn render_active_popover(
+@@ -11150,16 +10992,6 @@ fn render_active_popover(
                                      });
                              }
                          }
@@ -2196,7 +2252,7 @@ index 4643eaf..15df6cf 100644
                          ActivePopup::None => {}
                      }
                  });
-@@ -16136,6 +15968,83 @@ fn settings_row(
+@@ -17188,6 +17020,83 @@ fn settings_row(
      });
  }
  
@@ -2280,7 +2336,7 @@ index 4643eaf..15df6cf 100644
  fn volume_row(ui: &mut Ui, id_salt: &str, vol: &mut u32, accent: Color32) -> bool {
      let mut changed = false;
      ui.horizontal(|ui| {
-@@ -18953,31 +18862,6 @@ fn render_onboarding_and_tour(ctx: &egui::Context, state: &mut RewindUiState, no
+@@ -20411,31 +20320,6 @@ fn render_onboarding_and_tour(ctx: &egui::Context, state: &mut RewindUiState, no
                                      state.snapshot.config.onboarding_completed = true;
                                      state.push_config_update(now_secs);
                                  }
