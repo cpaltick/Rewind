@@ -4,9 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (for example v1.7.0-agc11)"
+        description: "Release tag (for example v1.7.1-agc13)"
         required: true
-        default: "v1.7.0-agc11"
+        default: "v1.7.1-agc13"
 
 permissions:
   contents: write
@@ -50,7 +50,7 @@ jobs:
           tag_name: ${{ inputs.tag }}
           name: Rewind ${{ inputs.tag }} (mic auto gain)
           body: |
-            Rewind 1.7.0 with the mic auto gain patch.
+            Rewind 1.7.1 with the mic auto gain patch.
 
             What the mic auto gain does:
             - Boosts quiet microphones to your target level.
