@@ -6,7 +6,7 @@ on:
       tag:
         description: "Release tag (for example v1.7.3-agc14)"
         required: true
-        default: "v1.7.3-agc14"
+        default: "v1.7.3-agc15"
 
 permissions:
   contents: write
@@ -73,6 +73,7 @@ jobs:
           - It keeps your voice clear when other players talk in game voice chat.
           - Settings -> Audio has a Target Loudness slider and a live mic level meter.
           - Clip cards in the library have no hover preview. Thumbnails always show.
+          - The clip hotkey now works in the tray. If no game is found, it captures the desktop.
           - Rewind is English only. Discord Rich Presence is removed.
 
           ## How to use
