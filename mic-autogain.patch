@@ -1756,7 +1756,7 @@ index d6e3072..f4986dc 100644
  pub mod enhance;
  pub mod game_detector;
 diff --git a/src/state.rs b/src/state.rs
-index 9140e7b..6ef83bb 100644
+index 9140e7b..f7a2064 100644
 --- a/src/state.rs
 +++ b/src/state.rs
 @@ -134,7 +134,6 @@ pub enum ActivePopup {
@@ -1767,7 +1767,7 @@ index 9140e7b..6ef83bb 100644
      SettingsOverlayMode,
      SettingsOverlayPosition,
  }
-@@ -171,7 +170,6 @@ pub enum SettingsCategory {
+@@ -171,13 +170,12 @@ pub enum SettingsCategory {
      Games,
      Storage,
      Personalization,
@@ -1775,6 +1775,13 @@ index 9140e7b..6ef83bb 100644
      System,
      Updates,
  }
+ 
+ impl SettingsCategory {
+-    pub const ALL: [Self; 13] = [
++    pub const ALL: [Self; 12] = [
+         Self::Capture,
+         Self::Clipping,
+         Self::Snipping,
 @@ -188,7 +186,6 @@ impl SettingsCategory {
          Self::Games,
          Self::Storage,
