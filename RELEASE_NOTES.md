@@ -1,26 +1,17 @@
-# Rewind v1.7.1
+# Rewind v1.7.3
 
-A bug-fix release addressing the issues reported after `v1.7.0`, alongside the first **Auto Clip (Alpha)** preview and **Medal** theme polish.
+Rewind v1.7.3 fixes built-in player playback freezes and playhead jitter, makes the Snipping Tool launch reliably from its hotkey and the "Take Snip" button, and removes all administrator/UAC requirements.
 
 ## Bug Fixes
-- **AV1 Hardware Encoder Detection**: Fixed AV1 showing as unavailable on systems that already supported AV1 hardware encoding by probing the hardware encoder MFT directly without requiring the AV1 Video Extension decoder.
-- **H.264 Encoding & Green Top Line**: Fixed odd-sized window captures rebuilding the D3D11 VideoProcessor every frame, tuned CQP/rate-control caps and GOP settings to eliminate heavy macroblocking, and wired `MF_MT_MINIMUM_DISPLAY_APERTURE` `crop_y` + NV12 UV bounds checks to remove the green top line during playback.
-- **Full-Duration Replay Clips (Rocket League & High-Res)**: Updated the daemon ring-buffer byte budget once actual capture dimensions are known so high-resolution or 120 fps sessions no longer truncate replays down to ~1 second.
-- **Game Icons vs. Easy Anti-Cheat**: Expanded UE4/UE5 `Binaries/Win64` executable scanning and parent-directory checks so games launching via `start_protected_game.exe` resolve their real game icon instead of the EAC icon, with zero-key public fallbacks for popular titles.
-- **FiveM Fullscreen Exclusive Detection**: Fixed FiveM window matching so Fullscreen Exclusive and borderless sessions are detected and clipped reliably.
-- **10-Minute Encode Cap + Unlimited Lossless Trim**: Disabled re-encoding presets (`Discord < 20 MB`, `Custom Cap`, `H.264 Compatible`) on segments over 10 minutes without leaving the progress bar stuck at `0%`, while keeping lossless **Original Quality** trimming working at any video length.
-- **Settings → Games Alignment**: Matched control heights, `6px` rounding, and proportional row widths across `Recognized Game Executables` and `Ignored Executables & Apps`.
+- **Built-in Player Freezes & Playhead Jitter**: The player now preloads and maintains a 4-8 frame decode queue fed by the decoder thread without blocking UI renders or stalling `ReadSample`. The master clock and reported playhead are strictly monotonic during normal playback (only seeking/scrubbing or loop wrap can jump backward), out-of-order or missing audio/video PTS are handled cleanly, and the UI keeps repainting while playing.
+- **Snipping Tool Launch Failures**: `rewind-snip.exe` is now built and packaged into `Rewind-Setup-x64.exe`. Missing or failed launches surface a visible error event/toast instead of failing silently. Startup early-exits are fixed or logged: mutex creation failure, bitmap allocation on multi-GPU/RDP/HDR setups (32-bpp DIBSection fallback), window class/window creation failures, and foreground/topmost activation.
+- **No Administrator Rights / UAC**: Removed the daemon's `runas` self-relaunch so Rewind always starts at normal user integrity. "Start with Windows" now uses a per-user `HKCU\...\Run` entry at normal privileges and removes the legacy `\RewindCaptureDaemon` highest-privilege scheduled task. The installer no longer uses an elevated `taskkill` fallback and no longer shows a UAC prompt. The IPC pipe remains Medium integrity (no-write-up).
+- **Installer Target Detection**: Setup now prefers the recorded installation (`Uninstall\Rewind\InstallLocation` and `%LOCALAPPDATA%\Programs\Rewind`) before its own folder, so running setup from a build/dist folder upgrades the real install instead of installing into that folder.
 
-## New: Auto Clip (Alpha)
-- **Event-Driven Highlights**: Automatically saves clips from universal audio excitement peaks, **CS2 / Dota 2** local GSI, **League of Legends** Live Client API, and **Rocket League / Minecraft** log watchers with configurable merge windows and cooldowns.
-- **Dedicated Settings & Top-Bar Status**: Added **Settings → Auto Clipping** with per-game event toggles and a live top-bar status indicator (`Off`, `Paused`, `Listening`, `Triggered`).
-- **Low-Overhead & Anticheat-Safe**: Polls only the active game's sanctioned local endpoint/log (zero memory reading, zero DLL/hook injection, enforced by automated regression checks).
-
-## Medal Theme Polish
-- **Recorder Popover**: Unified top-left source status (`Recorder Disabled` / `Waiting For Game` / `Desktop` / active game) with a Medal-style Recorder popover featuring live multi-monitor preview cards, instant Display 2 switching, `Stop Desktop Capture`, and a inline Microphone Source selector + waveform mute toggle.
-- **Icons, Chrome & Controls**: Updated Medal top bar (`48px`), left sidebar (`52px`), solid/geometric Medal icons, bordered action/split buttons, borderless red Trash button, and `36px` dropdown inputs.
+## Notes
+- Clip hotkeys and the Snipping Tool hotkey are blocked by Windows while an elevated (administrator) game window has focus; running games normally avoids this.
+- Binaries remain unsigned (SmartScreen prompt expected). In-app updates verify SHA-256 and launch the new installer.
 
 ## Installation & Verification
 - Download and run **`Rewind-Setup-x64.exe`** to install or update (or `Rewind-Setup-x64.exe --silent` for unattended install).
-- **Note**: Binaries are unsigned (Windows SmartScreen prompt expected) and in-app updates are verified by SHA-256 digest only.
 - **Checksums**: See attached `Rewind-Setup-x64.exe.sha256` and `Rewind-Setup-x64.exe.md5`.

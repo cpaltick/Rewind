@@ -831,6 +831,13 @@ struct HwVideoReader {
     zero_copy: bool,
 }
 
+enum ReadFrameResult {
+    Frame(f32, BlitResult),
+    Eof,
+    TimedOut,
+    Error,
+}
+
 impl HwVideoReader {
     fn open(path: &Path, initial_zero_copy: bool) -> Result<Self, String> {
         if !path.exists() {
@@ -1184,8 +1191,17 @@ impl HwVideoReader {
             let out = if !ptr.is_null() && len > 0 {
                 let raw = std::slice::from_raw_parts(ptr, len as usize);
                 if self.is_nv12 {
-                    let need = (self.stride as usize)
-                        .checked_mul(self.coded_height as usize)
+                    let stride_u = (self.stride as usize)
+                        .max(self.width.saturating_add(self.crop_x) as usize)
+                        .max(1);
+                    let vis_h = self.height.saturating_add(self.crop_y) as usize;
+                    let coded_h = if (self.coded_height as usize) > vis_h {
+                        self.coded_height as usize
+                    } else {
+                        ((raw.len() * 2) / (3 * stride_u)).max(vis_h)
+                    };
+                    let need = stride_u
+                        .checked_mul(coded_h)
                         .and_then(|v| v.checked_mul(3))
                         .map(|v| v / 2);
                     if self.width <= 16384
@@ -1200,8 +1216,8 @@ impl HwVideoReader {
                             Some(BlitResult::Nv12(Nv12Frame {
                                 width: self.width,
                                 height: self.height,
-                                stride: self.stride,
-                                coded_height: self.coded_height,
+                                stride: stride_u as u32,
+                                coded_height: coded_h as u32,
                                 crop_x: self.crop_x,
                                 crop_y: self.crop_y,
                                 yuv_matrix_bit: self.yuv_matrix_bit,
@@ -1212,8 +1228,10 @@ impl HwVideoReader {
                         } else {
                             Some(BlitResult::Image(nv12_to_full_color_image(
                                 raw,
-                                self.stride,
-                                self.coded_height,
+                                stride_u as u32,
+                                coded_h as u32,
+                                self.crop_x,
+                                self.crop_y,
                                 self.width,
                                 self.height,
                                 self.nominal_range,
@@ -1225,8 +1243,9 @@ impl HwVideoReader {
                     }
                 } else {
                     let byte_stride = (self.stride as usize)
-                        .max((self.width as usize).saturating_mul(4));
-                    let expected = byte_stride.checked_mul(self.height as usize);
+                        .max((self.width.saturating_add(self.crop_x) as usize).saturating_mul(4));
+                    let expected = byte_stride
+                        .checked_mul(self.height.saturating_add(self.crop_y) as usize);
                     if self.width <= 16384
                         && self.height <= 16384
                         && expected.is_some_and(|exp| raw.len() >= exp)
@@ -1234,6 +1253,8 @@ impl HwVideoReader {
                         let exp = expected.unwrap_or(0);
                         Some(BlitResult::Image(bgra_to_full_color_image(
                             &raw[..exp],
+                            self.crop_x,
+                            self.crop_y,
                             self.width,
                             self.height,
                             byte_stride,
@@ -1257,7 +1278,7 @@ impl HwVideoReader {
         min_pts: f32,
         max_wall: Duration,
         cancel: &AtomicBool,
-    ) -> Result<Option<(f32, BlitResult)>, ()> {
+    ) -> ReadFrameResult {
         let stream_idx = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
         let deadline = Instant::now() + max_wall;
         let mut last_skipped: Option<(f32, IMFSample)> = None;
@@ -1265,10 +1286,15 @@ impl HwVideoReader {
         unsafe {
             for step in 0..240 {
                 if cancel.load(Ordering::Acquire) {
-                    return Ok(None);
+                    return ReadFrameResult::Eof;
                 }
-                if step > 0 && last_skipped.is_some() && Instant::now() >= deadline {
-                    break;
+                if step > 0 && Instant::now() >= deadline {
+                    if let Some((pts, s)) = last_skipped.take() {
+                        if let Some((out_pts, res)) = self.decode_sample(&s, pts, pool, true) {
+                            return ReadFrameResult::Frame(out_pts, res);
+                        }
+                    }
+                    return ReadFrameResult::TimedOut;
                 }
                 let mut flags = 0_u32;
                 let mut ts_100ns = 0_i64;
@@ -1286,33 +1312,38 @@ impl HwVideoReader {
                     .is_err()
                 {
                     if let Some((pts, s)) = last_skipped.take() {
-                        if let Some(res) = self.decode_sample(&s, pts, pool, false) {
-                            return Ok(Some(res));
+                        if let Some((out_pts, res)) = self.decode_sample(&s, pts, pool, false) {
+                            return ReadFrameResult::Frame(out_pts, res);
                         }
                     }
-                    return Err(());
+                    return ReadFrameResult::Error;
                 }
                 if (flags & 0x10) != 0 {
                     self.refresh_media_type();
                 }
                 if (flags & 0x02) != 0 {
                     if let Some((pts, s)) = last_skipped.take() {
-                        if let Some(res) = self.decode_sample(&s, pts, pool, true) {
-                            return Ok(Some(res));
+                        if let Some((out_pts, res)) = self.decode_sample(&s, pts, pool, true) {
+                            return ReadFrameResult::Frame(out_pts, res);
                         }
                     }
                     let (ow, oh) = self.effective_out_dims();
                     if let Some(blitter) = &mut self.blitter {
-                        if let Some(res) = blitter.flush_staging(ow, oh, pool) {
-                            return Ok(Some(res));
+                        if let Some((out_pts, res)) = blitter.flush_staging(ow, oh, pool) {
+                            return ReadFrameResult::Frame(out_pts, res);
                         }
                     }
-                    return Ok(None);
+                    return ReadFrameResult::Eof;
                 }
                 let Some(s) = sample else {
                     null_samples += 1;
                     if null_samples >= 12 {
-                        break;
+                        if let Some((pts, s)) = last_skipped.take() {
+                            if let Some((out_pts, res)) = self.decode_sample(&s, pts, pool, true) {
+                                return ReadFrameResult::Frame(out_pts, res);
+                            }
+                        }
+                        return ReadFrameResult::TimedOut;
                     }
                     continue;
                 };
@@ -1322,17 +1353,17 @@ impl HwVideoReader {
                     last_skipped = Some((pts, s));
                     continue;
                 }
-                if let Some(res) = self.decode_sample(&s, pts, pool, false) {
-                    return Ok(Some(res));
+                if let Some((out_pts, res)) = self.decode_sample(&s, pts, pool, false) {
+                    return ReadFrameResult::Frame(out_pts, res);
                 }
             }
             if let Some((pts, s)) = last_skipped.take() {
-                if let Some(res) = self.decode_sample(&s, pts, pool, true) {
-                    return Ok(Some(res));
+                if let Some((out_pts, res)) = self.decode_sample(&s, pts, pool, true) {
+                    return ReadFrameResult::Frame(out_pts, res);
                 }
             }
         }
-        Err(())
+        ReadFrameResult::TimedOut
     }
 
     fn seek_fast(
@@ -1909,6 +1940,8 @@ struct SyncMfReader {
     width: u32,
     height: u32,
     coded_height: u32,
+    crop_x: u32,
+    crop_y: u32,
     stride: u32,
     nominal_range: u32,
     is_nv12: bool,
@@ -1952,16 +1985,19 @@ impl SyncMfReader {
                     .GetUINT64(&MF_MT_FRAME_SIZE)
                     .unwrap_or(((1280_u64) << 32) | 720);
                 let (coded_w, coded_h) = unpack_u32_pair(packed);
-                let (width, height) = if let Some((_, _, aw, ah)) = read_display_crop_from_mt(&cur_mt) {
-                    (aw.min(coded_w).max(2), ah.min(coded_h).max(2))
-                } else if let Some((cw, ch)) = container_dims {
-                    (
-                        if cw > 0 && cw <= coded_w { cw } else { coded_w }.max(2),
-                        if ch > 0 && ch <= coded_h { ch } else { coded_h }.max(2),
-                    )
-                } else {
-                    (coded_w.max(2), coded_h.max(2))
-                };
+                let (crop_x, crop_y, width, height) =
+                    if let Some((cx, cy, aw, ah)) = read_display_crop_from_mt(&cur_mt) {
+                        (cx, cy, aw.min(coded_w).max(2), ah.min(coded_h).max(2))
+                    } else if let Some((cw, ch)) = container_dims {
+                        (
+                            0,
+                            0,
+                            if cw > 0 && cw <= coded_w { cw } else { coded_w }.max(2),
+                            if ch > 0 && ch <= coded_h { ch } else { coded_h }.max(2),
+                        )
+                    } else {
+                        (0, 0, coded_w.max(2), coded_h.max(2))
+                    };
                 let raw_stride = cur_mt.GetUINT32(&MF_MT_DEFAULT_STRIDE).unwrap_or(coded_w.max(width)) as i32;
                 let stride = raw_stride.unsigned_abs().max(coded_w).max(width).max(2);
                 let nominal_range = match cur_mt.GetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE) {
@@ -1974,6 +2010,8 @@ impl SyncMfReader {
                     width,
                     height,
                     coded_height: coded_h.max(height),
+                    crop_x,
+                    crop_y,
                     stride,
                     nominal_range,
                     is_nv12: true,
@@ -2015,16 +2053,19 @@ impl SyncMfReader {
                     .GetUINT64(&MF_MT_FRAME_SIZE)
                     .unwrap_or(((1280_u64) << 32) | 720);
                 let (coded_w, coded_h) = unpack_u32_pair(packed);
-                let (w, h) = if let Some((_, _, aw, ah)) = read_display_crop_from_mt(&cur_mt) {
-                    (aw.min(coded_w).max(2), ah.min(coded_h).max(2))
-                } else if let Some((cw, ch)) = container_dims {
-                    (
-                        if cw > 0 && cw <= coded_w { cw } else { coded_w }.max(2),
-                        if ch > 0 && ch <= coded_h { ch } else { coded_h }.max(2),
-                    )
-                } else {
-                    (coded_w.max(2), coded_h.max(2))
-                };
+                let (crop_x, crop_y, w, h) =
+                    if let Some((cx, cy, aw, ah)) = read_display_crop_from_mt(&cur_mt) {
+                        (cx, cy, aw.min(coded_w).max(2), ah.min(coded_h).max(2))
+                    } else if let Some((cw, ch)) = container_dims {
+                        (
+                            0,
+                            0,
+                            if cw > 0 && cw <= coded_w { cw } else { coded_w }.max(2),
+                            if ch > 0 && ch <= coded_h { ch } else { coded_h }.max(2),
+                        )
+                    } else {
+                        (0, 0, coded_w.max(2), coded_h.max(2))
+                    };
                 let raw_stride = cur_mt
                     .GetUINT32(&MF_MT_DEFAULT_STRIDE)
                     .unwrap_or(coded_w.saturating_mul(4)) as i32;
@@ -2035,6 +2076,8 @@ impl SyncMfReader {
                     width: w,
                     height: h,
                     coded_height: coded_h.max(h),
+                    crop_x,
+                    crop_y,
                     stride,
                     nominal_range: 1,
                     is_nv12: false,
@@ -2107,16 +2150,21 @@ impl SyncMfReader {
                         if let Ok(packed) = cur_mt.GetUINT64(&MF_MT_FRAME_SIZE) {
                             let (coded_w, coded_h) = unpack_u32_pair(packed);
                             self.coded_height = coded_h.max(2);
-                            let (w, h) = if let Some((_, _, aw, ah)) = read_display_crop_from_mt(&cur_mt) {
-                                (aw.min(coded_w).max(2), ah.min(coded_h).max(2))
-                            } else if let Some((cw, ch)) = self.container_dims {
-                                (
-                                    if cw > 0 && cw <= coded_w { cw } else { coded_w }.max(2),
-                                    if ch > 0 && ch <= coded_h { ch } else { coded_h }.max(2),
-                                )
-                            } else {
-                                (coded_w.max(2), coded_h.max(2))
-                            };
+                            let (crop_x, crop_y, w, h) =
+                                if let Some((cx, cy, aw, ah)) = read_display_crop_from_mt(&cur_mt) {
+                                    (cx, cy, aw.min(coded_w).max(2), ah.min(coded_h).max(2))
+                                } else if let Some((cw, ch)) = self.container_dims {
+                                    (
+                                        0,
+                                        0,
+                                        if cw > 0 && cw <= coded_w { cw } else { coded_w }.max(2),
+                                        if ch > 0 && ch <= coded_h { ch } else { coded_h }.max(2),
+                                    )
+                                } else {
+                                    (0, 0, coded_w.max(2), coded_h.max(2))
+                                };
+                            self.crop_x = crop_x;
+                            self.crop_y = crop_y;
                             self.width = w;
                             self.height = h;
                             self.coded_height = self.coded_height.max(self.height);
@@ -2167,6 +2215,8 @@ impl SyncMfReader {
                                     raw,
                                     self.stride,
                                     self.coded_height,
+                                    self.crop_x,
+                                    self.crop_y,
                                     self.width,
                                     self.height,
                                     self.nominal_range,
@@ -2177,8 +2227,9 @@ impl SyncMfReader {
                             }
                         } else {
                             let byte_stride = (self.stride as usize)
-                                .max((self.width as usize).saturating_mul(4));
-                            let expected = byte_stride.checked_mul(self.height as usize);
+                                .max((self.width.saturating_add(self.crop_x) as usize).saturating_mul(4));
+                            let expected = byte_stride
+                                .checked_mul(self.height.saturating_add(self.crop_y) as usize);
                             if self.width <= 16384
                                 && self.height <= 16384
                                 && expected.is_some_and(|exp| raw.len() >= exp)
@@ -2186,6 +2237,8 @@ impl SyncMfReader {
                                 let exp = expected.unwrap_or(0);
                                 Some(bgra_to_display_rgba(
                                     &raw[..exp],
+                                    self.crop_x,
+                                    self.crop_y,
                                     self.width,
                                     self.height,
                                     byte_stride,
@@ -2758,9 +2811,40 @@ impl Drop for VideoDecoder {
 }
 
 fn buffer_capacity_for_dims(w: u32, h: u32) -> usize {
-    const FRAME_POOL_BUDGET_BYTES: usize = 96 * 1024 * 1024;
-    let bytes_per_frame = (w.max(1) as usize).saturating_mul(h.max(1) as usize).saturating_mul(4);
-    (FRAME_POOL_BUDGET_BYTES / bytes_per_frame.max(1)).clamp(2, 16)
+    buffer_capacity_for_mode(w, h, false)
+}
+
+fn buffer_capacity_for_mode(w: u32, h: u32, is_nv12: bool) -> usize {
+    let budget_bytes: usize = if is_nv12 {
+        48 * 1024 * 1024
+    } else {
+        64 * 1024 * 1024
+    };
+    let px = (w.max(1) as usize).saturating_mul(h.max(1) as usize);
+    let bytes_per_frame = if is_nv12 {
+        (px.saturating_mul(3) / 2).max(1)
+    } else {
+        px.saturating_mul(4).max(1)
+    };
+    (budget_bytes / bytes_per_frame).clamp(4, 8)
+}
+
+#[inline]
+fn monotonic_playback_pos(
+    raw_target: f32,
+    last_presented_pts: f32,
+    last_reported_pos: f32,
+    total_dur: f32,
+) -> f32 {
+    raw_target
+        .max(last_presented_pts)
+        .max(last_reported_pos)
+        .clamp(0.0, total_dur.max(0.0))
+}
+
+#[inline]
+fn should_catchup_seek(behind_secs: f32, since_last_catchup: Duration) -> bool {
+    behind_secs > 0.75 && since_last_catchup >= Duration::from_millis(1000)
 }
 
 fn push_frame_to_shared(
@@ -2963,9 +3047,9 @@ fn run_player_worker(
     let mut buffer_cap = if video.zero_copy {
         6
     } else {
-        buffer_capacity_for_dims(video.width, video.height)
+        buffer_capacity_for_mode(video.width, video.height, video.emit_nv12)
     };
-    if !video.zero_copy {
+    if !video.zero_copy && !video.emit_nv12 {
         let frame_pixels = (video.width as usize).saturating_mul(video.height as usize);
         pool.preallocate(frame_pixels, buffer_cap);
     }
@@ -2978,7 +3062,7 @@ fn run_player_worker(
     let mut min_blit_interval = 1.0 / ((display_hz.max(30) as f32) * 1.15);
     let mut last_hz_check = Instant::now();
 
-    let initial_preload = if video.zero_copy { 6 } else { buffer_cap.min(4) };
+    let initial_preload = if video.zero_copy { 6 } else { buffer_cap.min(6) };
     for i in 0..initial_preload {
         if cancel.load(Ordering::Acquire) {
             abort_early = true;
@@ -3021,7 +3105,7 @@ fn run_player_worker(
             Duration::from_millis(28),
             &cancel,
         ) {
-            Ok(Some((pts, frame))) => {
+            ReadFrameResult::Frame(pts, frame) => {
                 max_seen_pts = max_seen_pts.max(pts);
                 queue.push_back(DecodedFrame { pts, frame });
                 let prog = (((i + 1) as f32 / initial_preload.max(1) as f32) * 0.75).clamp(0.0, 0.75);
@@ -3029,7 +3113,8 @@ fn run_player_worker(
                     g.preload_progress = prog;
                 }
             }
-            Ok(None) | Err(()) => {
+            ReadFrameResult::TimedOut => continue,
+            ReadFrameResult::Eof | ReadFrameResult::Error => {
                 eof = true;
                 break;
             }
@@ -3197,6 +3282,7 @@ fn run_player_worker(
     let mut last_seek_at: Option<Instant> = None;
     let mut last_av_sync_at = Instant::now();
     let mut last_presented_pts: f32 = start_pos;
+    let mut last_reported_pos: f32 = start_pos;
     let mut last_video_pts: f32 = queue.back().map(|f| f.pts).unwrap_or(start_pos);
     let mut last_catchup_seek_at = Instant::now()
         .checked_sub(Duration::from_secs(1))
@@ -3444,14 +3530,16 @@ fn run_player_worker(
                         Duration::from_millis(40),
                         &cancel,
                     ) {
-                        Ok(Some((pts, frame))) => {
+                        ReadFrameResult::Frame(pts, frame) => {
                             decode_errors = 0;
                             total_dur = total_dur.max(pts);
-                            last_video_pts = pts;
-                            queue.push_back(DecodedFrame { pts, frame });
+                            let ordered_pts = pts.max(last_video_pts);
+                            last_video_pts = ordered_pts;
+                            queue.push_back(DecodedFrame { pts: ordered_pts, frame });
                         }
-                        Ok(None) => eof = true,
-                        Err(()) => {
+                        ReadFrameResult::TimedOut => {}
+                        ReadFrameResult::Eof => eof = true,
+                        ReadFrameResult::Error => {
                             decode_errors = decode_errors.saturating_add(1);
                             if decode_errors == 1 {
                                 crate::log::warn("player", "transient video frame decode error; retrying");
@@ -3538,25 +3626,27 @@ fn run_player_worker(
             audio_cursor = (((synced_t * 48_000.0) as usize) * 4).min(max_audio_bytes) & !3;
             audio_anchor_bytes = audio_cursor;
             last_presented_pts = synced_t;
+            last_reported_pos = synced_t;
             last_video_pts = vid_pts;
             last_catchup_kf = None;
             last_av_sync_at = Instant::now();
             if playing && !scrubbing {
-                for _ in 0..2 {
+                for _ in 0..3 {
                     if cancel.load(Ordering::Acquire) || seek_seq.load(Ordering::Acquire) != my_seq {
                         break;
                     }
                     match video.read_next_frame_paced(&pool, 0.0, Duration::from_millis(12), &cancel) {
-                        Ok(Some((pts, frame))) => {
+                        ReadFrameResult::Frame(pts, frame) => {
                             total_dur = total_dur.max(pts);
-                            last_video_pts = pts;
-                            queue.push_back(DecodedFrame { pts, frame });
+                            let ordered_pts = pts.max(last_video_pts);
+                            last_video_pts = ordered_pts;
+                            queue.push_back(DecodedFrame { pts: ordered_pts, frame });
                         }
-                        Ok(None) => {
+                        ReadFrameResult::Eof => {
                             eof = true;
                             break;
                         }
-                        Err(()) => break,
+                        ReadFrameResult::TimedOut | ReadFrameResult::Error => break,
                     }
                 }
             }
@@ -3577,6 +3667,7 @@ fn run_player_worker(
             audio_anchor_bytes = (((cur * 48_000.0) as usize) * 4).min(max_audio_bytes) & !3;
             audio_cursor = audio_anchor_bytes;
             last_presented_pts = cur;
+            last_reported_pos = cur;
             last_av_sync_at = Instant::now();
             play_anchor = Some((Instant::now(), cur));
         }
@@ -3584,7 +3675,12 @@ fn run_player_worker(
         let Some((origin_inst, mut origin_pts)) = play_anchor else {
             continue;
         };
-        let mut target_pts = (origin_pts + origin_inst.elapsed().as_secs_f32()).max(last_presented_pts);
+        let mut target_pts = monotonic_playback_pos(
+            origin_pts + origin_inst.elapsed().as_secs_f32(),
+            last_presented_pts,
+            last_reported_pos,
+            total_dur,
+        );
         if audio_gain > 0.001
             && max_audio_bytes > 0
             && audio_cursor < max_audio_bytes
@@ -3597,12 +3693,16 @@ fn run_player_worker(
                     if played > 0 {
                         let audio_pts =
                             ((audio_anchor_bytes as u64 + played) as f32) / (48_000.0 * 4.0);
-                        let drift = audio_pts - target_pts;
+                        let drift = audio_pts - (origin_pts + origin_inst.elapsed().as_secs_f32());
                         if drift.abs() > 0.025 && drift.abs() < 0.75 {
                             origin_pts += (drift * 0.25).clamp(-0.010, 0.010);
                             play_anchor = Some((origin_inst, origin_pts));
-                            target_pts = (origin_pts + origin_inst.elapsed().as_secs_f32())
-                                .max(last_presented_pts);
+                            target_pts = monotonic_playback_pos(
+                                origin_pts + origin_inst.elapsed().as_secs_f32(),
+                                last_presented_pts,
+                                last_reported_pos,
+                                total_dur,
+                            );
                         }
                     }
                 }
@@ -3627,6 +3727,7 @@ fn run_player_worker(
                 g.pos_secs = t;
             }
             last_presented_pts = t;
+            last_reported_pos = t;
             last_video_pts = t;
             last_catchup_kf = None;
             last_av_sync_at = Instant::now();
@@ -3658,6 +3759,7 @@ fn run_player_worker(
                 }
             }
             last_presented_pts = 0.0;
+            last_reported_pos = 0.0;
             last_video_pts = 0.0;
             last_catchup_kf = None;
             last_av_sync_at = Instant::now();
@@ -3683,8 +3785,10 @@ fn run_player_worker(
         }
         if let Some(frame) = presented {
             last_presented_pts = target_pts;
+            last_reported_pos = target_pts;
             push_frame_to_shared(&shared, frame.frame, Some(target_pts), &pool, ctx.as_ref(), &repaint_pending);
         } else if let Ok(mut g) = shared.lock() {
+            last_reported_pos = target_pts;
             g.pos_secs = target_pts;
         }
 
@@ -3746,15 +3850,12 @@ fn run_player_worker(
             let now_pts = origin_pts + origin_inst.elapsed().as_secs_f32();
             let tail_pts = queue.back().map(|f| f.pts).unwrap_or(last_video_pts);
             let behind = now_pts - tail_pts;
-            if behind > 0.22
-                && !keyframe_pts.is_empty()
-                && last_catchup_seek_at.elapsed() >= Duration::from_millis(250)
-            {
+            if should_catchup_seek(behind, last_catchup_seek_at.elapsed()) && !keyframe_pts.is_empty() {
                 let kf_opt = keyframe_pts
                     .iter()
                     .copied()
                     .rev()
-                    .find(|&kf| kf > tail_pts + 0.08 && kf <= now_pts + 0.06);
+                    .find(|&kf| kf > tail_pts + 0.35 && kf <= now_pts + 0.06);
                 if let Some(kf) = kf_opt {
                     if last_catchup_kf.is_none_or(|prev| (prev - kf).abs() > 0.01) {
                         drain_queue_to_pool(&mut queue, &pool);
@@ -3765,15 +3866,15 @@ fn run_player_worker(
                     }
                 }
             }
-            let burst = if queue.is_empty() {
-                1
-            } else if queue.len() < 6 {
-                3
+            let low_water = (buffer_cap / 2).max(2);
+            let burst = if queue.len() < low_water {
+                (buffer_cap - queue.len()).min(4)
             } else {
                 1
             };
-            for _ in 0..burst {
-                if cancel.load(Ordering::Acquire) {
+            let refill_deadline = Instant::now() + Duration::from_millis(12);
+            for step in 0..burst {
+                if cancel.load(Ordering::Acquire) || (step > 0 && Instant::now() >= refill_deadline) {
                     break;
                 }
                 let prev_pts = queue.back().map(|f| f.pts).unwrap_or(last_video_pts);
@@ -3785,21 +3886,23 @@ fn run_player_worker(
                 match video.read_next_frame_paced(
                     &pool,
                     min_pts,
-                    Duration::from_millis(8),
+                    Duration::from_millis(10),
                     &cancel,
                 ) {
-                    Ok(Some((pts, frame))) => {
+                    ReadFrameResult::Frame(pts, frame) => {
                         decode_errors = 0;
                         empty_loops = 0;
                         total_dur = total_dur.max(pts);
-                        last_video_pts = pts;
-                        queue.push_back(DecodedFrame { pts, frame });
+                        let ordered_pts = pts.max(last_video_pts);
+                        last_video_pts = ordered_pts;
+                        queue.push_back(DecodedFrame { pts: ordered_pts, frame });
                     }
-                    Ok(None) => {
+                    ReadFrameResult::TimedOut => break,
+                    ReadFrameResult::Eof => {
                         eof = true;
                         break;
                     }
-                    Err(()) => {
+                    ReadFrameResult::Error => {
                         decode_errors = decode_errors.saturating_add(1);
                         if decode_errors == 1 {
                             crate::log::warn("player", "transient video frame decode error; retrying");
@@ -3816,7 +3919,12 @@ fn run_player_worker(
         }
 
         if let Some(front) = queue.front() {
-            let now_pts = origin_pts + origin_inst.elapsed().as_secs_f32();
+            let now_pts = monotonic_playback_pos(
+                origin_pts + origin_inst.elapsed().as_secs_f32(),
+                last_presented_pts,
+                last_reported_pos,
+                total_dur,
+            );
             if front.pts <= now_pts + 0.004 {
                 let mut popped: Option<DecodedFrame> = None;
                 while let Some(f) = queue.front() {
@@ -3835,6 +3943,7 @@ fn run_player_worker(
                 }
                 if let Some(frame) = popped {
                     last_presented_pts = now_pts;
+                    last_reported_pos = now_pts;
                     push_frame_to_shared(&shared, frame.frame, Some(now_pts), &pool, ctx.as_ref(), &repaint_pending);
                 }
                 continue;
@@ -3919,22 +4028,30 @@ fn bt709_yuv_to_rgb(y_val: i32, u_val: i32, v_val: i32, full_range: bool) -> (u8
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn nv12_to_full_color_image(
     raw: &[u8],
     stride: u32,
     coded_h: u32,
+    crop_x: u32,
+    crop_y: u32,
     src_w: u32,
     src_h: u32,
     nominal_range: u32,
     pool: &FrameBufferPool,
 ) -> ColorImage {
-    let stride_u = (stride as usize).max(src_w as usize).max(1);
-    let plane_h = if coded_h > src_h {
+    let stride_u = (stride as usize)
+        .max(src_w.saturating_add(crop_x) as usize)
+        .max(1);
+    let vis_h = src_h.saturating_add(crop_y) as usize;
+    let plane_h = if (coded_h as usize) > vis_h {
         coded_h as usize
     } else {
-        ((raw.len() * 2) / (3 * stride_u)).max(src_h as usize)
+        ((raw.len() * 2) / (3 * stride_u)).max(vis_h)
     };
     let uv_base = stride_u * plane_h;
+    let cx = (crop_x as usize).min(stride_u.saturating_sub(src_w as usize));
+    let cy = (crop_y as usize).min(plane_h.saturating_sub(src_h as usize));
     let wu = src_w as usize;
     let hu = src_h as usize;
     let cw = wu.div_ceil(2);
@@ -3942,11 +4059,16 @@ fn nv12_to_full_color_image(
     let mut pixels = pool.take(wu * hu);
     let len = raw.len();
     let full_range = nominal_range == 2;
-    let uv_plane = if uv_base < len { &raw[uv_base..] } else { &[] };
+    let uv_off = (cy / 2) * stride_u + (cx & !1);
+    let uv_plane = if uv_base + uv_off < len {
+        &raw[uv_base + uv_off..]
+    } else {
+        &[]
+    };
     let max_uv_need = ch.saturating_sub(1) * stride_u + cw.saturating_mul(2);
 
     for y in 0..hu {
-        let y_row = y * stride_u;
+        let y_row = (cy + y) * stride_u + cx;
         let dst_row = &mut pixels[y * wu..(y + 1) * wu];
         if y_row + wu > len || uv_plane.len() < max_uv_need {
             dst_row.fill(Color32::BLACK);
@@ -3968,6 +4090,8 @@ fn nv12_to_full_color_image(
 
 fn bgra_to_full_color_image(
     bgra: &[u8],
+    crop_x: u32,
+    crop_y: u32,
     src_w: u32,
     src_h: u32,
     byte_stride: usize,
@@ -3975,10 +4099,13 @@ fn bgra_to_full_color_image(
 ) -> ColorImage {
     let wu = src_w as usize;
     let hu = src_h as usize;
-    let stride = byte_stride.max(wu * 4);
+    let cx = crop_x as usize;
+    let cy = crop_y as usize;
+    let stride = byte_stride.max((wu + cx) * 4);
     let mut pixels = pool.take(wu * hu);
     for y in 0..hu {
-        let src_row = &bgra[(y * stride)..(y * stride + wu * 4)];
+        let row_off = (cy + y) * stride + cx * 4;
+        let src_row = &bgra[row_off..(row_off + wu * 4)];
         let dst_row = &mut pixels[y * wu..(y + 1) * wu];
         for (px, out) in src_row.as_chunks::<4>().0.iter().zip(dst_row.iter_mut()) {
             *out = Color32::from_rgb(px[2], px[1], px[0]);
@@ -3990,27 +4117,36 @@ fn bgra_to_full_color_image(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn nv12_to_display_rgba(
     nv12: &[u8],
     stride: u32,
     coded_h: u32,
+    crop_x: u32,
+    crop_y: u32,
     src_w: u32,
     src_h: u32,
     nominal_range: u32,
     max_w: u32,
 ) -> (u32, u32, Vec<u8>) {
-    let stride_u = (stride as usize).max(src_w as usize).max(1);
-    let plane_h = if coded_h > src_h {
+    let stride_u = (stride as usize)
+        .max(src_w.saturating_add(crop_x) as usize)
+        .max(1);
+    let vis_h = src_h.saturating_add(crop_y) as usize;
+    let plane_h = if (coded_h as usize) > vis_h {
         coded_h as usize
     } else {
-        ((nv12.len() * 2) / (3 * stride_u)).max(src_h as usize)
+        ((nv12.len() * 2) / (3 * stride_u)).max(vis_h)
     };
     let uv_base = stride_u * plane_h;
+    let cx = (crop_x as usize).min(stride_u.saturating_sub(src_w as usize));
+    let cy = (crop_y as usize).min(plane_h.saturating_sub(src_h as usize));
     let cw = (src_w as usize).div_ceil(2);
     let ch = (src_h as usize).div_ceil(2);
     let full_range = nominal_range == 2;
-    let uv_plane = if uv_base < nv12.len() {
-        &nv12[uv_base..]
+    let uv_off = (cy / 2) * stride_u + (cx & !1);
+    let uv_plane = if uv_base + uv_off < nv12.len() {
+        &nv12[uv_base + uv_off..]
     } else {
         &[]
     };
@@ -4024,7 +4160,7 @@ fn nv12_to_display_rgba(
 
     for y in 0..dst_h {
         let sy = y * step;
-        let y_row = sy * stride_u;
+        let y_row = (cy + sy) * stride_u + cx;
         let dst_row = &mut rgba[(y * dst_w * 4)..((y + 1) * dst_w * 4)];
         if y_row + (dst_w - 1) * step >= len || uv_plane.len() < max_uv_need {
             for px in dst_row.as_chunks_mut::<4>().0 {
@@ -4051,19 +4187,24 @@ fn nv12_to_display_rgba(
 
 fn bgra_to_display_rgba(
     bgra: &[u8],
+    crop_x: u32,
+    crop_y: u32,
     src_w: u32,
     src_h: u32,
     src_byte_stride: usize,
     max_w: u32,
 ) -> (u32, u32, Vec<u8>) {
-    let stride = src_byte_stride.max((src_w as usize) * 4);
+    let cx = crop_x as usize;
+    let cy = crop_y as usize;
+    let stride = src_byte_stride.max(((src_w as usize) + cx) * 4);
     let step = (src_w as usize).div_ceil((max_w as usize).max(1)).max(1);
     if step > 1 && (src_w as usize) >= step && (src_h as usize) >= step {
         let dst_w = (src_w as usize) / step;
         let dst_h = (src_h as usize) / step;
         let mut rgba = vec![0_u8; dst_w * dst_h * 4];
         for y in 0..dst_h {
-            let src_row = &bgra[(y * step * stride)..(y * step * stride + (src_w as usize) * 4)];
+            let row_off = (cy + y * step) * stride + cx * 4;
+            let src_row = &bgra[row_off..(row_off + (src_w as usize) * 4)];
             let dst_row = &mut rgba[(y * dst_w * 4)..((y + 1) * dst_w * 4)];
             for x in 0..dst_w {
                 let sp = x * step * 4;
@@ -4080,7 +4221,8 @@ fn bgra_to_display_rgba(
         let h = src_h as usize;
         let mut rgba = vec![0_u8; w * h * 4];
         for y in 0..h {
-            let src_row = &bgra[(y * stride)..(y * stride + w * 4)];
+            let row_off = (cy + y) * stride + cx * 4;
+            let src_row = &bgra[row_off..(row_off + w * 4)];
             let dst_row = &mut rgba[(y * w * 4)..((y + 1) * w * 4)];
             for (src, dst) in src_row.as_chunks::<4>().0.iter().zip(dst_row.as_chunks_mut::<4>().0) {
                 dst[0] = src[2];
@@ -4738,5 +4880,110 @@ mod tests {
             frames >= 90 && max_gap_ms <= 250 && pos_secs >= 2.0,
             "playback stalled: frames={frames} max_gap_ms={max_gap_ms} pos_secs={pos_secs:.2}"
         );
+    }
+
+    #[test]
+    fn nv12_to_full_color_image_ignores_1088_and_crop_padding() {
+        let w = 16_u32;
+        let h = 10_u32;
+        let coded_h = 16_u32;
+        let stride = 24_u32;
+        let crop_x = 4_u32;
+        let crop_y = 4_u32;
+        let mut raw = vec![0_u8; stride as usize * coded_h as usize * 3 / 2];
+        for y in crop_y as usize..(crop_y + h) as usize {
+            let off = y * stride as usize + crop_x as usize;
+            raw[off..off + w as usize].fill(200);
+        }
+        let uv_base = stride as usize * coded_h as usize;
+        for y in (crop_y as usize / 2)..(crop_y as usize / 2 + h as usize / 2) {
+            let off = uv_base + y * stride as usize + (crop_x as usize & !1);
+            raw[off..off + w as usize].fill(128);
+        }
+        let pool = FrameBufferPool::new();
+        let img = nv12_to_full_color_image(&raw, stride, h, crop_x, crop_y, w, h, 2, &pool);
+        assert_eq!(img.size, [w as usize, h as usize]);
+        for px in &img.pixels {
+            assert_eq!(px.r(), 200);
+            assert_eq!(px.g(), 200);
+            assert_eq!(px.b(), 200);
+        }
+    }
+
+    #[test]
+    fn nv12_to_display_rgba_and_bgra_ignore_crop_padding() {
+        let w = 16_u32;
+        let h = 10_u32;
+        let coded_h = 16_u32;
+        let stride = 24_u32;
+        let crop_x = 4_u32;
+        let crop_y = 4_u32;
+        let mut raw = vec![0_u8; stride as usize * coded_h as usize * 3 / 2];
+        for y in crop_y as usize..(crop_y + h) as usize {
+            let off = y * stride as usize + crop_x as usize;
+            raw[off..off + w as usize].fill(180);
+        }
+        let uv_base = stride as usize * coded_h as usize;
+        for y in (crop_y as usize / 2)..(crop_y as usize / 2 + h as usize / 2) {
+            let off = uv_base + y * stride as usize + (crop_x as usize & !1);
+            raw[off..off + w as usize].fill(128);
+        }
+        let (dw, dh, rgba) = nv12_to_display_rgba(&raw, stride, h, crop_x, crop_y, w, h, 2, 1920);
+        assert_eq!((dw, dh), (w, h));
+        for px in rgba.as_chunks::<4>().0 {
+            assert_eq!((px[0], px[1], px[2]), (180, 180, 180));
+        }
+
+        let byte_stride = (w as usize + crop_x as usize + 4) * 4;
+        let mut bgra = vec![0_u8; byte_stride * (h as usize + crop_y as usize + 2)];
+        for y in 0..bgra.len() / 4 {
+            bgra[y * 4 + 1] = 255;
+        }
+        for y in crop_y as usize..(crop_y + h) as usize {
+            for x in crop_x as usize..(crop_x + w) as usize {
+                let p = y * byte_stride + x * 4;
+                bgra[p] = 90;
+                bgra[p + 1] = 90;
+                bgra[p + 2] = 90;
+                bgra[p + 3] = 255;
+            }
+        }
+        let pool = FrameBufferPool::new();
+        let img = bgra_to_full_color_image(&bgra, crop_x, crop_y, w, h, byte_stride, &pool);
+        for px in &img.pixels {
+            assert_eq!((px.r(), px.g(), px.b()), (90, 90, 90));
+        }
+    }
+
+    #[test]
+    fn monotonic_playback_pos_never_jitters_backward() {
+        let mut last_reported = 1.0_f32;
+        let last_presented = 0.98_f32;
+        let p1 = monotonic_playback_pos(0.992, last_presented, last_reported, 30.0);
+        assert!(p1 >= last_reported, "p1={p1} < last_reported={last_reported}");
+        last_reported = p1;
+
+        let p2 = monotonic_playback_pos(1.033, last_presented, last_reported, 30.0);
+        assert!(p2 > last_reported);
+        last_reported = p2;
+
+        let p3 = monotonic_playback_pos(1.020, last_presented, last_reported, 30.0);
+        assert_eq!(p3, last_reported);
+
+        let p_end = monotonic_playback_pos(31.5, 29.9, last_reported, 30.0);
+        assert_eq!(p_end, 30.0);
+    }
+
+    #[test]
+    fn frame_queue_headroom_and_catchup_hysteresis() {
+        for &(w, h) in &[(1280, 720), (1920, 1080), (2560, 1440), (3840, 2160)] {
+            let cap_nv12 = buffer_capacity_for_mode(w, h, true);
+            let cap_rgba = buffer_capacity_for_mode(w, h, false);
+            assert!((4..=8).contains(&cap_nv12), "{w}x{h} nv12 cap={cap_nv12}");
+            assert!((4..=8).contains(&cap_rgba), "{w}x{h} rgba cap={cap_rgba}");
+        }
+        assert!(!should_catchup_seek(0.25, Duration::from_secs(5)));
+        assert!(!should_catchup_seek(0.90, Duration::from_millis(500)));
+        assert!(should_catchup_seek(0.90, Duration::from_millis(1000)));
     }
 }
