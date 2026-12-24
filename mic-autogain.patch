@@ -402,7 +402,7 @@ index 7acd6af..524697d 100644
                  self.mic_qpc = 0;
              } else {
 diff --git a/src/bin/rewind_daemon.rs b/src/bin/rewind_daemon.rs
-index f1cb12b..62dd29a 100644
+index f1cb12b..45c940b 100644
 --- a/src/bin/rewind_daemon.rs
 +++ b/src/bin/rewind_daemon.rs
 @@ -7,8 +7,6 @@ use std::sync::{Arc, Mutex, OnceLock};
@@ -414,7 +414,34 @@ index f1cb12b..62dd29a 100644
  use windows::core::PCWSTR;
  use windows::Win32::Foundation::{
      CloseHandle, ERROR_ALREADY_EXISTS, HWND, LPARAM, LRESULT, POINT, WPARAM,
-@@ -1308,10 +1306,14 @@ fn save_clip_immediate_with_meta(
+@@ -1082,9 +1080,24 @@ fn trigger_save_clip_with_source(
+     trigger_at: Instant,
+ ) -> Result<String, String> {
+     let (post_secs, cfg_snapshot, game_label) = {
+-        let guard = core.lock().map_err(|_| "Mutex poisoned".to_owned())?;
+-        let has_capture_source =
++        let mut guard = core.lock().map_err(|_| "Mutex poisoned".to_owned())?;
++        let mut has_capture_source =
+             guard.active_game.is_some() || guard.manual_source.as_deref() == Some("Desktop");
++        if !has_capture_source
++            && guard.config.replay_on
++            && guard.manual_source.is_none()
++            && matches!(
++                source,
++                ClipTriggerSource::Hotkey | ClipTriggerSource::ManualUi | ClipTriggerSource::Ipc
++            )
++        {
++            guard.manual_source = Some("Desktop".to_owned());
++            has_capture_source = true;
++            rewind::log::info(
++                "clip_trigger",
++                "no game detected; switched capture source to Desktop for clip",
++            );
++        }
+         check_trigger_source_allowed(source, &guard.config, has_capture_source)?;
+         let post_secs = guard.config.clip_post_buffer_secs.min(15);
+         let has_idr = if post_secs > 0 {
+@@ -1308,10 +1321,14 @@ fn save_clip_immediate_with_meta(
              for _ in 0..45 {
                  live_pkts.extend(temp_pipe.capture_and_encode_frame());
                  if let Some(ga) = &mut temp_ga {
@@ -431,7 +458,7 @@ index f1cb12b..62dd29a 100644
                  }
                  thread::sleep(Duration::from_millis(25));
              }
-@@ -1879,6 +1881,7 @@ fn handle_ipc_request(
+@@ -1879,6 +1896,7 @@ fn handle_ipc_request(
              };
              IpcResponse::ok_snapshot(g.snapshot(), None)
          }
@@ -439,7 +466,7 @@ index f1cb12b..62dd29a 100644
          IpcRequest::SetReplay(on) => {
              let Ok(mut g) = core.lock() else {
                  return IpcResponse::err("Daemon lock failed");
-@@ -1960,6 +1963,7 @@ fn handle_ipc_request(
+@@ -1960,6 +1978,7 @@ fn handle_ipc_request(
              snapshot: None,
              restarting: false,
              external_sources: None,
@@ -447,7 +474,7 @@ index f1cb12b..62dd29a 100644
          },
          IpcRequest::SaveClipNow => {
              match trigger_save_clip_with_source(
-@@ -2586,6 +2590,7 @@ fn handle_ipc_request(
+@@ -2586,6 +2605,7 @@ fn handle_ipc_request(
                  snapshot: None,
                  restarting: false,
                  external_sources: None,
@@ -455,7 +482,7 @@ index f1cb12b..62dd29a 100644
              }
          }
      }
-@@ -4080,11 +4085,6 @@ fn main() {
+@@ -4080,11 +4100,6 @@ fn main() {
          });
      });
  
@@ -467,7 +494,7 @@ index f1cb12b..62dd29a 100644
  
      let ac_core = core.clone();
      let ac_stop = stop.clone();
-@@ -4195,7 +4195,6 @@ fn main() {
+@@ -4195,7 +4210,6 @@ fn main() {
          }
      }
      let _ = ipc_thread.join();
@@ -475,7 +502,7 @@ index f1cb12b..62dd29a 100644
      let _ = auto_clip_thread.join();
      let _ = prune_thread.join();
      let pending: Vec<thread::JoinHandle<()>> = core
-@@ -4218,117 +4217,6 @@ fn main() {
+@@ -4218,117 +4232,6 @@ fn main() {
      }
  }
  
