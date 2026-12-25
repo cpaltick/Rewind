@@ -2713,7 +2713,7 @@ index 9b81164..b26797e 100644
              120
          } else if minimized || !focused {
 diff --git a/src/ui.rs b/src/ui.rs
-index bf1fcd1..7f6449a 100644
+index bf1fcd1..c316c06 100644
 --- a/src/ui.rs
 +++ b/src/ui.rs
 @@ -3944,77 +3944,11 @@ fn render_medal_card(
@@ -2875,15 +2875,53 @@ index bf1fcd1..7f6449a 100644
      if card_resp.secondary_clicked() {
          if let Some(pos) = ui.ctx().pointer_interact_pos() {
              state.clip_context_menu = Some((clip.id, pos));
-@@ -6820,7 +6689,6 @@ fn settings_medal_icon(cat: SettingsCategory) -> UiIcon {
-         SettingsCategory::Games => UiIcon::Grid,
-         SettingsCategory::Storage => UiIcon::Folder,
-         SettingsCategory::Personalization => UiIcon::Palette,
--        SettingsCategory::Discord => UiIcon::Codec,
-         SettingsCategory::System => UiIcon::Gear,
-         SettingsCategory::Updates => UiIcon::Bell,
-         SettingsCategory::Info => UiIcon::Link,
-@@ -8211,11 +8079,7 @@ fn render_settings(
+@@ -7774,6 +7643,45 @@ fn render_settings(
+                                 cfg_changed = true;
+                             }
+                         });
++                        ui.add_space(6.0);
++                        mic_level_row(
++                            ui,
++                            state.mic_level,
++                            accent.color(),
++                            state.snapshot.capture_active,
++                        );
++                        ui.add_space(4.0);
++                        settings_row(
++                            ui,
++                            UiIcon::Mic,
++                            text_muted(),
++                            "Automatic Mic Gain",
++                            "Boosts quiet microphones to your target level and limits peaks (max +34 dB)",
++                            |ui| {
++                                if toggle_switch(
++                                    ui,
++                                    "mic_agc_switch",
++                                    &mut state.snapshot.config.mic_auto_gain,
++                                    accent.color(),
++                                ) {
++                                    cfg_changed = true;
++                                }
++                            },
++                        );
++                        ui.add_enabled_ui(
++                            state.snapshot.config.mic_enabled
++                                && state.snapshot.config.mic_auto_gain,
++                            |ui| {
++                                if target_level_row(
++                                    ui,
++                                    "mic_agc_level_slider",
++                                    &mut state.snapshot.config.mic_agc_level,
++                                    accent.color(),
++                                ) {
++                                    cfg_changed = true;
++                                }
++                            },
++                        );
+                     });
+                     ui.add_space(20.0);
+                 }
+@@ -8211,11 +8119,7 @@ fn render_settings(
                              rewind::i18n::tr(lang, "Voice Clip Trigger (\"Rewind, clip that\")"),
                              &format!(
                                  "{} · {voice_status}",
@@ -2896,7 +2934,7 @@ index bf1fcd1..7f6449a 100644
                              ),
                              |ui| {
                                  if toggle_switch(
-@@ -10235,25 +10099,6 @@ fn render_settings(
+@@ -10235,25 +10139,6 @@ fn render_settings(
                              });
                          });
  
@@ -2922,7 +2960,7 @@ index bf1fcd1..7f6449a 100644
                      });
                      ui.add_space(20.0);
                  }
-@@ -10630,33 +10475,6 @@ fn render_settings(
+@@ -10630,33 +10515,6 @@ fn render_settings(
                      let lang = state.snapshot.config.language;
                      settings_section_header(ui, "Startup & language", None);
                      settings_card(ui, |ui| {
@@ -2956,7 +2994,7 @@ index bf1fcd1..7f6449a 100644
                          settings_row(
                              ui,
                              UiIcon::Gear,
-@@ -10937,7 +10755,6 @@ fn render_active_popover(
+@@ -10937,7 +10795,6 @@ fn render_active_popover(
          | ActivePopup::SettingsVoiceApp
          | ActivePopup::SettingsMusicApp => (240.0, true),
          ActivePopup::SettingsCustomGameApp | ActivePopup::SettingsIgnoredGameApp => (284.0, true),
@@ -2964,7 +3002,7 @@ index bf1fcd1..7f6449a 100644
          ActivePopup::SettingsOverlayMode => (196.0, true),
          ActivePopup::SettingsOverlayPosition
          | ActivePopup::SettingsKeystrokeCorner => (154.0, true),
-@@ -12289,16 +12106,6 @@ fn render_active_popover(
+@@ -12289,16 +12146,6 @@ fn render_active_popover(
                                      });
                              }
                          }
@@ -2981,54 +3019,16 @@ index bf1fcd1..7f6449a 100644
                          ActivePopup::None => {}
                      }
                  });
-@@ -14136,7 +13943,46 @@ fn render_clip_modal(ctx: &egui::Context, state: &mut RewindUiState, now_secs: f
+@@ -14136,8 +13983,6 @@ fn render_clip_modal(ctx: &egui::Context, state: &mut RewindUiState, now_secs: f
                                      now_secs,
                                  );
                              }
-+                            ui.add_space(6.0);
-+                            mic_level_row(
-+                                ui,
-+                                state.mic_level,
-+                                accent.color(),
-+                                state.snapshot.capture_active,
-+                            );
-+                            ui.add_space(4.0);
-+                            settings_row(
-+                                ui,
-+                                UiIcon::Mic,
-+                                text_muted(),
-+                                "Automatic Mic Gain",
-+                                "Boosts quiet microphones to your target level and limits peaks (max +34 dB)",
-+                                |ui| {
-+                                    if toggle_switch(
-+                                        ui,
-+                                        "mic_agc_switch",
-+                                        &mut state.snapshot.config.mic_auto_gain,
-+                                        accent.color(),
-+                                    ) {
-+                                        cfg_changed = true;
-+                                    }
-+                                },
-+                            );
-                         });
-+                        ui.add_enabled_ui(
-+                            state.snapshot.config.mic_enabled
-+                                && state.snapshot.config.mic_auto_gain,
-+                            |ui| {
-+                                if target_level_row(
-+                                    ui,
-+                                    "mic_agc_level_slider",
-+                                    &mut state.snapshot.config.mic_agc_level,
-+                                    accent.color(),
-+                                ) {
-+                                    cfg_changed = true;
-+                                }
-+                            },
-+                        );
- 
+-                        });
+-
                      ui.add_space(18.0);
                      ui.label(RichText::new("GAME").font(ui_semibold(10.5)).color(Color32::from_rgb(142, 142, 147)));
-@@ -16420,6 +16266,83 @@ fn custom_sound_row(
+                     ui.add_space(6.0);
+@@ -16420,6 +16265,83 @@ fn custom_sound_row(
      changed
  }
  
@@ -3112,7 +3112,7 @@ index bf1fcd1..7f6449a 100644
  fn volume_row(ui: &mut Ui, id_salt: &str, vol: &mut u32, accent: Color32) -> bool {
      let mut changed = false;
      ui.horizontal(|ui| {
-@@ -19595,31 +19518,6 @@ fn render_onboarding_and_tour(ctx: &egui::Context, state: &mut RewindUiState, no
+@@ -19595,31 +19517,6 @@ fn render_onboarding_and_tour(ctx: &egui::Context, state: &mut RewindUiState, no
                                      state.snapshot.config.onboarding_completed = true;
                                      state.push_config_update(now_secs);
                                  }
