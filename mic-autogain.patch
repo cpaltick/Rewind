@@ -2713,7 +2713,7 @@ index 9b81164..b26797e 100644
              120
          } else if minimized || !focused {
 diff --git a/src/ui.rs b/src/ui.rs
-index bf1fcd1..c316c06 100644
+index bf1fcd1..4220a26 100644
 --- a/src/ui.rs
 +++ b/src/ui.rs
 @@ -3944,77 +3944,11 @@ fn render_medal_card(
@@ -3019,16 +3019,15 @@ index bf1fcd1..c316c06 100644
                          ActivePopup::None => {}
                      }
                  });
-@@ -14136,8 +13983,6 @@ fn render_clip_modal(ctx: &egui::Context, state: &mut RewindUiState, now_secs: f
-                                     now_secs,
+@@ -14137,7 +13984,6 @@ fn render_clip_modal(ctx: &egui::Context, state: &mut RewindUiState, now_secs: f
                                  );
                              }
--                        });
+                         });
 -
                      ui.add_space(18.0);
                      ui.label(RichText::new("GAME").font(ui_semibold(10.5)).color(Color32::from_rgb(142, 142, 147)));
                      ui.add_space(6.0);
-@@ -16420,6 +16265,83 @@ fn custom_sound_row(
+@@ -16420,6 +16266,83 @@ fn custom_sound_row(
      changed
  }
  
@@ -3112,7 +3111,7 @@ index bf1fcd1..c316c06 100644
  fn volume_row(ui: &mut Ui, id_salt: &str, vol: &mut u32, accent: Color32) -> bool {
      let mut changed = false;
      ui.horizontal(|ui| {
-@@ -19595,31 +19517,6 @@ fn render_onboarding_and_tour(ctx: &egui::Context, state: &mut RewindUiState, no
+@@ -19595,31 +19518,6 @@ fn render_onboarding_and_tour(ctx: &egui::Context, state: &mut RewindUiState, no
                                      state.snapshot.config.onboarding_completed = true;
                                      state.push_config_update(now_secs);
                                  }
