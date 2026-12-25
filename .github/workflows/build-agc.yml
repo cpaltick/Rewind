@@ -1,0 +1,95 @@
+name: Build Rewind with mic auto gain
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (for example v2.0.0-agc16)"
+        required: true
+        default: "v2.0.0-agc16"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - name: Check out the code
+        uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Apply the mic auto gain patch
+        run: git apply -C1 mic-autogain.patch
+
+      - name: Build
+        run: cargo build --release --bin rewind --bin rewind-daemon
+
+      - name: Make the zip
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path dist | Out-Null
+          Copy-Item target/release/rewind.exe dist/
+          Copy-Item target/release/rewind-daemon.exe dist/
+          Compress-Archive -Path dist/rewind.exe, dist/rewind-daemon.exe -DestinationPath rewind-mic-agc-windows-x64.zip -Force
+
+      - name: Upload the program
+        uses: actions/upload-artifact@v4
+        with:
+          name: rewind-mic-agc-windows-x64
+          path: |
+            target/release/rewind.exe
+            target/release/rewind-daemon.exe
+          if-no-files-found: error
+
+      - name: Make the release notes
+        shell: pwsh
+        run: |
+          $tag = "${{ inputs.tag }}"
+          $up = ($tag -split '-')[0]
+          $headers = @{ "User-Agent" = "rewind-build"; "Authorization" = "Bearer ${{ github.token }}" }
+          $changes = ""
+          try {
+            $rel = Invoke-RestMethod -Headers $headers -Uri "https://api.github.com/repos/BioBuch/Rewind/releases/tags/$up"
+            $changes = $rel.body
+          } catch {
+            $changes = ""
+          }
+          if (-not $changes) {
+            $changes = "See the BioBuch/Rewind release $up for the changes in this version."
+          }
+          $notes = @"
+          Rewind $up with the mic auto gain patch.
+
+          ## Changes in Rewind $up (from BioBuch/Rewind)
+          $changes
+
+          ## Changes in this build (mic auto gain patch)
+          - Mic auto gain boosts quiet microphones to your target level.
+          - It limits loud peaks and holds the boost through short pauses.
+          - It learns your room noise and cuts low rumble.
+          - It keeps your voice clear when other players talk in game voice chat.
+          - Settings -> Audio has a Target Loudness slider and a live mic level meter.
+          - Clip cards in the library have no hover preview. Thumbnails always show.
+          - Rewind is English only. Discord Rich Presence is removed.
+          - The clip hotkey works in the tray. If no game is found, it captures the desktop.
+
+          ## How to use
+          1. Download rewind-mic-agc-windows-x64.zip and unzip it.
+          2. Run rewind.exe.
+          3. Turn on the mic auto gain in Settings -> Audio.
+
+          The program is not signed. Windows may show a warning. Choose More info -> Run anyway.
+          "@
+          $notes | Out-File -FilePath release-body.md -Encoding utf8
+
+      - name: Publish the release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.tag }}
+          name: Rewind ${{ inputs.tag }} (mic auto gain)
+          body_path: release-body.md
+          files: rewind-mic-agc-windows-x64.zip
+          fail_on_unmatched_files: true
