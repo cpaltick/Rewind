@@ -1,0 +1,3474 @@
+diff --git a/src/audio.rs b/src/audio.rs
+index 9439d13..244fe23 100644
+--- a/src/audio.rs
++++ b/src/audio.rs
+@@ -1,5 +1,6 @@
+ use std::collections::VecDeque;
+ use std::f32::consts::TAU;
++use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+ use std::sync::{Arc, Mutex, OnceLock};
+ 
+ use windows::core::{implement, Interface, GUID, HRESULT, PCWSTR, PROPVARIANT};
+@@ -478,6 +479,7 @@ pub struct WasapiTrackStream {
+     scratch_pcm: Vec<u8>,
+     pending_pcm: Vec<u8>,
+     resampler: StreamResampler,
++    mic_agc: MicAgc,
+     diag_frames_total: u64,
+     diag_frames_silent: u64,
+     diag_peak_pcm: i32,
+@@ -614,6 +616,7 @@ impl WasapiTrackStream {
+                 scratch_pcm: Vec::with_capacity(65_536),
+                 pending_pcm: Vec::with_capacity(65_536),
+                 resampler: StreamResampler::default(),
++                mic_agc: MicAgc::default(),
+                 diag_frames_total: 0,
+                 diag_frames_silent: 0,
+                 diag_peak_pcm: 0,
+@@ -668,6 +671,7 @@ impl WasapiTrackStream {
+                                     scratch_pcm: Vec::with_capacity(65_536),
+                                     pending_pcm: Vec::with_capacity(65_536),
+                 resampler: StreamResampler::default(),
++                                    mic_agc: MicAgc::default(),
+                                     diag_frames_total: 0,
+                                     diag_frames_silent: 0,
+                                     diag_peak_pcm: 0,
+@@ -705,6 +709,7 @@ impl WasapiTrackStream {
+             scratch_pcm: Vec::with_capacity(65_536),
+             pending_pcm: Vec::with_capacity(65_536),
+             resampler: StreamResampler::default(),
++            mic_agc: MicAgc::default(),
+             diag_frames_total: 0,
+             diag_frames_silent: 0,
+             diag_peak_pcm: 0,
+@@ -838,6 +843,7 @@ impl WasapiTrackStream {
+                 scratch_pcm: Vec::with_capacity(65_536),
+                 pending_pcm: Vec::with_capacity(65_536),
+                 resampler: StreamResampler::default(),
++                mic_agc: MicAgc::default(),
+                 diag_frames_total: 0,
+                 diag_frames_silent: 0,
+                 diag_peak_pcm: 0,
+@@ -846,7 +852,15 @@ impl WasapiTrackStream {
+         }
+     }
+ 
+-    pub fn drain_packets(&mut self, volume_pct: u32, muted: bool) -> Vec<EncodedPacket> {
++    pub fn drain_packets(
++        &mut self,
++        volume_pct: u32,
++        muted: bool,
++        agc_level: Option<u32>,
++    ) -> Vec<EncodedPacket> {
++        if self.device_lost {
++            self.mic_agc.reset();
++        }
+         unsafe {
+             match self.capture_client.GetNextPacketSize() {
+                 Ok(0) => {
+@@ -897,7 +911,7 @@ impl WasapiTrackStream {
+ 
+                 let frames = num_frames as usize;
+                 let silent = (flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32) != 0 || data_ptr.is_null();
+-                let (pcm, out_frames) = if frames == 0 {
++                let (mut pcm, out_frames) = if frames == 0 {
+                     (Vec::new(), 0)
+                 } else if silent {
+                     let out_f = if fmt.sample_rate == 48_000 {
+@@ -980,6 +994,11 @@ impl WasapiTrackStream {
+                             self.diag_peak_pcm = self.diag_peak_pcm.max(s.abs());
+                         }
+                     }
++                    if let Some(level) = agc_level {
++                        if self.track == PacketTrack::MicAudio {
++                            self.mic_agc.process_i16_stereo(&mut pcm, gain, level);
++                        }
++                    }
+                     let dur_100ns = (((out_frames as i64) * 10_000_000 + 24_000) / 48_000).max(1);
+                     raw_chunks.push((pcm, dur_100ns));
+                 }
+@@ -1035,7 +1054,15 @@ impl WasapiTrackStream {
+         packets
+     }
+ 
+-    pub fn drain_pcm_raw(&mut self, volume_pct: u32, muted: bool) -> &[u8] {
++    pub fn drain_pcm_raw(
++        &mut self,
++        volume_pct: u32,
++        muted: bool,
++        agc_level: Option<u32>,
++    ) -> &[u8] {
++        if self.device_lost {
++            self.mic_agc.reset();
++        }
+         self.scratch_pcm.clear();
+         unsafe {
+             match self.capture_client.GetNextPacketSize() {
+@@ -1105,19 +1132,256 @@ impl WasapiTrackStream {
+             }
+         }
+         if self.track == PacketTrack::MicAudio && self.scratch_pcm.len() > start_len {
++            if let Some(level) = agc_level {
++                self.mic_agc
++                    .process_i16_stereo(&mut self.scratch_pcm[start_len..], gain, level);
++            }
+             let slice = &mut self.scratch_pcm[start_len..];
+             let mut peak_l = 0_i32;
+             let mut peak_r = 0_i32;
++            let mut sum_sq = 0.0_f64;
++            let mut n = 0_u64;
+             for stereo in slice.as_chunks::<4>().0 {
+-                peak_l = peak_l.max((i16::from_le_bytes([stereo[0], stereo[1]]) as i32).abs());
+-                peak_r = peak_r.max((i16::from_le_bytes([stereo[2], stereo[3]]) as i32).abs());
++                let l = i16::from_le_bytes([stereo[0], stereo[1]]) as i32;
++                let r = i16::from_le_bytes([stereo[2], stereo[3]]) as i32;
++                peak_l = peak_l.max(l.abs());
++                peak_r = peak_r.max(r.abs());
++                let lf = l as f64 / 32768.0;
++                let rf = r as f64 / 32768.0;
++                sum_sq += lf * lf + rf * rf;
++                n += 2;
+             }
+             mirror_silent_mic_channel(slice, peak_l, peak_r);
++            if n > 0 {
++                set_mic_level((sum_sq / n as f64).sqrt() as f32);
++            }
+         }
+         &self.scratch_pcm
+     }
+ }
+ 
++// ---------------------------------------------------------------------------
++// Microphone automatic gain control (AGC)
++// ---------------------------------------------------------------------------
++
++/// Target RMS level (-24 dBFS) when the target level slider is at 0%.
++const AGC_TARGET_MIN: f32 = 0.0625;
++/// Target RMS level (-12 dBFS) when the target level slider is at 100%.
++const AGC_TARGET_MAX: f32 = 0.25;
++/// Lower gain clamp (-12 dB): loud input is only pulled down gently.
++const AGC_MIN_GAIN: f32 = 0.5;
++/// Upper gain clamp (+34 dB): silence is never amplified into a wall of noise.
++const AGC_MAX_GAIN: f32 = 50.0;
++/// Lowest noise floor (-62 dBFS RMS) the AGC uses.
++const AGC_MIN_FLOOR: f32 = 0.0008;
++/// Highest learned noise floor (-44 dBFS RMS).
++const AGC_MAX_FLOOR: f32 = 0.006;
++/// Most added noise RMS (-44 dBFS): caps the gain in a noisy room.
++const AGC_NOISE_CEIL: f32 = 0.006;
++/// Frames the gain is held after sound stops before it eases back to 1.0 (0.15 s).
++const AGC_HOLD_FRAMES: u32 = 14_400; // ~300 ms, pauses in noisy game chat keep the boost
++/// Peak level the limiter holds the signal under (-1 dBFS).
++const AGC_LIMIT_LEVEL: f32 = 0.891;
++
++// One-pole smoothing coefficients for 48 kHz frames.
++const AGC_RMS_SMOOTH: f32 = 0.0014; // ~15 ms, level falls slowly after sound stops
++const AGC_RMS_ATTACK: f32 = 0.006; // ~3.5 ms, level rises fast at the start of a word
++const AGC_GAIN_ATTACK: f32 = 0.0006; // ~35 ms, gain eases down on loud sounds
++const AGC_GAIN_BOOST: f32 = 0.0035; // ~6 ms, boost comes up fast at the start of a word
++const AGC_SILENCE_DECAY: f32 = 0.0004; // ~50 ms, gain settles to 1.0 after a long pause
++const AGC_LIMIT_ATTACK: f32 = 0.005; // ~5 ms, limiter eases into a loud peak
++const AGC_LIMIT_RELEASE: f32 = 0.0002; // ~100 ms, limiter lets go
++const AGC_NOISE_DOWN: f32 = 0.002; // ~10 ms, noise floor follows a quieter room down
++const AGC_NOISE_UP: f32 = 0.000008; // ~2.6 s, noise floor follows a slightly louder room up slowly
++const AGC_HP_COEF: f32 = 0.98958; // one-pole ~80 Hz high-pass on the input
++
++/// Per-stream automatic gain control for the microphone track.
++///
++/// A short RMS window measures the incoming level and a smoothed gain steers it
++/// toward a target level set by the user. A gentle high-pass first removes
++/// rumble and handling noise, so the boost is spent on the voice. The AGC
++/// learns the room noise from quiet moments: the floor follows the room, and
++/// the top gain is capped so the hiss is never amplified past -44 dBFS. The
++/// level and the boost rise fast when a word starts, so the first syllable is
++/// not lost, and the boost eases down slowly on loud sound. In short pauses
++/// the gain is held, then it eases back to 1.0 in a long pause. A
++/// smooth peak limiter with a soft knee keeps the boosted signal under
++/// -1 dBFS. The level is measured before the volume slider is applied, so the
++/// slider still scales the result it says it does. Only
++/// `PacketTrack::MicAudio` feeds this code.
++struct MicAgc {
++    rms: f32,
++    gain: f32,
++    limiter: f32,
++    noise: f32,
++    hp_prev_l: f32,
++    hp_prev_r: f32,
++    hp_out_l: f32,
++    hp_out_r: f32,
++    quiet_frames: u32,
++}
++
++impl Default for MicAgc {
++    fn default() -> Self {
++        Self {
++            rms: 0.0,
++            gain: 1.0,
++            limiter: 1.0,
++            noise: 0.0015,
++            hp_prev_l: 0.0,
++            hp_prev_r: 0.0,
++            hp_out_l: 0.0,
++            hp_out_r: 0.0,
++            quiet_frames: 0,
++        }
++    }
++}
++
++impl MicAgc {
++    /// Back to unity gain, for when the capture device is lost or reopened.
++    fn reset(&mut self) {
++        *self = Self::default();
++    }
++
++    /// Process interleaved 48 kHz i16 stereo PCM in place.
++    ///
++    /// `slider_gain` is the volume the samples already carry; it is divided out
++    /// before measuring so the AGC and the slider stay independent.
++    /// `target_percent` is the user's target loudness slider, 0 to 100.
++    fn process_i16_stereo(&mut self, pcm: &mut [u8], slider_gain: f32, target_percent: u32) {
++        if slider_gain <= 0.0 {
++            // Slider fully down: every sample is already zero.
++            return;
++        }
++        let pct = target_percent.min(100) as f32 / 100.0;
++        let target_rms = AGC_TARGET_MIN * (AGC_TARGET_MAX / AGC_TARGET_MIN).powf(pct);
++        for stereo in pcm.as_chunks_mut::<4>().0 {
++            let raw_l = i16::from_le_bytes([stereo[0], stereo[1]]) as f32 / 32768.0;
++            let raw_r = i16::from_le_bytes([stereo[2], stereo[3]]) as f32 / 32768.0;
++            let in_l = raw_l / slider_gain;
++            let in_r = raw_r / slider_gain;
++
++            // One-pole high-pass (~80 Hz): removes DC, rumble and handling noise.
++            let hp_l = AGC_HP_COEF * (self.hp_out_l + in_l - self.hp_prev_l);
++            let hp_r = AGC_HP_COEF * (self.hp_out_r + in_r - self.hp_prev_r);
++            self.hp_prev_l = in_l;
++            self.hp_prev_r = in_r;
++            self.hp_out_l = hp_l;
++            self.hp_out_r = hp_r;
++
++            // Mean-square of the input over a short window. It rises fast so
++            // the first syllable of a sentence is seen at once, and falls
++            // slowly so the boost stays steady between words.
++            let level = (hp_l * hp_l + hp_r * hp_r) * 0.5;
++            let rms_coef = if level > self.rms {
++                AGC_RMS_ATTACK
++            } else {
++                AGC_RMS_SMOOTH
++            };
++            self.rms += (level - self.rms) * rms_coef;
++            let rms = self.rms.sqrt();
++
++            // Learn the room noise: follow quiet moments down fast and only let
++            // the estimate rise while the input is near that noise, so speech
++            // never raises it.
++            if rms < self.noise {
++                self.noise += (rms - self.noise) * AGC_NOISE_DOWN;
++            } else if rms < self.noise * 1.8 {
++                self.noise += (rms - self.noise) * AGC_NOISE_UP;
++            }
++            let floor = (self.noise * 1.6).clamp(AGC_MIN_FLOOR, AGC_MAX_FLOOR);
++            let max_gain = (AGC_NOISE_CEIL / self.noise.max(1e-6)).clamp(4.0, AGC_MAX_GAIN);
++
++            if rms > floor {
++                let target = (target_rms / rms).clamp(AGC_MIN_GAIN, max_gain);
++                let gain_coef = if target < self.gain {
++                    AGC_GAIN_ATTACK
++                } else {
++                    AGC_GAIN_BOOST
++                };
++                self.gain += (target - self.gain) * gain_coef;
++                self.quiet_frames = 0;
++            } else {
++                // A short pause holds the boost. After a longer pause the gain
++                // eases back toward 1.0 so room noise fades out.
++                if self.quiet_frames < AGC_HOLD_FRAMES {
++                    self.quiet_frames += 1;
++                }
++                if self.quiet_frames >= AGC_HOLD_FRAMES {
++                    self.gain += (1.0 - self.gain) * AGC_SILENCE_DECAY;
++                }
++            }
++
++            // Soft peak limiter: pull the frame under the limit, then round the
++            // overshoot off with a knee so transients never clip.
++            let peak = hp_l.abs().max(hp_r.abs()) * self.gain;
++            let need = if peak > AGC_LIMIT_LEVEL {
++                AGC_LIMIT_LEVEL / peak
++            } else {
++                1.0
++            };
++            // The limiter eases down over a few milliseconds and recovers
++            // slowly. `soft_limit` rounds off what is left, so no peak clips.
++            if need < self.limiter {
++                self.limiter += (need - self.limiter) * AGC_LIMIT_ATTACK;
++            } else {
++                self.limiter += (need - self.limiter) * AGC_LIMIT_RELEASE;
++            }
++
++            let total = self.gain * self.limiter * slider_gain;
++            let out_l = soft_limit(hp_l * total);
++            let out_r = soft_limit(hp_r * total);
++            let li = (out_l * 32767.0).clamp(-32768.0, 32767.0) as i16;
++            let ri = (out_r * 32767.0).clamp(-32768.0, 32767.0) as i16;
++            stereo[0..2].copy_from_slice(&li.to_le_bytes());
++            stereo[2..4].copy_from_slice(&ri.to_le_bytes());
++        }
++    }
++}
++
++// Live microphone level for the settings meter.
++static MIC_LEVEL_BITS: AtomicU32 = AtomicU32::new(0);
++static MIC_LEVEL_TICK_MS: AtomicU64 = AtomicU64::new(0);
++static MIC_LEVEL_CLOCK: OnceLock<std::time::Instant> = OnceLock::new();
++
++fn mic_level_now_ms() -> u64 {
++    MIC_LEVEL_CLOCK
++        .get_or_init(std::time::Instant::now)
++        .elapsed()
++        .as_millis() as u64
++}
++
++fn set_mic_level(rms: f32) {
++    let prev = f32::from_bits(MIC_LEVEL_BITS.load(Ordering::Relaxed));
++    let coef = if rms > prev { 0.6 } else { 0.45 };
++    let smooth = prev + (rms - prev) * coef;
++    MIC_LEVEL_BITS.store(smooth.to_bits(), Ordering::Relaxed);
++    MIC_LEVEL_TICK_MS.store(mic_level_now_ms(), Ordering::Relaxed);
++}
++
++/// Current microphone output level as RMS amplitude, 0.0 to 1.0.
++/// It is measured after the volume slider and automatic gain, so it shows
++/// what gets recorded. It reads 0 when no microphone audio is arriving.
++pub fn mic_level() -> f32 {
++    let tick = MIC_LEVEL_TICK_MS.load(Ordering::Relaxed);
++    if tick == 0 || mic_level_now_ms().saturating_sub(tick) > 300 {
++        return 0.0;
++    }
++    f32::from_bits(MIC_LEVEL_BITS.load(Ordering::Relaxed)).clamp(0.0, 1.0)
++}
++
++/// Round off the top of the waveform between -0.9 and -0 dBFS.
++fn soft_limit(sample: f32) -> f32 {
++    const KNEE: f32 = 0.9;
++    let mag = sample.abs();
++    if mag <= KNEE {
++        sample
++    } else {
++        let over = (mag - KNEE) / (1.0 - KNEE);
++        (KNEE + (1.0 - KNEE) * over.tanh()).copysign(sample)
++    }
++}
++
+ fn read_sample_norm(bytes: &[u8], bits: u16, is_float: bool) -> f32 {
+     if is_float && bits == 32 && bytes.len() >= 4 {
+         let v = f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+@@ -1683,7 +1947,7 @@ impl AudioCaptureManager {
+     ) {
+         if muted {
+             for s in streams.iter_mut() {
+-                let _ = s.drain_pcm_raw(0, true);
++                let _ = s.drain_pcm_raw(0, true, None);
+                 s.pending_pcm.clear();
+             }
+             *qpc_cursor = 0;
+@@ -1694,13 +1958,13 @@ impl AudioCaptureManager {
+         }
+         if streams.len() == 1 {
+             streams[0].pending_pcm.clear();
+-            let pcm = streams[0].drain_pcm_raw(volume_pct, false);
++            let pcm = streams[0].drain_pcm_raw(volume_pct, false, None);
+             Self::push_paced_pcm(track, pcm, qpc_cursor, now_qpc, packets);
+             return;
+         }
+ 
+         for s in streams.iter_mut() {
+-            let n = s.drain_pcm_raw(volume_pct, false).len();
++            let n = s.drain_pcm_raw(volume_pct, false, None).len();
+             if n > 0 {
+                 s.pending_pcm.extend_from_slice(&s.scratch_pcm[..n]);
+                 if s.pending_pcm.len() > 38_400 {
+@@ -1835,7 +2099,11 @@ impl AudioCaptureManager {
+             );
+         }
+         if let Some(ma) = &mut self.mic_stream {
+-            let pcm = ma.drain_pcm_raw(cfg.mic_volume, !cfg.mic_enabled);
++            let pcm = ma.drain_pcm_raw(
++                cfg.mic_volume,
++                !cfg.mic_enabled,
++                cfg.mic_auto_gain.then_some(cfg.mic_agc_level),
++            );
+             if !cfg.mic_enabled {
+                 self.mic_qpc = 0;
+             } else {
+diff --git a/src/bin/rewind_daemon.rs b/src/bin/rewind_daemon.rs
+index 4618429..c411475 100644
+--- a/src/bin/rewind_daemon.rs
++++ b/src/bin/rewind_daemon.rs
+@@ -7,8 +7,6 @@ use std::sync::{Arc, Mutex, OnceLock};
+ use std::thread;
+ use std::time::{Duration, Instant};
+ 
+-use rewind::discord_rpc::{build_activity_strings, DiscordRpcClient};
+-
+ use windows::core::PCWSTR;
+ use windows::Win32::Foundation::{
+     CloseHandle, ERROR_ALREADY_EXISTS, HWND, LPARAM, LRESULT, POINT, WPARAM,
+@@ -1499,9 +1497,24 @@ fn trigger_save_clip_with_source(
+     trigger_at: Instant,
+ ) -> Result<String, String> {
+     let (post_secs, has_idr, game_label) = {
+-        let guard = core.lock().map_err(|_| "Mutex poisoned".to_owned())?;
+-        let has_capture_source =
++        let mut guard = core.lock().map_err(|_| "Mutex poisoned".to_owned())?;
++        let mut has_capture_source =
+             guard.active_game.is_some() || guard.manual_source.as_deref() == Some("Desktop");
++        if !has_capture_source
++            && guard.config.replay_on
++            && guard.manual_source.is_none()
++            && matches!(
++                source,
++                ClipTriggerSource::Hotkey | ClipTriggerSource::ManualUi | ClipTriggerSource::Ipc
++            )
++        {
++            guard.manual_source = Some("Desktop".to_owned());
++            has_capture_source = true;
++            rewind::log::info(
++                "clip_trigger",
++                "no game detected; switched capture source to Desktop for clip",
++            );
++        }
+         check_trigger_source_allowed(source, &guard.config, has_capture_source)?;
+         let post_secs = guard.config.clip_post_buffer_secs.min(15);
+         let has_idr = if post_secs > 0 {
+@@ -1737,10 +1750,14 @@ fn save_clip_immediate_with_meta(
+             for _ in 0..45 {
+                 live_pkts.extend(temp_pipe.capture_and_encode_frame());
+                 if let Some(ga) = &mut temp_ga {
+-                    live_pkts.extend(ga.drain_packets(cfg.game_audio_volume, false));
++                    live_pkts.extend(ga.drain_packets(cfg.game_audio_volume, false, None));
+                 }
+                 if let Some(ma) = &mut temp_ma {
+-                    live_pkts.extend(ma.drain_packets(cfg.mic_volume, !cfg.mic_enabled));
++                    live_pkts.extend(ma.drain_packets(
++                        cfg.mic_volume,
++                        !cfg.mic_enabled,
++                        cfg.mic_auto_gain.then_some(cfg.mic_agc_level),
++                    ));
+                 }
+                 thread::sleep(Duration::from_millis(25));
+             }
+@@ -2421,6 +2438,7 @@ fn handle_ipc_request(
+             };
+             IpcResponse::ok_snapshot(g.snapshot(), None)
+         }
++        IpcRequest::GetMicLevel => IpcResponse::ok_mic_level(rewind::audio::mic_level()),
+         IpcRequest::SetReplay(on) => {
+             let Ok(mut g) = core.lock() else {
+                 return IpcResponse::err("Daemon lock failed");
+@@ -2502,6 +2520,7 @@ fn handle_ipc_request(
+             snapshot: None,
+             restarting: false,
+             external_sources: None,
++            mic_level: None,
+         },
+         IpcRequest::SaveClipNow => {
+             match trigger_save_clip_with_source(
+@@ -3127,6 +3146,7 @@ fn handle_ipc_request(
+                 snapshot: None,
+                 restarting: false,
+                 external_sources: None,
++                mic_level: None,
+             }
+         }
+     }
+@@ -4665,11 +4685,6 @@ fn main() {
+         });
+     });
+ 
+-    let rpc_core = core.clone();
+-    let rpc_stop = stop.clone();
+-    let rpc_thread = spawn_supervised("discord_rpc", stop.clone(), move || {
+-        run_discord_rpc_loop(rpc_core.clone(), rpc_stop.clone());
+-    });
+ 
+     let ac_core = core.clone();
+     let ac_stop = stop.clone();
+@@ -4786,7 +4801,6 @@ fn main() {
+         }
+     }
+     let _ = ipc_thread.join();
+-    let _ = rpc_thread.join();
+     let _ = auto_clip_thread.join();
+     let _ = screen_detect_thread.join();
+     let _ = prune_thread.join();
+@@ -4810,117 +4824,6 @@ fn main() {
+     }
+ }
+ 
+-fn run_discord_rpc_loop(core: Arc<Mutex<DaemonCore>>, stop: Arc<AtomicBool>) {
+-    let mut client = DiscordRpcClient::new();
+-    let mut start_unix = unix_now_secs();
+-    let mut current_source: Option<String> = None;
+-    let mut last_key: Option<(bool, String, Option<String>, bool, String, u32)> = None;
+-    let mut art_cache: std::collections::HashMap<String, Option<String>> =
+-        std::collections::HashMap::new();
+-    let mut art_rejected: std::collections::HashSet<String> = std::collections::HashSet::new();
+-    let mut badge_cache: Option<Option<String>> = None;
+-
+-    while !stop.load(Ordering::Acquire) {
+-        let snap = {
+-            if let Ok(g) = core.lock() {
+-                let app_id = if g.config.discord_app_id.trim().is_empty() {
+-                    rewind::config::DEFAULT_DISCORD_APP_ID.to_owned()
+-                } else {
+-                    g.config.discord_app_id.trim().to_owned()
+-                };
+-                Some((
+-                    g.config.discord_rich_presence,
+-                    app_id,
+-                    g.active_game.clone().or_else(|| g.manual_source.clone()),
+-                    g.config.replay_on,
+-                    g.config.resolution.label().to_owned(),
+-                    g.config.fps.as_u32(),
+-                    g.config.steamgriddb_api_key.trim().to_owned(),
+-                ))
+-            } else {
+-                None
+-            }
+-        };
+-
+-        if let Some((enabled, app_id, game, replay_on, res_lbl, fps, api_key)) = snap {
+-            if !enabled || app_id.is_empty() {
+-                if client.is_connected_to(&app_id) || last_key.is_some() {
+-                    client.clear_activity();
+-                    client.disconnect();
+-                    last_key = None;
+-                }
+-            } else {
+-                if game != current_source {
+-                    current_source = game.clone();
+-                    start_unix = unix_now_secs();
+-                }
+-                let key = (enabled, app_id.clone(), game.clone(), replay_on, res_lbl.clone(), fps);
+-                let need_send = !client.is_connected_to(&app_id) || last_key.as_ref() != Some(&key);
+-                if need_send {
+-                    let name = match game.as_deref() {
+-                        Some("Desktop") | None => "Rewind".to_owned(),
+-                        Some(g) => format!("{g} with Rewind"),
+-                    };
+-                    let (details, state) =
+-                        build_activity_strings(game.as_deref(), replay_on, &res_lbl, fps);
+-                    let art_url = match game.as_deref() {
+-                        Some(g)
+-                            if !art_rejected.contains(g)
+-                                && !api_key.is_empty()
+-                                && rewind::game_icons::is_fetchable_game(g) =>
+-                        {
+-                            art_cache
+-                                .entry(g.to_owned())
+-                                .or_insert_with(|| {
+-                                    rewind::game_icons::resolve_game_art_url(g, &api_key)
+-                                })
+-                                .clone()
+-                        }
+-                        _ => None,
+-                    };
+-                    let art = match (&game, &art_url) {
+-                        (Some(g), Some(u)) => {
+-                            let badge = badge_cache
+-                                .get_or_insert_with(|| {
+-                                    rewind::game_icons::fetch_discord_app_icon_url(&app_id)
+-                                })
+-                                .as_deref()
+-                                .unwrap_or("rewind_logo");
+-                            Some((u.as_str(), g.as_str(), badge))
+-                        }
+-                        _ => None,
+-                    };
+-                    if client.set_activity(&app_id, &name, &details, &state, start_unix, art) {
+-                        last_key = Some(key);
+-                    } else if art.is_some() {
+-                        if let Some(g) = game.as_ref() {
+-                            art_rejected.insert(g.clone());
+-                        }
+-                        if client.set_activity(&app_id, &name, &details, &state, start_unix, None)
+-                        {
+-                            last_key = Some(key);
+-                        } else {
+-                            last_key = None;
+-                        }
+-                    } else {
+-                        last_key = None;
+-                    }
+-                }
+-            }
+-        }
+-
+-        for _ in 0..5 {
+-            if stop.load(Ordering::Acquire) {
+-                break;
+-            }
+-            thread::sleep(Duration::from_millis(50));
+-        }
+-    }
+-
+-    client.clear_activity();
+-    client.disconnect();
+-}
+-
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+diff --git a/src/config.rs b/src/config.rs
+index 5f53248..0fc4da6 100644
+--- a/src/config.rs
++++ b/src/config.rs
+@@ -554,6 +554,10 @@ pub struct AppConfig {
+     pub mic_device: String,
+     pub mic_enabled: bool,
+     pub mic_volume: u32,
++    #[serde(default = "default_mic_auto_gain")]
++    pub mic_auto_gain: bool,
++    #[serde(default = "default_mic_agc_level")]
++    pub mic_agc_level: u32,
+     #[serde(default)]
+     pub clip_editor_enabled: bool,
+     #[serde(alias = "multi_track_audio")]
+@@ -607,8 +611,6 @@ pub struct AppConfig {
+     pub custom_games: Vec<String>,
+     pub ignored_games: Vec<String>,
+     pub onboarding_completed: bool,
+-    pub discord_rich_presence: bool,
+-    pub discord_app_id: String,
+     #[serde(default)]
+     pub clip_post_buffer_secs: u32,
+     #[serde(default)]
+@@ -1252,23 +1254,16 @@ impl AutoClipConfig {
+ #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+ pub enum AppLanguage {
+     #[default]
++    #[serde(alias = "Deutsch", alias = "Greek")]
+     English,
+-    Deutsch,
+-    Greek,
+ }
+ 
+ impl AppLanguage {
+-    pub const ALL: [AppLanguage; 3] = [
+-        AppLanguage::English,
+-        AppLanguage::Deutsch,
+-        AppLanguage::Greek,
+-    ];
++    pub const ALL: [AppLanguage; 1] = [AppLanguage::English];
+ 
+     pub fn label(self) -> &'static str {
+         match self {
+             AppLanguage::English => "English",
+-            AppLanguage::Deutsch => "Deutsch",
+-            AppLanguage::Greek => "Ελληνικά",
+         }
+     }
+ }
+@@ -1292,6 +1287,8 @@ impl Default for AppConfig {
+             mic_device: "Default Input Device".to_owned(),
+             mic_enabled: true,
+             mic_volume: 85,
++            mic_auto_gain: true,
++            mic_agc_level: 50,
+             clip_editor_enabled: true,
+             separate_audio_tracks: false,
+             audio_tracks_v2_migrated: true,
+@@ -1327,8 +1324,6 @@ impl Default for AppConfig {
+             custom_games: Vec::new(),
+             ignored_games: Vec::new(),
+             onboarding_completed: false,
+-            discord_rich_presence: true,
+-            discord_app_id: DEFAULT_DISCORD_APP_ID.to_owned(),
+             clip_post_buffer_secs: 0,
+             suppress_recording_close_prompt: false,
+             capture_sharpen: SharpenLevel::Off,
+@@ -1401,8 +1396,6 @@ fn default_last_export_preset() -> String {
+     "discord".to_owned()
+ }
+ 
+-pub const DEFAULT_DISCORD_APP_ID: &str = "1574498981218746409";
+-
+ fn default_hotkey_toggle_recording() -> String {
+     "F10".to_owned()
+ }
+@@ -1435,6 +1428,14 @@ fn default_voice_audio_volume() -> u32 {
+     100
+ }
+ 
++fn default_mic_auto_gain() -> bool {
++    true
++}
++
++fn default_mic_agc_level() -> u32 {
++    50
++}
++
+ fn default_music_app() -> String {
+     "Spotify.exe".to_owned()
+ }
+@@ -1452,9 +1453,6 @@ pub fn normalize_loaded_config(mut cfg: AppConfig) -> AppConfig {
+         cfg.separate_audio_tracks = false;
+         cfg.audio_tracks_v2_migrated = true;
+     }
+-    if cfg.discord_app_id.trim().is_empty() {
+-        cfg.discord_app_id = DEFAULT_DISCORD_APP_ID.to_owned();
+-    }
+     if cfg.hotkey_toggle_recording.trim().is_empty()
+         || cfg.hotkey_toggle_recording.eq_ignore_ascii_case("none")
+     {
+diff --git a/src/discord_rpc.rs b/src/discord_rpc.rs
+deleted file mode 100644
+index 5a5130b..0000000
+--- a/src/discord_rpc.rs
++++ /dev/null
+@@ -1,253 +0,0 @@
+-use std::fs::{File, OpenOptions};
+-use std::io::{Read, Write};
+-
+-use serde_json::{json, Value};
+-
+-pub struct DiscordRpcClient {
+-    pipe: Option<File>,
+-    connected_client_id: String,
+-    req_seq: u64,
+-}
+-
+-impl DiscordRpcClient {
+-    pub fn new() -> Self {
+-        Self {
+-            pipe: None,
+-            connected_client_id: String::new(),
+-            req_seq: 0,
+-        }
+-    }
+-
+-    pub fn is_connected_to(&self, client_id: &str) -> bool {
+-        self.pipe.is_some() && self.connected_client_id == client_id
+-    }
+-
+-    pub fn disconnect(&mut self) {
+-        self.pipe = None;
+-        self.connected_client_id.clear();
+-    }
+-
+-    pub fn ensure_connected(&mut self, client_id: &str) -> bool {
+-        let trimmed = client_id.trim();
+-        if trimmed.is_empty() {
+-            self.disconnect();
+-            return false;
+-        }
+-        if self.is_connected_to(trimmed) {
+-            return true;
+-        }
+-        self.disconnect();
+-        for idx in 0..10 {
+-            let path = format!(r"\\.\pipe\discord-ipc-{idx}");
+-            if let Ok(mut f) = OpenOptions::new().read(true).write(true).open(&path) {
+-                let handshake = json!({ "v": 1, "client_id": trimmed }).to_string();
+-                if write_frame(&mut f, 0, handshake.as_bytes()).is_ok()
+-                    && matches!(read_frame(&mut f), Some((1, _)))
+-                {
+-                    self.pipe = Some(f);
+-                    self.connected_client_id = trimmed.to_owned();
+-                    return true;
+-                }
+-            }
+-        }
+-        false
+-    }
+-
+-    pub fn set_activity(
+-        &mut self,
+-        client_id: &str,
+-        name: &str,
+-        details: &str,
+-        state: &str,
+-        start_unix: i64,
+-        art: Option<(&str, &str, &str)>,
+-    ) -> bool {
+-        if !self.ensure_connected(client_id) {
+-            return false;
+-        }
+-        self.req_seq = self.req_seq.wrapping_add(1);
+-        let payload = build_set_activity_json(
+-            std::process::id(),
+-            self.req_seq,
+-            name,
+-            details,
+-            state,
+-            start_unix,
+-            art,
+-        );
+-        let Some(f) = self.pipe.as_mut() else {
+-            return false;
+-        };
+-        if write_frame(f, 1, payload.as_bytes()).is_err() {
+-            self.disconnect();
+-            return false;
+-        }
+-        match read_frame(f) {
+-            Some((1, val))
+-                if val.get("evt").and_then(|v| v.as_str()) != Some("ERROR") =>
+-            {
+-                true
+-            }
+-            Some((op, val)) => {
+-                crate::log::warn(
+-                    "discord_rpc",
+-                    &format!("SET_ACTIVITY rejected (op={op}): {val}"),
+-                );
+-                self.disconnect();
+-                false
+-            }
+-            None => {
+-                self.disconnect();
+-                false
+-            }
+-        }
+-    }
+-
+-    pub fn clear_activity(&mut self) {
+-        let Some(f) = self.pipe.as_mut() else {
+-            return;
+-        };
+-        self.req_seq = self.req_seq.wrapping_add(1);
+-        let payload = json!({
+-            "cmd": "SET_ACTIVITY",
+-            "args": { "pid": std::process::id() },
+-            "nonce": format!("rewind-{}", self.req_seq)
+-        })
+-        .to_string();
+-        if write_frame(f, 1, payload.as_bytes()).is_err() {
+-            self.disconnect();
+-            return;
+-        }
+-        if read_frame(f).is_none() {
+-            self.disconnect();
+-        }
+-    }
+-}
+-
+-impl Default for DiscordRpcClient {
+-    fn default() -> Self {
+-        Self::new()
+-    }
+-}
+-
+-pub fn build_activity_strings(
+-    active_game: Option<&str>,
+-    replay_on: bool,
+-    _resolution_label: &str,
+-    _fps: u32,
+-) -> (String, String) {
+-    let replay_lbl = if replay_on {
+-        "Replay On".to_owned()
+-    } else {
+-        "Replay Paused".to_owned()
+-    };
+-    match active_game {
+-        Some("Desktop") => ("Idle on Desktop".to_owned(), replay_lbl),
+-        Some(g) => (format!("Clipping {g}"), "with Rewind".to_owned()),
+-        None => ("Idle · Ready to Clip".to_owned(), replay_lbl),
+-    }
+-}
+-
+-pub fn build_set_activity_json(
+-    pid: u32,
+-    req_id: u64,
+-    name: &str,
+-    details: &str,
+-    state: &str,
+-    start_unix: i64,
+-    art: Option<(&str, &str, &str)>,
+-) -> String {
+-    let assets = match art {
+-        Some((url, tooltip, badge_url)) => json!({
+-            "large_image": url,
+-            "large_text": tooltip,
+-            "small_image": badge_url,
+-            "small_text": "Rewind"
+-        }),
+-        None => json!({
+-            "large_image": "rewind_logo",
+-            "large_text": "Rewind — A clipping software"
+-        }),
+-    };
+-    let mut activity = json!({
+-        "name": name,
+-        "details": details,
+-        "status_display_type": 0,
+-        "timestamps": { "start": start_unix },
+-        "assets": assets,
+-        "buttons": [
+-            {
+-                "label": "Download Rewind",
+-                "url": "https://github.com/BioBuch/Rewind/releases/latest"
+-            }
+-        ]
+-    });
+-    if !state.is_empty() {
+-        activity["state"] = Value::String(state.to_owned());
+-    }
+-    json!({
+-        "cmd": "SET_ACTIVITY",
+-        "args": {
+-            "pid": pid,
+-            "activity": activity
+-        },
+-        "nonce": format!("rewind-{req_id}")
+-    })
+-    .to_string()
+-}
+-
+-pub fn encode_ipc_frame(opcode: u32, payload: &[u8]) -> Vec<u8> {
+-    let mut buf = Vec::with_capacity(8 + payload.len());
+-    buf.extend_from_slice(&opcode.to_le_bytes());
+-    buf.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+-    buf.extend_from_slice(payload);
+-    buf
+-}
+-
+-fn write_frame(f: &mut File, opcode: u32, payload: &[u8]) -> std::io::Result<()> {
+-    let frame = encode_ipc_frame(opcode, payload);
+-    f.write_all(&frame)?;
+-    f.flush()
+-}
+-
+-fn wait_pipe_readable(f: &File, min_bytes: u32, timeout_ms: u64) -> bool {
+-    use std::os::windows::io::AsRawHandle;
+-    use windows::Win32::Foundation::HANDLE;
+-    use windows::Win32::System::Pipes::PeekNamedPipe;
+-    let handle = HANDLE(f.as_raw_handle());
+-    let start = std::time::Instant::now();
+-    loop {
+-        let mut avail = 0_u32;
+-        let ok = unsafe { PeekNamedPipe(handle, None, 0, None, Some(&mut avail), None).is_ok() };
+-        if !ok {
+-            return false;
+-        }
+-        if avail >= min_bytes {
+-            return true;
+-        }
+-        if start.elapsed().as_millis() as u64 >= timeout_ms {
+-            return false;
+-        }
+-        std::thread::sleep(std::time::Duration::from_millis(10));
+-    }
+-}
+-
+-fn read_frame(f: &mut File) -> Option<(u32, Value)> {
+-    if !wait_pipe_readable(f, 8, 600) {
+-        return None;
+-    }
+-    let mut hdr = [0_u8; 8];
+-    f.read_exact(&mut hdr).ok()?;
+-    let op = u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
+-    let len = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]) as usize;
+-    if len > 256 * 1024 {
+-        return None;
+-    }
+-    if len > 0 && !wait_pipe_readable(f, len as u32, 600) {
+-        return None;
+-    }
+-    let mut body = vec![0_u8; len];
+-    f.read_exact(&mut body).ok()?;
+-    let val = serde_json::from_slice(&body).ok()?;
+-    Some((op, val))
+-}
+diff --git a/src/i18n.rs b/src/i18n.rs
+index c932ca0..19308d3 100644
+--- a/src/i18n.rs
++++ b/src/i18n.rs
+@@ -1,1543 +1,9 @@
+ use crate::config::AppLanguage;
+ 
+-pub fn tr(lang: AppLanguage, en: &'static str) -> &'static str {
+-    tr_dyn(lang, en)
++pub fn tr(_lang: AppLanguage, en: &'static str) -> &'static str {
++    en
+ }
+ 
+-pub fn tr_dyn(lang: AppLanguage, en: &str) -> &str {
+-    match lang {
+-        AppLanguage::English => en,
+-        AppLanguage::Deutsch => tr_de(en).unwrap_or(en),
+-        AppLanguage::Greek => tr_el(en).unwrap_or(en),
+-    }
+-}
+-
+-fn tr_de(en: &str) -> Option<&'static str> {
+-    Some(match en {
+-        "Home" => "Start",
+-        "All Clips" => "Alle Clips",
+-        "Favorites" => "Favoriten",
+-        "Folders" => "Ordner",
+-        "Settings" => "Einstellungen",
+-        "Your Games" => "Deine Spiele",
+-        "No clips yet" => "Noch keine Clips",
+-        "Replay On" => "Replay Ein",
+-        "Replay Off" => "Replay Aus",
+-        "Ready" => "Bereit",
+-        "Paused" => "Pausiert",
+-        "Desktop" => "Desktop",
+-        "Start Your Game To Record" => "Spiel starten für Aufnahme",
+-        "Restarting Daemon..." => "Dienst startet neu...",
+-        "Auto (Active Game)" => "Auto (Aktives Spiel)",
+-        "Desktop (DXGI / WGC)" => "Desktop (DXGI / WGC)",
+-        "Capture primary monitor" => "Hauptmonitor aufnehmen",
+-        "Auto-Switch to Game" => "Automatisch zu Spiel wechseln",
+-        "Clip" => "Clip",
+-        "Rec" => "Aufn.",
+-        "Stop" => "Stopp",
+-        "clip" => "Clip",
+-        "clips" => "Clips",
+-        "stored" => "gespeichert",
+-        "Search clips or games..." => "Clips oder Spiele suchen...",
+-        "Find a setting" => "Einstellung suchen",
+-        "Newest" => "Neueste",
+-        "Oldest" => "Älteste",
+-        "Quick Trim" => "Schnellschnitt",
+-        "Edit" => "Bearbeiten",
+-        "Favorite" => "Favorit",
+-        "Favorited" => "Favorisiert",
+-        "Unfavorite" => "Entfavorisieren",
+-        "Copy Video" => "Video kopieren",
+-        "Discord 20MB" => "Discord 20MB",
+-        "Export preset" => "Export-Vorlage",
+-        "Discord <20 MB" => "Discord <20 MB",
+-        "Custom size cap" => "Eigene Größenbegrenzung",
+-        "H.264 compatibility" => "H.264-Kompatibilität",
+-        "Original quality" => "Originalqualität",
+-        "Lossless remux, no re-encode" => "Verlustfreies Remux, keine Neukodierung",
+-        "the encoder automatically fits the clip under the size cap" => "der Encoder passt den Clip automatisch unter die Größenbegrenzung an",
+-        "Exports are saved to %APPDATA%\\Rewind\\exports and copied to the clipboard." => "Exporte werden unter %APPDATA%\\Rewind\\exports gespeichert und in die Zwischenablage kopiert.",
+-        "Runs the last used export preset" => "Führt die zuletzt verwendete Export-Vorlage aus",
+-        "Encoding..." => "Kodierung...",
+-        "MP4 clips only" => "Nur MP4-Clips",
+-        "Export" => "Export",
+-        "Longer clips export at reduced quality:" => "Längere Clips werden in reduzierter Qualität exportiert:",
+-        "Up Next" => "Als Nächstes",
+-        "Playing" => "Läuft",
+-        "{} clips" => "{}-Clips",
+-        "Show earlier clips" => "Frühere Clips anzeigen",
+-        "Show more clips" => "Mehr Clips anzeigen",
+-        "Previous clip" => "Vorheriges Video",
+-        "Next clip" => "Nächstes Video",
+-        "Delete" => "Löschen",
+-        "Cancel" => "Abbrechen",
+-        "Save" => "Speichern",
+-        "Split" => "Teilen",
+-        "Delete Segment" => "Segment löschen",
+-        "Mute Segment" => "Segment stummschalten",
+-        "Export to Folder" => "In Ordner exportieren",
+-        "Clear" => "Leeren",
+-        "None" => "Keine",
+-        "Capture & Quality" => "Aufnahme & Qualität",
+-        "Clipping" => "Clips",
+-        "Audio" => "Audio",
+-        "Hotkeys" => "Tastenkürzel",
+-        "Games" => "Spiele",
+-        "Storage" => "Speicher",
+-        "Personalization" => "Personalisierung",
+-        "Discord" => "Discord",
+-        "System & Startup" => "System & Start",
+-        "Updates" => "Updates",
+-        "Language" => "Sprache",
+-        "Choose display language for Rewind" => "Anzeigesprache für Rewind wählen",
+-        "Start with Windows" => "Mit Windows starten",
+-        "Launch Rewind capture daemon automatically when Windows starts" => "Rewind-Dienst beim Windows-Start automatisch starten",
+-        "Close UI on Game Launch" => "UI beim Spielstart schließen",
+-        "Automatically close the Rewind window when a game starts and reopen it after you exit the game" => "Rewind-Fenster beim Spielstart schließen und danach wieder öffnen",
+-        "Welcome & Quick Tour" => "Willkommen & Tour",
+-        "Replay the first-run setup questions and interactive feature tour" => "Einrichtung und interaktive Einführung erneut starten",
+-        "Replay Tour" => "Tour starten",
+-        "Post-Clip Tail" => "Clip-Nachlauf",
+-        "Instant Replay" => "Sofort-Replay",
+-        "Clip Editor" => "Clip-Editor",
+-        "Show Edit mode in the clip player (split clips, cut segments, mute audio tracks)" => "Bearbeitungsmodus im Player anzeigen (Teilen, Schneiden, Spuren stummschalten)",
+-        "Voice Clip Trigger (\"Rewind, clip that\")" => "Sprachauslöser (\"Rewind, clip das\")",
+-        "Resolution & Frame Rate" => "Auflösung & Bildrate",
+-        "Synced live with the top bar quality selector" => "Live mit der Qualitätsauswahl oben synchronisiert",
+-        "Video Codec & Container" => "Videocodec & Container",
+-        "Zero-copy D3D11 hardware MFT encoding with 1–2s IDR GOP" => "Zero-Copy D3D11-Hardware-Encoding mit 1–2s IDR-GOP",
+-        "Hardware Encoder & Rate Control" => "Hardware-Encoder & Bitrate",
+-        "CQP (~18–20) keeps fast motion sharp and static frames small" => "CQP (~18–20) hält schnelle Bewegungen scharf und Standbilder klein",
+-        "CQP Quality Target" => "CQP-Qualitätsziel",
+-        "Lower QP means higher visual fidelity (~18–20 recommended)" => "Niedrigerer QP = höhere Bildqualität (~18–20 empfohlen)",
+-        "Capture Sharpening (Experimental)" => "Aufnahme-Schärfe (Experimentell)",
+-        "Makes edges in your clips crisper. Files can get twice as big." => "Macht Kanten in deinen Clips schärfer. Dateien können doppelt so groß werden.",
+-        "Microphone Device" => "Mikrofon-Gerät",
+-        "Input microphone recorded on independent track" => "Mikrofon auf separater Audiospur aufnehmen",
+-        "Voice / Comms Track" => "Sprach- / Comms-Spur",
+-        "Running apps" => "Laufende Apps",
+-        "No running apps found" => "Keine laufenden Apps gefunden",
+-        "Active" => "Aktiv",
+-        "In Recognized" => "In Erkannt",
+-        "In Ignored" => "In Ignoriert",
+-        "Isolate Discord or comms app onto Track 3 (excluded from Game Audio)" => "Discord/Comms auf Spur 3 isolieren (aus Spiel-Audio entfernt)",
+-        "Music / Media Track" => "Musik- / Medien-Spur",
+-        "Isolate music or browser onto Track 4 (excluded from Game Audio)" => "Musik/Browser auf Spur 4 isolieren (aus Spiel-Audio entfernt)",
+-        "Audio Diagnostics Log" => "Audio-Diagnoseprotokoll",
+-        "Logs WASAPI endpoints, formats, and packet stats to audio_diag.log" => "Protokolliert WASAPI-Geräte, Formate und Pakete in audio_diag.log",
+-        "Open Audio Log" => "Audio-Log öffnen",
+-        "Save Instant Replay" => "Sofort-Replay speichern",
+-        "Toggle Microphone" => "Mikrofon umschalten",
+-        "Add Bookmark" => "Lesezeichen setzen",
+-        "Toggle Instant Replay" => "Sofort-Replay umschalten",
+-        "Turn instant replay buffer on or off" => "Sofort-Replay-Puffer ein- oder ausschalten",
+-        "Clips Folder" => "Clip-Ordner",
+-        "Auto-Delete Oldest" => "Älteste automatisch löschen",
+-        "Discord Rich Presence" => "Discord Rich Presence",
+-        "Show Activity on Discord" => "Aktivität in Discord anzeigen",
+-        "Displays active game and Instant Replay status on your Discord profile" => "Zeigt aktuelles Spiel und Replay-Status im Discord-Profil",
+-        "Volume" => "Lautstärke",
+-        "Off" => "Aus",
+-        "Light" => "Leicht",
+-        "Medium" => "Mittel",
+-        "Browse" => "Durchsuchen",
+-        "Default System Output" => "Standard-Systemausgabe",
+-        "Default Input Device" => "Standard-Eingabegerät",
+-        "CAPTURE SOURCE" => "AUFNAHMEQUELLE",
+-        "Switch from Desktop on launch" => "Beim Start vom Desktop wechseln",
+-        "RESOLUTION" => "AUFLÖSUNG",
+-        "Native" => "Nativ",
+-        "Matches active screen or game resolution (1:1)" => "Entspricht der aktiven Bildschirm- oder Spielauflösung (1:1)",
+-        "FRAME RATE" => "BILDRATE",
+-        "More Capture Settings" => "Weitere Aufnahmeeinstellungen",
+-        "Recent Events" => "Letzte Ereignisse",
+-        "View Library" => "Bibliothek anzeigen",
+-        "Click a keycap to rebind  •  Esc to disable" => "Taste anklicken zum Ändern  •  Esc zum Deaktivieren",
+-        "Save Clip" => "Clip speichern",
+-        "Snapshot ring buffer to lossless MP4/MKV immediately" => "Ringpuffer sofort als verlustfreies MP4/MKV speichern",
+-        "Mute or unmute microphone recording globally" => "Mikrofonaufnahme global stummschalten oder aktivieren",
+-        "Place a highlight timestamp in active buffer" => "Highlight-Zeitstempel im aktiven Puffer setzen",
+-        "Toggle Recording" => "Aufnahme umschalten",
+-        "Start or stop continuous manual game/screen recording" => "Manuelle Spiel-/Bildschirmaufnahme starten oder stoppen",
+-        "Press key..." => "Taste drücken...",
+-        "Checking GitHub Releases..." => "GitHub-Releases werden geprüft...",
+-        "Check Now" => "Jetzt prüfen",
+-        "Checking..." => "Prüfe...",
+-        "Releases" => "Releases",
+-        "Installed version:" => "Installierte Version:",
+-        "Profile Picture" => "Profilbild",
+-        "Using default user icon" => "Standard-Benutzersymbol wird verwendet",
+-        "Change Picture" => "Bild ändern",
+-        "Reset" => "Zurücksetzen",
+-        "Display Name" => "Anzeigename",
+-        "How would you like to be called?" => "Wie möchtest du genannt werden?",
+-        "Background Picture" => "Hintergrundbild",
+-        "Choose Image..." => "Bild wählen...",
+-        "Background Blur" => "Hintergrundunschärfe",
+-        "Soften custom background image behind cards and navigation" => "Eigenes Hintergrundbild hinter Karten und Navigation weichzeichnen",
+-        "Background Brightness" => "Hintergrundhelligkeit",
+-        "Adjust wallpaper dimming for contrast behind translucent UI" => "Hintergrundabdunkelung für besseren Kontrast anpassen",
+-        "Auto-Adjust Palette from Background" => "Farbpalette automatisch anpassen",
+-        "Automatically theme accent and gradients from your chosen image" => "Akzentfarben automatisch an dein gewähltes Bild anpassen",
+-        "SteamGridDB Game Icons (Optional)" => "SteamGridDB-Spielsymbole (Optional)",
+-        "Fetches real game cover icons for library cards instead of letter badges" => "Lädt echte Spielcover für Bibliothekskarten statt Buchstaben-Badges",
+-        "Paste API key..." => "API-Schlüssel einfügen...",
+-        "Get Key" => "Schlüssel holen",
+-        "Refresh" => "Aktualisieren",
+-        "Import from Another Clipper" => "Aus anderem Clipper importieren",
+-        "Detect Medal, ShadowPlay, OBS, SteelSeries, Outplayed, or Xbox Game Bar clips" => "Erkennt Clips von Medal, ShadowPlay, OBS, SteelSeries, Outplayed oder Xbox Game Bar",
+-        "Scan & Import" => "Scannen & Import",
+-        "Maximum Storage Limit" => "Maximales Speicherlimit",
+-        "Unlimited" => "Unbegrenzt",
+-        "Auto-Delete Oldest Clips" => "Älteste Clips automatisch löschen",
+-        "Automatically free space when reaching quota (Favorites are protected)" => "Gibt bei vollem Speicher automatisch Platz frei (Favoriten sind geschützt)",
+-        "used of" => "belegt von",
+-        "Game Folders" => "Spieleordner",
+-        "Storage Root:" => "Speicherpfad:",
+-        "Edit Profile" => "Profil bearbeiten",
+-        "Manage Storage" => "Speicher verwalten",
+-        "Recorder Settings" => "Aufnahmeeinstellungen",
+-        "Rescan Clips Folder" => "Clip-Ordner neu scannen",
+-        "Click the pen icon or right-click a card to customize covers.\nRecommended: 16:9 (e.g. 640×360 or 1280×720) • PNG, JPG, WebP, BMP, GIF.\nOther sizes like 400×400 are center-cropped cleanly." => "Stiftsymbol anklicken oder Rechtsklick auf eine Karte für eigene Cover.\nEmpfohlen: 16:9 (z. B. 640×360 oder 1280×720) • PNG, JPG, WebP, BMP, GIF.\nAndere Formate wie 400×400 werden sauber zentriert zugeschnitten.",
+-        "Game Audio" => "Spiel-Audio",
+-        "Mic" => "Mikrofon",
+-        "Voice" => "Stimme",
+-        "Music" => "Musik",
+-        "(Muted)" => "(Stumm)",
+-        "Loading audio tracks..." => "Audiospuren werden geladen...",
+-        "Game Detection" => "Spielerkennung",
+-        "Window-only matching; never inspects game processes or memory" => "Nur Fensterabgleich, prüft niemals Spielprozesse oder Speicher",
+-        "Recognized Game Executables" => "Erkannte Spiel-Dateien (.exe)",
+-        "Always treat windows matching these .exe or game names as capturable games" => "Fenster mit diesen .exe- oder Spielnamen immer als Spiel erkennen",
+-        "Game.exe or title..." => "Spiel.exe oder Titel...",
+-        "Add" => "Hinzufügen",
+-        "Browse .exe..." => ".exe wählen...",
+-        "None configured" => "Nichts konfiguriert",
+-        "Ignored Executables & Apps" => "Ignorierte Programme & Apps",
+-        "Exclude false-positive windows (e.g. Yapfast.exe) from Auto game detection" => "Falsch erkannte Fenster (z. B. Yapfast.exe) von der Erkennung ausschließen",
+-        "App.exe (e.g. Yapfast.exe)..." => "App.exe (z. B. Yapfast.exe)...",
+-        "Ignore" => "Ignorieren",
+-        "Open Storage Settings" => "Speichereinstellungen öffnen",
+-        "Launch a game and press" => "Spiel starten und",
+-        "to capture an instant replay." => "drücken, um ein Sofort-Replay aufzunehmen.",
+-        "No game folders yet. Saved clips are organized automatically by game." => "Noch keine Spielordner. Gespeicherte Clips werden automatisch nach Spiel sortiert.",
+-        "No clips match your current filter" => "Keine Clips passen zum aktuellen Filter",
+-        "Click to rename" => "Zum Umbenennen klicken",
+-        "Delete permanently?" => "Dauerhaft löschen?",
+-        "Upload custom cover (16:9 recommended, e.g. 640×360)" => "Eigenes Cover hochladen (16:9 empfohlen, z. B. 640×360)",
+-        "Set Custom Cover..." => "Eigenes Cover festlegen...",
+-        "Refresh SteamGridDB Cover" => "SteamGridDB-Cover aktualisieren",
+-        "Use SteamGridDB Covers..." => "SteamGridDB-Cover verwenden...",
+-        "Remove Cover (Use Latest Clip)" => "Cover entfernen (neuesten Clip nutzen)",
+-        "Restore SteamGridDB Cover" => "SteamGridDB-Cover wiederherstellen",
+-        "Recommended: 16:9 (640×360 or 1280×720)" => "Empfohlen: 16:9 (640×360 oder 1280×720)",
+-        "Supports PNG, JPG, WebP, BMP, GIF" => "Unterstützt PNG, JPG, WebP, BMP, GIF",
+-        "No captures or daemon events yet." => "Noch keine Aufnahmen oder Dienst-Ereignisse.",
+-        "Unsaved edits" => "Ungespeicherte Änderungen",
+-        "You have unsaved changes to this clip. Continue editing or exit?" => "Ungespeicherte Änderungen an diesem Clip. Weiter bearbeiten oder beenden?",
+-        "Binaries are unsigned and updates are verified by SHA-256 digest only." => "Binärdateien sind unsigniert; Updates werden nur per SHA-256-Prüfsumme verifiziert.",
+-        "Estimated for active game motion. Static desktop scenes compress much smaller under CQP." => "Schätzung für aktive Spielbewegung. Statische Desktop-Szenen komprimieren unter CQP deutlich kleiner.",
+-        "Change profile picture" => "Profilbild ändern",
+-        "Enter your name..." => "Namen eingeben...",
+-        "Optional: paste a free API key from steamgriddb.com/profile/preferences/api to download real game cover icons for Home, Folders, and filter pills. Leave blank for default letter badges." => "Optional: kostenlosen API-Schlüssel von steamgriddb.com/profile/preferences/api einfügen, um echte Spielcover für Start, Ordner und Filter zu laden. Leer lassen für Standard-Badges.",
+-        "Undo" => "Rückgängig",
+-        "High encoder load" => "Hohe Encoder-Last",
+-        "This mode is above your GPU encoder's measured capacity. Recording still runs; steps are taken automatically if frames are dropped." => "Dieser Modus überschreitet die gemessene GPU-Encoder-Kapazität. Aufnahme läuft weiter; bei Frame-Verlusten wird automatisch gegengesteuert.",
+-        "Edit Clip Name" => "Clip-Namen bearbeiten",
+-        "Move files" => "Dateien verschieben",
+-        "Skip" => "Überspringen",
+-        "Skip Setup" => "Setup überspringen",
+-        "Welcome to Rewind" => "Willkommen bei Rewind",
+-        "A clipping software. Set up your profile & preferences:" => "Eine Clip-Software. Richte Profil & Einstellungen ein:",
+-        "Click to choose a profile picture" => "Klicken, um ein Profilbild zu wählen",
+-        "Clip Preferences" => "Clip-Einstellungen",
+-        "You can always adjust these later in Settings." => "Du kannst diese später jederzeit in den Einstellungen ändern.",
+-        "Default Replay Clip Length" => "Standard-Replay-Cliplänge",
+-        "Save Instant Replay Hotkey" => "Hotkey für Sofort-Replay speichern",
+-        "Press anytime in-game to save a clip" => "Jederzeit im Spiel drücken, um einen Clip zu speichern",
+-        "Coming from another clipper?" => "Wechselst du von einem anderen Clipper?",
+-        "We can import your existing clips into Rewind with your permission." => "Wir können deine vorhandenen Clips mit deiner Erlaubnis in Rewind importieren.",
+-        "You're all set" => "Alles bereit",
+-        "Take a 15-second interactive tour to see where Capture, Library, Discord export, and Settings live." => "Starte eine 15-Sekunden-Tour zu Aufnahme, Bibliothek, Discord-Export und Einstellungen.",
+-        "Export separate audio tracks (advanced — most players use the mixed track)" => "Separate Audiospuren exportieren (Erweitert — die meisten Player nutzen den Mix)",
+-        "Rewind Mix + isolated Game, Voice, Music, and Microphone tracks" => "Rewind Mix + isolierte Spiel-, Sprach-, Musik- und Mikrofonspuren",
+-        "Show in folder" => "Im Ordner anzeigen",
+-        "Show folder location" => "Ordnerort anzeigen",
+-        "Couldn't open the folder — the file may have been moved" => "Ordner konnte nicht geöffnet werden — Datei wurde eventuell verschoben",
+-        "Save as Copy" => "Als Kopie speichern",
+-        "Save Trim" => "Schnitt speichern",
+-        "Save & Replace" => "Speichern & Ersetzen",
+-        "Replace the original clip? This cannot be undone." => "Originalclip ersetzen? Dies kann nicht rückgängig gemacht werden.",
+-        "Longest" => "Längste",
+-        "Clip moved to trash" => "Clip in den Papierkorb verschoben",
+-        "Manual recording is active" => "Manuelle Aufnahme aktiv",
+-        "Closing this window keeps Rewind recording in your system tray until you stop it via hotkey or tray menu." => "Beim Schließen dieses Fensters nimmt Rewind im Infobereich weiter auf, bis du über Hotkey oder Tray-Menü stoppst.",
+-        "Rewind is still running" => "Rewind läuft noch",
+-        "Closing this window keeps Rewind running in your system tray so your hotkeys stay active. Open it anytime from the tray icon." => "Beim Schließen bleibt Rewind im Infobereich aktiv, damit deine Hotkeys funktionieren. Öffne es jederzeit über das Tray-Symbol.",
+-        "Don't remind me again" => "Nicht mehr erinnern",
+-        "Okay" => "Okay",
+-        "TOUR" => "TOUR",
+-        "Capture & Instant Replay" => "Aufnahme & Sofort-Replay",
+-        "Choose your capture source, replay length, and toggle Instant Replay on or off anytime." => "Wähle deine Aufnahmequelle, Replay-Länge und schalte Sofort-Replay jederzeit ein oder aus.",
+-        "Games & Clip Library" => "Spiele & Clip-Bibliothek",
+-        "Browse your games on Home, filter All Clips or Favorites, and right-click any clip for quick actions." => "Durchstöbere Spiele auf Start, filtere Alle Clips oder Favoriten und nutze Rechtsklick für Schnellaktionen.",
+-        "Clip Editor & Exports" => "Clip-Editor & Exporte",
+-        "Click any clip to trim frame-by-frame or choose an export preset; longer clips export at reduced quality." => "Klicke einen Clip an, um bildgenau zu schneiden oder eine Export-Vorlage zu wählen; längere Clips werden in reduzierter Qualität exportiert.",
+-        "Settings & Customization" => "Einstellungen & Anpassung",
+-        "Configure hotkeys, 120fps quality, custom games, or replay this tour whenever you want." => "Konfiguriere Hotkeys, 120fps-Qualität, eigene Spiele oder starte diese Tour jederzeit erneut.",
+-        "Next" => "Weiter",
+-        "Get Started" => "Los geht's",
+-        "Back" => "Zurück",
+-        "Continue" => "Weiter",
+-        "Start Quick Tour" => "Kurze Tour starten",
+-        "Skip Tour" => "Tour überspringen",
+-        "Start Rewind with Windows" => "Rewind mit Windows starten",
+-        "Keeps instant replay ready automatically when you turn on your PC." => "Hält Sofort-Replay automatisch bereit, sobald du deinen PC einschaltest.",
+-        "Hide UI when a game launches" => "UI beim Spielstart ausblenden",
+-        "Closes this window while you play and reopens it when you exit." => "Schließt dieses Fenster beim Spielen und öffnet es beim Beenden wieder.",
+-        "30 seconds" => "30 Sekunden",
+-        "1 minute" => "1 Minute",
+-        "2 minutes" => "2 Minuten",
+-        "Press any key..." => "Taste drücken...",
+-        "Mic On" => "Mikro Ein",
+-        "Mic Muted" => "Mikro Stumm",
+-        "Microphone recording enabled globally (click to mute)" => "Mikrofonaufnahme global aktiv (Klick zum Stummschalten)",
+-        "Microphone recording muted globally (click to unmute)" => "Mikrofonaufnahme global stumm (Klick zum Aktivieren)",
+-        "Stop manual recording and save to library" => "Manuelle Aufnahme stoppen und speichern",
+-        "Start manual recording (game or screen)" => "Manuelle Aufnahme starten (Spiel oder Bildschirm)",
+-        "Ready to clip!" => "Bereit zum Clippen!",
+-        "Open any game" => "Spiel starten",
+-        "Press" => "Drücke",
+-        "Click a clip to trim or share to Discord" => "Clip anklicken zum Schneiden oder für Discord",
+-        "Save Test Clip" => "Test-Clip speichern",
+-        "Saves a quick clip right now so you can test video and audio" => "Speichert sofort einen kurzen Clip zum Testen von Video & Audio",
+-        "No account needed. Check your setup below — takes 10 seconds." => "Kein Konto nötig. Prüfe dein Setup unten — dauert 10 Sekunden.",
+-        "Start Clipping" => "Loslegen",
+-        "Never miss the clip." => "Verpasse keinen Clip.",
+-        "Zero bloat. Zero accounts. Hit" => "Kein Bloat. Kein Konto. Drücke",
+-        "when something crazy happens." => "sobald was Krasses passiert.",
+-        "Make it yours." => "Mach es zu deinem.",
+-        "Drop in a wallpaper, match your accent, or keep it stealth dark." => "Wähle ein Hintergrundbild, passe die Akzentfarbe an oder bleib schlicht dunkel.",
+-        "No background image" => "Kein Hintergrundbild",
+-        "Auto-Adjust Palette" => "Palette automatisch anpassen",
+-        "Pulls your accent color straight from your wallpaper." => "Zieht deine Akzentfarbe direkt aus deinem Hintergrundbild.",
+-        "Pick a background above to unlock auto palette." => "Wähle oben ein Bild, um die Auto-Palette zu nutzen.",
+-        "Accent Color" => "Akzentfarbe",
+-        "Auto from wallpaper" => "Automatisch vom Bild",
+-        "Blur" => "Weichzeichner",
+-        "Brightness" => "Helligkeit",
+-        "Clip Length" => "Cliplänge",
+-        "Frame Rate" => "Bildrate",
+-        "Resolution" => "Auflösung",
+-        "Toggle Mic" => "Mikrofon",
+-        "Capture Preset" => "Aufnahme-Preset",
+-        "Lite" => "Leicht",
+-        "Balanced" => "Ausgewogen",
+-        "High" => "Hoch",
+-        "Max" => "Maximal",
+-        "Your shortcuts, your way." => "Deine Shortcuts, dein Stil.",
+-        "Pick a preset or click any keycap to rebind. Press Esc to disable." => "Wähle ein Preset oder klicke eine Taste zum Belegen. Esc zum Deaktivieren.",
+-        "Rewind Default" => "Rewind Standard",
+-        "Save instant replay immediately" => "Sofort-Wiederholung direkt speichern",
+-        "Mute or unmute mic globally" => "Mikrofon global stummschalten",
+-        "Mark a highlight in the active buffer" => "Highlight im aktiven Puffer markieren",
+-        "Start or stop manual recording" => "Manuelle Aufnahme starten oder stoppen",
+-        "READY" => "BEREIT",
+-        "Click to switch microphone" => "Klicken zum Mikrofonwechsel",
+-        "No external clippers detected" => "Keine anderen Clipper gefunden",
+-        "Checked Medal, ShadowPlay, OBS, SteelSeries, Outplayed, and Game Bar" => "Geprüft: Medal, ShadowPlay, OBS, SteelSeries, Outplayed & Game Bar",
+-        "Hide" => "Ausblenden",
+-        "Preview" => "Vorschau",
+-        "Capturing Desktop..." => "Nehme Desktop auf...",
+-        "Auto Clipper" => "Auto-Clipper",
+-        "Auto Clips" => "Auto-Clips",
+-        "Auto On" => "Auto Ein",
+-        "Auto" => "Auto",
+-        "Auto Clipper is enabled (click to turn off)" => "Auto-Clipper ist aktiviert (klicken zum Ausschalten)",
+-        "Auto Clipper is off (click to turn on)" => "Auto-Clipper ist aus (klicken zum Einschalten)",
+-        "click to toggle" => "klicken zum Umschalten",
+-        "Automatically save clips on game events" => "Clips bei Spielereignissen automatisch speichern",
+-        "CS2 Game State Integration (GSI)" => "CS2 Game State Integration (GSI)",
+-        "Detect CS2 kills, multi-kills, aces, and round wins via local GSI" => "CS2-Kills, Multi-Kills, Aces und Rundensiege per lokalem GSI erkennen",
+-        "League of Legends Live Client" => "League of Legends Live Client",
+-        "Detect League of Legends kills, multi-kills, and victories via Live Client API" => "LoL-Kills, Multi-Kills und Siege per Live Client API erkennen",
+-        "Audio Excitement Spikes" => "Audio-Spannungsspitzen",
+-        "Trigger clips on sudden game/mic excitement peaks" => "Clips bei plötzlichen Spiel-/Mikrofon-Peaks auslösen",
+-        "Kills" => "Kills",
+-        "Save clips for individual eliminations" => "Clips für einzelne Eliminierungen speichern",
+-        "Multi-Kills" => "Multi-Kills",
+-        "Save clips for double kills, triples, and aces" => "Clips für Doppel-, Dreifach-Kills und Aces speichern",
+-        "Wins / Clutch" => "Siege / Clutch",
+-        "Save clips for round wins, clutches, and match victories" => "Clips für Rundensiege, Clutches und Matchsiege speichern",
+-        "Merge Window" => "Zusammenführungsfenster",
+-        "Combine consecutive events within this window into one clip" => "Aufeinanderfolgende Ereignisse in diesem Fenster zu einem Clip verbinden",
+-        "Cooldown" => "Abklingzeit",
+-        "Minimum wait after saving an auto clip before starting another" => "Mindestwartezeit nach einem Auto-Clip bis zum nächsten",
+-        "Auto Clipping" => "Automatisches Clippen",
+-        "Automatic Event Detection" => "Automatische Ereigniserkennung",
+-        "Auto Clipping Games" => "Auto-Clipping-Spiele",
+-        "Search Games" => "Spiele suchen",
+-        "All games" => "Alle Spiele",
+-        "Available" => "Verfügbar",
+-        "Coming soon" => "Demnächst",
+-        "Close" => "Schließen",
+-        "Restore" => "Wiederherstellen",
+-        "Maximize" => "Maximieren",
+-        "Minimize" => "Minimieren",
+-        "Library" => "Bibliothek",
+-        "Search clips or games" => "Clips oder Spiele suchen",
+-        "of" => "von",
+-        "used" => "belegt",
+-        "Drive" => "Laufwerk",
+-        "Replace" => "Ersetzen",
+-        "Discard your changes?" => "Änderungen verwerfen?",
+-        "You edited {} but didn't save it. The original clip stays the same." => "Du hast {} bearbeitet, aber nicht gespeichert. Der Originalclip bleibt unverändert.",
+-        "Discard" => "Verwerfen",
+-        "Keep Editing" => "Weiter bearbeiten",
+-        "Close editor" => "Editor schließen",
+-        "Back to library" => "Zurück zur Bibliothek",
+-        "Previous" => "Zurück",
+-        "Edited, not saved" => "Bearbeitet, nicht gespeichert",
+-        "Editing" => "Bearbeitung",
+-        "Rename" => "Umbenennen",
+-        "Pause" => "Pause",
+-        "Play" => "Abspielen",
+-        "Space" => "Leertaste",
+-        "Unmute" => "Ton an",
+-        "Mute" => "Stumm",
+-        "Exit full screen" => "Vollbild beenden",
+-        "Full screen" => "Vollbild",
+-        "Position" => "Position",
+-        "Game" => "Spiel",
+-        "Created" => "Erstellt",
+-        "Auto Clip" => "Auto-Clip",
+-        "On" => "An",
+-        "Quality" => "Qualität",
+-        "Length" => "Länge",
+-        "Speed" => "Geschwindigkeit",
+-        "Size" => "Größe",
+-        "Details" => "Details",
+-        "Open in Editor" => "Im Editor öffnen",
+-        "Copied video file to clipboard" => "Videodatei in die Zwischenablage kopiert",
+-        "Failed to copy video to clipboard" => "Video konnte nicht kopiert werden",
+-        "Preparing the edited video for the clipboard…" => "Das bearbeitete Video wird zum Kopieren vorbereitet…",
+-        "Loading audio tracks…" => "Tonspuren werden geladen…",
+-        "This clip has no sound" => "Dieser Clip hat keinen Ton",
+-        "Split the clip at the playhead" => "Clip an der aktuellen Stelle teilen",
+-        "Split the clip, then click the part to remove" => "Teile den Clip und klicke dann den Teil an, der weg soll",
+-        "Unmute Segment" => "Abschnitt mit Ton",
+-        "Click a part of the clip or a sound layer first" => "Klicke zuerst einen Teil des Clips oder eine Tonspur an",
+-        "to" => "bis",
+-        "Start" => "Anfang",
+-        "End" => "Ende",
+-        "Solo" => "Solo",
+-        "Hear only this layer" => "Nur diese Spur hören",
+-        "Clips & Highlights" => "Clips & Highlights",
+-        "Your games" => "Deine Spiele",
+-        "Recent Captures" => "Neueste Aufnahmen",
+-        "See all clips" => "Alle Clips ansehen",
+-        "more games" => "weitere Spiele",
+-        "OFF" => "AUS",
+-        "PAUSED" => "PAUSE",
+-        "CLIPPED" => "GECLIPPT",
+-        "{}m ago" => "vor {} Min.",
+-        "{}h ago" => "vor {} Std.",
+-        "{}d ago" => "vor {} T.",
+-        "minute" => "Minute",
+-        "{} is ready, now go play" => "{} ist bereit, jetzt spielen",
+-        "Rewind is recording. Press this after a good moment to save the last {}" => "Rewind nimmt auf. Drücke das nach einem guten Moment, dann wird gespeichert: {}",
+-        "Your first clip will show up here" => "Dein erster Clip erscheint hier",
+-        "While you play, press this to save the last {}" => "Drücke das beim Spielen, dann wird gespeichert: {}",
+-        "Imported" => "Importiert",
+-        "Your next game" => "Dein nächstes Spiel",
+-        "Open it and it shows up here" => "Öffne es und es erscheint hier",
+-        "No games yet" => "Noch keine Spiele",
+-        "Open a game and Rewind finds it by itself. It will show up here." => "Öffne ein Spiel und Rewind findet es von selbst. Es erscheint dann hier.",
+-        "Add a game" => "Spiel hinzufügen",
+-        "Import clips" => "Clips importieren",
+-        "Choose cover picture" => "Titelbild wählen",
+-        "Use latest clip as cover" => "Neuesten Clip als Titelbild",
+-        "Record with Rewind" => "Mit Rewind aufnehmen",
+-        "Clip length" => "Cliplänge",
+-        "Microphone" => "Mikrofon",
+-        "Your Library" => "Deine Bibliothek",
+-        "No favorites yet" => "Noch keine Favoriten",
+-        "Click the star on a clip to keep it here" => "Klicke bei einem Clip auf den Stern, um ihn hier zu behalten",
+-        "No clips found" => "Keine Clips gefunden",
+-        "Try another filter or search" => "Versuche einen anderen Filter oder eine andere Suche",
+-        "more" => "mehr",
+-        "Search games" => "Spiele suchen",
+-        "Date" => "Datum",
+-        "Select" => "Auswählen",
+-        "Copy" => "Kopieren",
+-        "Clip copied. Press Ctrl+V to share" => "Clip kopiert. Mit Strg+V teilen",
+-        "Failed to copy clip to clipboard" => "Clip konnte nicht kopiert werden",
+-        "Send to Discord" => "An Discord senden",
+-        "Move to Trash" => "In den Papierkorb",
+-        "permanently?" => "endgültig löschen?",
+-        "selected" => "ausgewählt",
+-        "Hold to Delete" => "Zum Löschen halten",
+-        "Starting recorder" => "Recorder startet",
+-        "This takes a few seconds" => "Das dauert ein paar Sekunden",
+-        "Recording" => "Aufnahme",
+-        "Recorder is off" => "Recorder ist aus",
+-        "Turn it on to save clips" => "Zum Speichern von Clips einschalten",
+-        "Ready to clip" => "Bereit zum Clippen",
+-        "Waiting for game" => "Wartet auf ein Spiel",
+-        "Open a game to start" => "Öffne ein Spiel zum Starten",
+-        "Save a clip" => "Clip speichern",
+-        "Stop Recording" => "Aufnahme stoppen",
+-        "Long Recording" => "Lange Aufnahme",
+-        "Video Capture Source" => "Videoquelle",
+-        "Microphone Source" => "Mikrofonquelle",
+-        "No microphones detected" => "Keine Mikrofone gefunden",
+-        "Audio Source" => "Tonquelle",
+-        "Waiting for game to be detected" => "Wartet, bis ein Spiel erkannt wird",
+-        "Click to switch to Screen Capture" => "Klicken für Bildschirmaufnahme",
+-        "Stop Desktop Capture" => "Desktop-Aufnahme stoppen",
+-        "Save the last" => "Speichert die letzten",
+-        "Clipping settings" => "Clip-Einstellungen",
+-        "installed" => "installiert",
+-        "is up to date" => "ist aktuell",
+-        "is available" => "ist verfügbar",
+-        "Downloading" => "Lädt herunter:",
+-        "Update failed:" => "Update fehlgeschlagen:",
+-        "New update available" => "Neues Update verfügbar",
+-        "Click to see what changed" => "Klicken, um die Änderungen zu sehen",
+-        "Updates and recent events" => "Updates und letzte Ereignisse",
+-        "Nothing has happened yet" => "Noch nichts passiert",
+-        "Exporting" => "Exportiert",
+-        "Too long to encode (trim to <= 10m)" => "Zu lang zum Umwandeln (auf 10 Min. kürzen)",
+-        "MP4 / MKV clips only" => "Nur MP4-/MKV-Clips",
+-        "RECORDING" => "AUFNAHME",
+-        "CLIPS" => "CLIPS",
+-        "IN GAME" => "IM SPIEL",
+-        "APP" => "APP",
+-        "Choose how Rewind records your gameplay, from resolution and frame rate to encoder quality." => "Lege fest, wie Rewind dein Spiel aufnimmt, von Auflösung und Bildrate bis zur Encoder-Qualität.",
+-        "CBR Bitrate Target" => "CBR-Zielbitrate",
+-        "Low-End / Eco Mode" => "Sparmodus für schwache PCs",
+-        "VSync / Refresh Rate" => "VSync / Bildwiederholrate",
+-        "Control which audio tracks are recorded and how loud they are." => "Bestimme, welche Tonspuren aufgenommen werden und wie laut sie sind.",
+-        "Game Audio (System Loopback)" => "Spielton (System-Loopback)",
+-        "Separate Audio Tracks" => "Getrennte Tonspuren",
+-        "Custom Keybind Sounds" => "Eigene Töne für Tastenkürzel",
+-        "Choose which games are detected and how Rewind behaves when they launch." => "Lege fest, welche Spiele erkannt werden und was Rewind bei ihrem Start macht.",
+-        "Choose how clips are captured, saved, and trimmed." => "Lege fest, wie Clips aufgenommen, gespeichert und geschnitten werden.",
+-        "Post-Clip Tail (Instant)" => "Nachlauf nach dem Clip (sofort)",
+-        "Auto-Start Screen Capture on Launch" => "Bildschirmaufnahme beim Start",
+-        "Auto-Switch to Game Capture" => "Automatisch zur Spielaufnahme wechseln",
+-        "Clip Aspect Ratio" => "Seitenverhältnis der Clips",
+-        "Automatically clip kills, highlights, and wins across supported games." => "Speichert Kills, Highlights und Siege in unterstützten Spielen automatisch als Clip.",
+-        "Enable Auto Clip" => "Auto-Clip einschalten",
+-        "Loud Moment Detection (Any Game)" => "Laute Momente erkennen (jedes Spiel)",
+-        "Loud Moment Sensitivity" => "Empfindlichkeit für laute Momente",
+-        "Combine Nearby Moments" => "Nahe Momente zusammenfassen",
+-        "Wait Between Clips" => "Pause zwischen Clips",
+-        "What gets clipped" => "Was gespeichert wird",
+-        "Snipping Tool" => "Bildschirmfoto",
+-        "Video" => "Video",
+-        "Clips" => "Clips",
+-        "Clipping & Storage" => "Clips & Speicher",
+-        "Hotkeys & Overlay" => "Tasten & Einblendung",
+-        "Appearance" => "Aussehen",
+-        "System" => "System",
+-        "Encoder" => "Encoder",
+-        "Advanced" => "Erweitert",
+-        "Tracks" => "Tonspuren",
+-        "Saving clips" => "Clips speichern",
+-        "Colors" => "Farben",
+-        "Keystrokes" => "Tasteneingaben",
+-        "What Your Clips Show" => "Was deine Clips zeigen",
+-        "Experimental. Shows Q W E R T, A S D F G, Z X C V B, ~, 1 to 5, Shift, Ctrl, Alt, Space, Tab and the mouse buttons in new clips. That is enough to read parts of what you type in a game chat, so check a clip before you share it." => "Experimentell. Zeigt Q W E R T, A S D F G, Z X C V B, ~, 1 bis 5, Shift, Ctrl, Alt, Space, Tab und die Maustasten in neuen Clips. Das reicht, um Teile von dem zu lesen, was du im Spielchat tippst. Sieh dir einen Clip also an, bevor du ihn teilst.",
+-        "Keystroke Corner" => "Ecke der Tasten",
+-        "Choose which corner of the video shows the keys" => "Wähle, in welcher Ecke des Videos die Tasten stehen",
+-        "Keystroke Size" => "Größe der Tasten",
+-        "How big the keys are in the video" => "Wie groß die Tasten im Video sind",
+-        "Keystroke Opacity" => "Deckkraft der Tasten",
+-        "How see-through the keys are" => "Wie durchsichtig die Tasten sind",
+-        "Keystroke Preview" => "Vorschau der Tasten",
+-        "This is how the keys look in your clips. Pressed keys turn white." => "So sehen die Tasten in deinen Clips aus. Gedrückte Tasten werden weiß.",
+-        "Keystroke Distance" => "Abstand der Tasten",
+-        "How far the keys are from the edge of the video" => "Wie weit die Tasten vom Rand des Videos entfernt sind",
+-        "Show Mouse Buttons" => "Maustasten anzeigen",
+-        "Draws a mouse next to the keys. Off shows only the keyboard." => "Zeichnet eine Maus neben die Tasten. Aus zeigt nur die Tastatur.",
+-        "Also on Desktop" => "Auch auf dem Desktop",
+-        "Shows the keys while you record the Desktop too. Clips can then show parts of passwords and messages you type." => "Zeigt die Tasten auch, wenn du den Desktop aufnimmst. Clips können dann Teile von Passwörtern und Nachrichten zeigen, die du tippst.",
+-        "Not showing right now" => "Wird gerade nicht angezeigt",
+-        "Waiting for a game" => "Wartet auf ein Spiel",
+-        "You are recording the Desktop. Keys show when Rewind records a game, or turn on Also on Desktop." => "Du nimmst den Desktop auf. Tasten erscheinen, wenn Rewind ein Spiel aufnimmt, oder schalte Auch auf dem Desktop ein.",
+-        "Color Preview" => "Farbvorschau",
+-        "Changes new recordings only. Your screen and your old clips stay the same." => "Ändert nur neue Aufnahmen. Dein Bildschirm und deine alten Clips bleiben gleich.",
+-        "Contrast" => "Kontrast",
+-        "Saturation" => "Sättigung",
+-        "Hue" => "Farbton",
+-        "Makes recordings lighter or darker" => "Macht Aufnahmen heller oder dunkler",
+-        "The difference between dark and bright areas" => "Der Unterschied zwischen dunklen und hellen Bereichen",
+-        "How strong the colors are" => "Wie kräftig die Farben sind",
+-        "Shifts all colors around the color wheel" => "Verschiebt alle Farben im Farbkreis",
+-        "When to clip" => "Wann ein Clip entsteht",
+-        "Popup" => "Hinweisfenster",
+-        "Theme" => "Design",
+-        "Profile" => "Profil",
+-        "Background" => "Hintergrund",
+-        "Startup & language" => "Start & Sprache",
+-        "How long clips are, when Rewind saves them, and where they go." => "Wie lang Clips sind, wann Rewind sie speichert und wo sie landen.",
+-        "Your shortcuts, and what you see while you play." => "Deine Tastenkürzel und was du beim Spielen siehst.",
+-        "On-demand lossless screenshot capture with zero background usage." => "Verlustfreie Bildschirmfotos auf Abruf, ohne Last im Hintergrund.",
+-        "Snipping Hotkey" => "Taste für Bildschirmfoto",
+-        "Replace Windows Snip (Win+Shift+S)" => "Windows-Ausschnitt ersetzen (Win+Umschalt+S)",
+-        "Auto-Copy Lossless Image" => "Bild automatisch kopieren",
+-        "Auto-Save Lossless PNG" => "PNG automatisch speichern",
+-        "Manage where clips are saved and how much disk space they can use." => "Bestimme, wo Clips gespeichert werden und wie viel Platz sie belegen dürfen.",
+-        "Customize hotkeys for clipping, recording, screenshots, bookmarks, and voice clipping." => "Passe Tasten für Clips, Aufnahme, Bildschirmfotos, Lesezeichen und Sprachbefehl an.",
+-        "Overlay" => "Einblendung",
+-        "Show a quick on-screen popup when clips are saved or actions happen." => "Zeigt eine kurze Einblendung, wenn Clips gespeichert werden oder etwas passiert.",
+-        "Overlay Mode" => "Art der Einblendung",
+-        "Screen Corner" => "Bildschirmecke",
+-        "Preview Notification" => "Einblendung testen",
+-        "Display Duration" => "Anzeigedauer",
+-        "Opacity" => "Deckkraft",
+-        "Smooth Animation" => "Weiche Animation",
+-        "Hide from Recordings" => "In Aufnahmen verbergen",
+-        "Change how Rewind looks, including theme, profile, background, and accent color." => "Ändere das Aussehen von Rewind: Design, Profil, Hintergrund und Akzentfarbe.",
+-        "Interface Theme" => "Design der Oberfläche",
+-        "App Size" => "App-Größe",
+-        "Background Image / Video" => "Hintergrundbild / -video",
+-        "System & Updates" => "System & Updates",
+-        "Your version, startup, and language." => "Deine Version, Autostart und Sprache.",
+-        "Search Settings" => "Einstellungen suchen",
+-        "Nothing found" => "Nichts gefunden",
+-        "Measuring..." => "Wird gemessen...",
+-        "Synced live with the recorder pop-up" => "Gleicht sich mit dem Recorder-Fenster ab",
+-        "Requires HEVC or AV1" => "Benötigt HEVC oder AV1",
+-        "Unsupported on this GPU" => "Von dieser Grafikkarte nicht unterstützt",
+-        "Detected on your GPU" => "Auf deiner Grafikkarte erkannt",
+-        "Not available on this GPU" => "Auf dieser Grafikkarte nicht verfügbar",
+-        "Higher bitrate keeps more detail and makes bigger files" => "Höhere Bitrate zeigt mehr Details und macht größere Dateien",
+-        "motion" => "Bewegung",
+-        "Auto-scales playback and pauses heavy UI effects on weak GPUs or battery" => "Passt die Wiedergabe an und stoppt schwere Effekte bei schwacher Grafik oder Akku",
+-        "Live UI frame rate matched against your active monitor refresh rate" => "Aktuelle Bildrate der App im Vergleich zu deinem Monitor",
+-        "Record Start" => "Aufnahme an",
+-        "Record Stop" => "Aufnahme aus",
+-        "Microphone Unmute" => "Mikrofon an",
+-        "Microphone Mute" => "Mikrofon stumm",
+-        "Preview sound" => "Ton anhören",
+-        "Reset to default chime" => "Auf Standardton zurücksetzen",
+-        "Default chime" => "Standardton",
+-        "Captures default system audio without touching any game process" => "Nimmt den Systemton auf, ohne einen Spielprozess zu berühren",
+-        "Use custom audio files and per-hotkey volumes instead of default chimes" => "Eigene Tondateien und Lautstärken statt der Standardtöne",
+-        "audio_diag.log opened from Settings" => "audio_diag.log aus den Einstellungen geöffnet",
+-        "or" => "oder",
+-        "Remove" => "Entfernen",
+-        "How much gameplay is saved when you press the clip hotkey" => "So viel Spielzeit wird mit der Clip-Taste gespeichert",
+-        "Keep recording 5–15 seconds after pressing the clip hotkey" => "Nach der Clip-Taste noch 5–15 Sekunden weiter aufnehmen",
+-        "Instant (0s)" => "Sofort (0 s)",
+-        "seconds" => "Sekunden",
+-        "Say \"Rewind, clip that\" or \"Rewind, clip it\"" => "Sage \"Rewind, clip that\" oder \"Rewind, clip it\"",
+-        "Listening" => "Hört zu",
+-        "Start desktop capture when Rewind starts (otherwise waits for a game or Desktop)" => "Startet die Desktop-Aufnahme mit Rewind (sonst wird auf ein Spiel oder den Desktop gewartet)",
+-        "Switch from Desktop capture to game capture when a game launches" => "Wechselt vom Desktop zur Spielaufnahme, wenn ein Spiel startet",
+-        "Keep clips in their native aspect ratio or stretch them to 16:9 in the player" => "Clips im Original zeigen oder im Player auf 16:9 strecken",
+-        "Keep Original" => "Original",
+-        "Stretch 16:9" => "Auf 16:9 strecken",
+-        "Save clips by themselves when something happens in your game" => "Speichert Clips von selbst, wenn im Spiel etwas passiert",
+-        "Paused, the recorder is off" => "Pausiert, der Recorder ist aus",
+-        "Auto clip failed" => "Auto-Clip fehlgeschlagen",
+-        "Ready, waiting for triggers" => "Bereit, wartet auf Ereignisse",
+-        "Last check" => "Letzte Prüfung",
+-        "Save a clip when game or mic volume suddenly spikes" => "Speichert einen Clip, wenn Spiel oder Mikrofon plötzlich laut wird",
+-        "Uses Valve's official local game events" => "Nutzt die offiziellen lokalen Spielereignisse von Valve",
+-        "Uses Riot's official local game events" => "Nutzt die offiziellen lokalen Spielereignisse von Riot",
+-        "Moments this close together become one clip" => "So nahe Momente werden ein Clip",
+-        "Pause before the next clip is saved" => "Pause, bis der nächste Clip gespeichert wird",
+-        "Pick the moments you want for each game. Click one to turn it on or off." => "Wähle für jedes Spiel die Momente. Klicke einen an, um ihn ein- oder auszuschalten.",
+-        "No matching games" => "Keine passenden Spiele",
+-        "Official Game Events" => "Offizielle Spielereignisse",
+-        "Game Log Files" => "Logdateien des Spiels",
+-        "Screen Detection" => "Bilderkennung",
+-        "Audio Highlights" => "Ton-Highlights",
+-        "Soon" => "Bald",
+-        "Click to change" => "Zum Ändern klicken",
+-        "Save the last minute of gameplay right away" => "Speichert sofort die letzte Spielminute",
+-        "Launch lossless on-demand screenshot overlay" => "Öffnet das verlustfreie Bildschirmfoto",
+-        "Only runs when triggered by its hotkey or button; exits immediately after" => "Läuft nur auf Tastendruck oder Klick und beendet sich danach sofort",
+-        "Take Snip" => "Foto machen",
+-        "Custom shortcut to open the snipping overlay" => "Eigene Taste für das Bildschirmfoto",
+-        "Disables the built-in Windows shortcut (sign out or restart Explorer once to apply)" => "Schaltet das Windows-Kürzel ab (dafür einmal abmelden oder den Explorer neu starten)",
+-        "Copy pixel-exact PNG + DIB to clipboard when snipping" => "Kopiert das Bild pixelgenau als PNG und DIB",
+-        "Save PNG to" => "PNG speichern in",
+-        "Rescan" => "Neu suchen",
+-        "Look for clips added outside Rewind" => "Sucht nach Clips, die außerhalb von Rewind dazukamen",
+-        "Drag to the end for no limit" => "Für kein Limit ganz nach rechts ziehen",
+-        "No limit" => "Kein Limit",
+-        "Windows Notifications" => "Windows-Mitteilungen",
+-        "Top Left" => "Oben links",
+-        "Top Right" => "Oben rechts",
+-        "Bottom Left" => "Unten links",
+-        "Bottom Right" => "Unten rechts",
+-        "Choose how Rewind confirms saved clips and actions" => "Lege fest, wie Rewind gespeicherte Clips und Aktionen meldet",
+-        "Choose which corner of your screen shows the popup" => "In dieser Ecke erscheint die Einblendung",
+-        "Send a test popup right now to check its position and style" => "Zeigt jetzt eine Test-Einblendung",
+-        "Test Overlay" => "Testen",
+-        "How long the popup stays on screen" => "So lange bleibt die Einblendung sichtbar",
+-        "How see-through the popup is" => "So durchsichtig ist die Einblendung",
+-        "Smoothly animate the popup in and out" => "Blendet die Anzeige weich ein und aus",
+-        "Keep the popup invisible in your recorded clips and streams" => "Die Einblendung bleibt in Clips und Streams unsichtbar",
+-        "Switch themes instantly. Your settings and clips stay the same" => "Design sofort wechseln. Einstellungen und Clips bleiben gleich",
+-        "Auto fits your screen. Ctrl + and Ctrl - work too" => "Auto passt sich dem Bildschirm an. Strg + und Strg - gehen auch",
+-        "The picture shown in Rewind" => "Das Bild, das in Rewind erscheint",
+-        "Your name" => "Dein Name",
+-        "Optional PNG/JPG/GIF or looping MP4/MOV" => "PNG/JPG/GIF oder MP4/MOV als Schleife (optional)",
+-        "Choose File..." => "Datei wählen...",
+-        "Soften custom background image or video behind cards and navigation" => "Zeichnet Hintergrundbild oder -video weich",
+-        "Colors the app to match your background picture" => "Färbt die App passend zum Hintergrundbild",
+-        "Choose a background picture above to enable auto palette" => "Wähle oben ein Hintergrundbild, um die Farbanpassung zu nutzen",
+-        "Colors the buttons, toggles, sliders and storage circle" => "Färbt Knöpfe, Schalter, Regler und den Speicherkreis",
+-        "Custom" => "Eigene",
+-        "Close the Rewind window when a game starts and reopen it after you exit the game" => "Schließt das Rewind-Fenster beim Spielstart und öffnet es danach wieder",
+-        "No hotkey" => "Keine Taste",
+-        "Saved" => "Gespeichert",
+-        "Press a key" => "Drücke eine Taste",
+-        "Press Esc for no hotkey" => "Esc drücken für keine Taste",
+-        "Now press another key" => "Jetzt noch eine Taste drücken",
+-        "Hold to confirm" => "Zum Bestätigen halten",
+-        "{} removed" => "{} entfernt",
+-        "Change cover" => "Cover ändern",
+-        "16:9 works best" => "16:9 passt am besten",
+-        "Grid view" => "Rasteransicht",
+-        "List view" => "Listenansicht",
+-        "All" => "Alle",
+-        "Creator of Rewind" => "Entwickler von Rewind",
+-        "Open GitHub" => "GitHub öffnen",
+-        "Join Discord" => "Discord beitreten",
+-        "Open Instagram" => "Instagram öffnen",
+-        "Created the new UI, the refreshed UI design and the website" => "Hat die neue Oberfläche, das aufgefrischte Design und die Website gestaltet",
+-        "Special thank you for their contribution" => "Besonderer Dank für die Mitarbeit",
+-        "Project" => "Projekt",
+-        "Credits" => "Mitwirkende",
+-        "Creator" => "Entwickler",
+-        "Version" => "Version",
+-        "Info" => "Info",
+-        "Who made Rewind, and where to find us." => "Wer Rewind macht und wo du uns findest.",
+-        "How sharp your clips are, and how much space they take." => "Wie scharf deine Clips sind und wie viel Platz sie brauchen.",
+-        "How long your clips are, and when Rewind saves them." => "Wie lang deine Clips sind und wann Rewind sie speichert.",
+-        "Rewind saves the big moments for you." => "Rewind speichert die großen Momente für dich.",
+-        "Quick on-screen notifications without affecting game performance." => "Kurze Hinweise auf dem Bildschirm, ohne das Spiel zu bremsen.",
+-        "What gets recorded, and how loud it is." => "Was aufgenommen wird und wie laut es ist.",
+-        "Click a shortcut to change it." => "Klick auf ein Tastenkürzel, um es zu ändern.",
+-        "Window-only matching. Never inspects game processes or memory." => "Erkennt nur Fenster. Liest nie Spielprozesse oder Speicher.",
+-        "Where your clips live, and how much space they can use." => "Wo deine Clips liegen und wie viel Platz sie nutzen dürfen.",
+-        "Make Rewind look like yours." => "Mach Rewind zu deinem.",
+-        "What people see on your Discord profile." => "Was andere in deinem Discord-Profil sehen.",
+-        "How Rewind starts and behaves on your PC." => "Wie Rewind auf deinem PC startet und sich verhält.",
+-        "Your version, and what's new." => "Deine Version und was neu ist.",
+-        "App" => "App",
+-        "In game" => "Im Spiel",
+-        "Capture" => "Aufnahme",
+-        "Capture source" => "Aufnahmequelle",
+-        "Click for recorder options" => "Klicken für Aufnahmeoptionen",
+-        "Frame rate" => "Bildrate",
+-        "Recorder" => "Rekorder",
+-        "Player" => "Spieler",
+-        "Replay" => "Replay",
+-        "Forward" => "Vor",
+-        "Click to start a recording" => "Klicken, um eine Aufnahme zu starten",
+-        "Click to stop" => "Klicken zum Stoppen",
+-        "Follows the game you play" => "Folgt dem Spiel, das du spielst",
+-        "Record everything" => "Alles aufnehmen",
+-        "See what was saved" => "Sieh, was gespeichert wurde",
+-        "Waiting For Game" => "Wartet auf Spiel",
+-        "Recorder Disabled" => "Rekorder aus",
+-        "Filter by:" => "Filtern nach:",
+-        "Toggle Sidebar" => "Seitenleiste ein/aus",
+-        "COLLECTIONS" => "SAMMLUNGEN",
+-        "MORE" => "MEHR",
+-        "Settings matching your search." => "Einstellungen zu deiner Suche.",
+-        "Trigger Rules" => "Auslöser",
+-        "Game Event Sources" => "Quellen für Spielereignisse",
+-        "Keybind Sounds" => "Tastentöne",
+-        "Custom audio cues and independent volume per hotkey" => "Eigene Töne und Lautstärke pro Taste",
+-        "Browse..." => "Durchsuchen...",
+-        "Mute microphone" => "Mikrofon stummschalten",
+-        "Unmute microphone" => "Mikrofon einschalten",
+-        "Recent" => "Neueste",
+-        "Largest" => "Größte",
+-        "Shortest" => "Kürzeste",
+-        "Control startup, tray, language, and system-level behavior." => "Start, Infobereich, Sprache und Systemverhalten.",
+-        "Check for updates and see what's new in Rewind." => "Nach Updates suchen und Neues in Rewind ansehen.",
+-        "Continue Editing" => "Weiter bearbeiten",
+-        "Open Releases Page" => "Releases-Seite öffnen",
+-        "No .mp4 or .mkv clips found in that folder" => "In diesem Ordner sind keine .mp4- oder .mkv-Clips",
+-        "Already exporting a clip..." => "Ein Clip wird schon exportiert...",
+-        "Original quality export requires an MP4 clip" => "Export in Originalqualität braucht einen MP4-Clip",
+-        "Too long to encode (max 10 min) — trim first or use Original Quality" => "Zu lang (max. 10 Min.). Erst kürzen oder Originalqualität nutzen",
+-        "Export cancelled" => "Export abgebrochen",
+-        "Could not open this background video. Pick another file." => "Dieses Hintergrundvideo lässt sich nicht öffnen. Wähle eine andere Datei.",
+-        _ => return None,
+-    })
+-}
+-
+-fn tr_el(en: &str) -> Option<&'static str> {
+-    Some(match en {
+-        "Home" => "Αρχική",
+-        "All Clips" => "Όλα τα κλιπ",
+-        "Favorites" => "Αγαπημένα",
+-        "Folders" => "Φάκελοι",
+-        "Settings" => "Ρυθμίσεις",
+-        "Your Games" => "Τα παιχνίδια σου",
+-        "No clips yet" => "Δεν υπάρχουν κλιπ",
+-        "Replay On" => "Replay Ενεργό",
+-        "Replay Off" => "Replay Ανενεργό",
+-        "Ready" => "Έτοιμο",
+-        "Paused" => "Παύση",
+-        "Desktop" => "Επιφάνεια εργασίας",
+-        "Start Your Game To Record" => "Άνοιξε ένα παιχνίδι για εγγραφή",
+-        "Restarting Daemon..." => "Επανεκκίνηση υπηρεσίας...",
+-        "Auto (Active Game)" => "Αυτόματο (Ενεργό παιχνίδι)",
+-        "Desktop (DXGI / WGC)" => "Επιφάνεια εργασίας (DXGI / WGC)",
+-        "Capture primary monitor" => "Εγγραφή κύριας οθόνης",
+-        "Auto-Switch to Game" => "Αυτόματη αλλαγή σε παιχνίδι",
+-        "Clip" => "Κλιπ",
+-        "Rec" => "Εγγρ.",
+-        "Stop" => "Στοπ",
+-        "clip" => "κλιπ",
+-        "clips" => "κλιπ",
+-        "stored" => "αποθηκευμένα",
+-        "Search clips or games..." => "Αναζήτηση κλιπ ή παιχνιδιών...",
+-        "Find a setting" => "Εύρεση ρύθμισης",
+-        "Newest" => "Νεότερα",
+-        "Oldest" => "Παλαιότερα",
+-        "Quick Trim" => "Γρήγορη περικοπή",
+-        "Edit" => "Επεξεργασία",
+-        "Favorite" => "Αγαπημένο",
+-        "Favorited" => "Στα αγαπημένα",
+-        "Unfavorite" => "Αφαίρεση",
+-        "Copy Video" => "Αντιγραφή βίντεο",
+-        "Discord 20MB" => "Discord 20MB",
+-        "Export preset" => "Προεπιλογή εξαγωγής",
+-        "Discord <20 MB" => "Discord <20 MB",
+-        "Custom size cap" => "Προσαρμοσμένο όριο μεγέθους",
+-        "H.264 compatibility" => "Συμβατότητα H.264",
+-        "Original quality" => "Αρχική ποιότητα",
+-        "Lossless remux, no re-encode" => "Χωρίς απώλειες, χωρίς επανεκκωδικοποίηση",
+-        "the encoder automatically fits the clip under the size cap" => "ο κωδικοποιητής προσαρμόζει αυτόματα το κλιπ κάτω από το όριο μεγέθους",
+-        "Exports are saved to %APPDATA%\\Rewind\\exports and copied to the clipboard." => "Οι εξαγωγές αποθηκεύονται στο %APPDATA%\\Rewind\\exports και αντιγράφονται στο πρόχειρο.",
+-        "Runs the last used export preset" => "Εκτελεί την τελευταία προεπιλογή εξαγωγής",
+-        "Encoding..." => "Κωδικοποίηση...",
+-        "MP4 clips only" => "Μόνο κλιπ MP4",
+-        "Export" => "Εξαγωγή",
+-        "Longer clips export at reduced quality:" => "Τα μεγαλύτερα κλιπ εξάγονται σε μειωμένη ποιότητα:",
+-        "Up Next" => "Επόμενα",
+-        "Playing" => "Παίζει",
+-        "{} clips" => "Κλιπ από {}",
+-        "Show earlier clips" => "Προηγούμενα κλιπ",
+-        "Show more clips" => "Περισσότερα κλιπ",
+-        "Previous clip" => "Προηγούμενο κλιπ",
+-        "Next clip" => "Επόμενο κλιπ",
+-        "Delete" => "Διαγραφή",
+-        "Cancel" => "Ακύρωση",
+-        "Save" => "Αποθήκευση",
+-        "Split" => "Διαχωρισμός",
+-        "Delete Segment" => "Διαγραφή τμήματος",
+-        "Mute Segment" => "Σίγαση τμήματος",
+-        "Export to Folder" => "Εξαγωγή σε φάκελο",
+-        "Clear" => "Καθαρισμός",
+-        "None" => "Κανένα",
+-        "Capture & Quality" => "Εγγραφή & Ποιότητα",
+-        "Clipping" => "Κλιπ",
+-        "Audio" => "Ήχος",
+-        "Hotkeys" => "Συντομεύσεις",
+-        "Games" => "Παιχνίδια",
+-        "Storage" => "Αποθήκευση",
+-        "Personalization" => "Εξατομίκευση",
+-        "Discord" => "Discord",
+-        "System & Startup" => "Σύστημα & Εκκίνηση",
+-        "Updates" => "Ενημερώσεις",
+-        "Language" => "Γλώσσα",
+-        "Choose display language for Rewind" => "Επιλογή γλώσσας εμφάνισης για το Rewind",
+-        "Start with Windows" => "Εκκίνηση με τα Windows",
+-        "Launch Rewind capture daemon automatically when Windows starts" => "Αυτόματη εκκίνηση του Rewind κατά την εκκίνηση των Windows",
+-        "Close UI on Game Launch" => "Κλείσιμο UI κατά την εκκίνηση παιχνιδιού",
+-        "Automatically close the Rewind window when a game starts and reopen it after you exit the game" => "Κλείνει αυτόματα το παράθυρο του Rewind όταν ξεκινάει παιχνίδι",
+-        "Welcome & Quick Tour" => "Καλώς ήρθατε & Ξενάγηση",
+-        "Replay the first-run setup questions and interactive feature tour" => "Επανάληψη αρχικής ρύθμισης και διαδραστικής ξενάγησης",
+-        "Replay Tour" => "Επανάληψη ξενάγησης",
+-        "Post-Clip Tail" => "Επιπλέον δευτερόλεπτα",
+-        "Instant Replay" => "Άμεσο Replay",
+-        "Clip Editor" => "Επεξεργαστής κλιπ",
+-        "Show Edit mode in the clip player (split clips, cut segments, mute audio tracks)" => "Εμφάνιση λειτουργίας Επεξεργασίας στον player",
+-        "Voice Clip Trigger (\"Rewind, clip that\")" => "Φωνητική εντολή (\"Rewind, κόψε το\")",
+-        "Resolution & Frame Rate" => "Ανάλυση & FPS",
+-        "Synced live with the top bar quality selector" => "Συγχρονισμένο με την επιλογή ποιότητας επάνω",
+-        "Video Codec & Container" => "Codec βίντεο & Μορφή",
+-        "Zero-copy D3D11 hardware MFT encoding with 1–2s IDR GOP" => "Κωδικοποίηση GPU D3D11 zero-copy με 1–2s IDR GOP",
+-        "Hardware Encoder & Rate Control" => "Κωδικοποιητής GPU & Ρυθμός bit",
+-        "CQP (~18–20) keeps fast motion sharp and static frames small" => "Το CQP (~18–20) κρατά καθαρή την κίνηση και μικρά τα στατικά καρέ",
+-        "CQP Quality Target" => "Στόχος ποιότητας CQP",
+-        "Lower QP means higher visual fidelity (~18–20 recommended)" => "Χαμηλότερο QP = υψηλότερη ποιότητα (~18–20 προτείνεται)",
+-        "Capture Sharpening (Experimental)" => "Όξυνση εικόνας (Πειραματικό)",
+-        "Makes edges in your clips crisper. Files can get twice as big." => "Κάνει τις ακμές στα κλιπ σου πιο καθαρές. Τα αρχεία μπορεί να γίνουν διπλάσια.",
+-        "Microphone Device" => "Συσκευή μικροφώνου",
+-        "Input microphone recorded on independent track" => "Εγγραφή μικροφώνου σε ξεχωριστό κανάλι",
+-        "Voice / Comms Track" => "Κανάλι Φωνής / Comms",
+-        "Running apps" => "Ενεργές εφαρμογές",
+-        "No running apps found" => "Δεν βρέθηκαν ενεργές εφαρμογές",
+-        "Active" => "Ενεργό",
+-        "In Recognized" => "Στα Αναγνωρισμένα",
+-        "In Ignored" => "Στα Αγνοημένα",
+-        "Isolate Discord or comms app onto Track 3 (excluded from Game Audio)" => "Απομόνωση Discord/Comms στο Κανάλι 3 (εκτός ήχου παιχνιδιού)",
+-        "Music / Media Track" => "Κανάλι Μουσικής / Media",
+-        "Isolate music or browser onto Track 4 (excluded from Game Audio)" => "Απομόνωση μουσικής/browser στο Κανάλι 4 (εκτός ήχου παιχνιδιού)",
+-        "Audio Diagnostics Log" => "Αρχείο καταγραφής ήχου",
+-        "Logs WASAPI endpoints, formats, and packet stats to audio_diag.log" => "Καταγραφή συσκευών και πακέτων WASAPI στο audio_diag.log",
+-        "Open Audio Log" => "Άνοιγμα αρχείου ήχου",
+-        "Save Instant Replay" => "Αποθήκευση Replay",
+-        "Toggle Microphone" => "Εναλλαγή μικροφώνου",
+-        "Add Bookmark" => "Προσθήκη σελιδοδείκτη",
+-        "Toggle Instant Replay" => "Εναλλαγή Replay",
+-        "Turn instant replay buffer on or off" => "Ενεργοποίηση ή απενεργοποίηση του Replay",
+-        "Clips Folder" => "Φάκελος κλιπ",
+-        "Auto-Delete Oldest" => "Αυτόματη διαγραφή παλαιότερων",
+-        "Discord Rich Presence" => "Discord Rich Presence",
+-        "Show Activity on Discord" => "Εμφάνιση δραστηριότητας στο Discord",
+-        "Displays active game and Instant Replay status on your Discord profile" => "Εμφανίζει το ενεργό παιχνίδι και την κατάσταση Replay στο προφίλ Discord",
+-        "Volume" => "Ένταση",
+-        "Off" => "Κλειστό",
+-        "Light" => "Ελαφρύ",
+-        "Medium" => "Μεσαίο",
+-        "Browse" => "Αναζήτηση",
+-        "Default System Output" => "Προεπιλεγμένη έξοδος συστήματος",
+-        "Default Input Device" => "Προεπιλεγμένη συσκευή εισόδου",
+-        "CAPTURE SOURCE" => "ΠΗΓΗ ΕΓΓΡΑΦΗΣ",
+-        "Switch from Desktop on launch" => "Αλλαγή από επιφάνεια εργασίας στην εκκίνηση",
+-        "RESOLUTION" => "ΑΝΑΛΥΣΗ",
+-        "Native" => "Εγγενής",
+-        "Matches active screen or game resolution (1:1)" => "Ταιριάζει με την ανάλυση οθόνης ή παιχνιδιού (1:1)",
+-        "FRAME RATE" => "ΡΥΘΜΟΣ ΚΑΡΕ",
+-        "More Capture Settings" => "Περισσότερες ρυθμίσεις εγγραφής",
+-        "Recent Events" => "Πρόσφατα συμβάντα",
+-        "View Library" => "Προβολή βιβλιοθήκης",
+-        "Click a keycap to rebind  •  Esc to disable" => "Κλικ σε πλήκτρο για αλλαγή  •  Esc για απενεργοποίηση",
+-        "Save Clip" => "Αποθήκευση κλιπ",
+-        "Snapshot ring buffer to lossless MP4/MKV immediately" => "Άμεση αποθήκευση buffer σε MP4/MKV χωρίς απώλειες",
+-        "Mute or unmute microphone recording globally" => "Καθολική σίγαση ή ενεργοποίηση μικροφώνου",
+-        "Place a highlight timestamp in active buffer" => "Προσθήκη χρονικής σήμανσης στον ενεργό buffer",
+-        "Toggle Recording" => "Εναλλαγή εγγραφής",
+-        "Start or stop continuous manual game/screen recording" => "Έναρξη ή διακοπή συνεχούς χειροκίνητης εγγραφής",
+-        "Press key..." => "Πατήστε πλήκτρο...",
+-        "Checking GitHub Releases..." => "Έλεγχος εκδόσεων GitHub...",
+-        "Check Now" => "Έλεγχος τώρα",
+-        "Checking..." => "Έλεγχος...",
+-        "Releases" => "Εκδόσεις",
+-        "Installed version:" => "Εγκατεστημένη έκδοση:",
+-        "Profile Picture" => "Εικόνα προφίλ",
+-        "Using default user icon" => "Χρήση προεπιλεγμένου εικονιδίου",
+-        "Change Picture" => "Αλλαγή εικόνας",
+-        "Reset" => "Επαναφορά",
+-        "Display Name" => "Όνομα εμφάνισης",
+-        "How would you like to be called?" => "Πώς θέλετε να σας αποκαλούν;",
+-        "Background Picture" => "Εικόνα φόντου",
+-        "Choose Image..." => "Επιλογή εικόνας...",
+-        "Background Blur" => "Θόλωμα φόντου",
+-        "Soften custom background image behind cards and navigation" => "Απαλό θόλωμα φόντου πίσω από κάρτες και μενού",
+-        "Background Brightness" => "Φωτεινότητα φόντου",
+-        "Adjust wallpaper dimming for contrast behind translucent UI" => "Ρύθμιση φωτεινότητας φόντου για καλύτερη αντίθεση",
+-        "Auto-Adjust Palette from Background" => "Αυτόματη προσαρμογή χρωμάτων από φόντο",
+-        "Automatically theme accent and gradients from your chosen image" => "Αυτόματη προσαρμογή τόνων από την επιλεγμένη εικόνα",
+-        "SteamGridDB Game Icons (Optional)" => "Εικονίδια SteamGridDB (Προαιρετικό)",
+-        "Fetches real game cover icons for library cards instead of letter badges" => "Λήψη πραγματικών εξωφύλλων παιχνιδιών αντί για γράμματα",
+-        "Paste API key..." => "Επικόλληση κλειδιού API...",
+-        "Get Key" => "Λήψη κλειδιού",
+-        "Refresh" => "Ανανέωση",
+-        "Import from Another Clipper" => "Εισαγωγή από άλλο πρόγραμμα",
+-        "Detect Medal, ShadowPlay, OBS, SteelSeries, Outplayed, or Xbox Game Bar clips" => "Εντοπισμός κλιπ από Medal, ShadowPlay, OBS, SteelSeries, Outplayed ή Xbox Game Bar",
+-        "Scan & Import" => "Σάρωση & Εισαγωγή",
+-        "Maximum Storage Limit" => "Μέγιστο όριο χώρου",
+-        "Unlimited" => "Απεριόριστο",
+-        "Auto-Delete Oldest Clips" => "Αυτόματη διαγραφή παλαιότερων κλιπ",
+-        "Automatically free space when reaching quota (Favorites are protected)" => "Αυτόματη απελευθέρωση χώρου στο όριο (τα αγαπημένα προστατεύονται)",
+-        "used of" => "σε χρήση από",
+-        "Game Folders" => "Φάκελοι παιχνιδιών",
+-        "Storage Root:" => "Ριζικός φάκελος:",
+-        "Edit Profile" => "Επεξεργασία προφίλ",
+-        "Manage Storage" => "Διαχείριση χώρου",
+-        "Recorder Settings" => "Ρυθμίσεις εγγραφής",
+-        "Rescan Clips Folder" => "Επανασάρωση φακέλου κλιπ",
+-        "Click the pen icon or right-click a card to customize covers.\nRecommended: 16:9 (e.g. 640×360 or 1280×720) • PNG, JPG, WebP, BMP, GIF.\nOther sizes like 400×400 are center-cropped cleanly." => "Κάντε κλικ στο εικονίδιο στυλό ή δεξί κλικ σε κάρτα για εξώφυλλο.\nΠροτεινόμενο: 16:9 (π.χ. 640×360 ή 1280×720) • PNG, JPG, WebP, BMP, GIF.\nΆλλα μεγέθη όπως 400×400 περικόπτονται καθαρά στο κέντρο.",
+-        "Game Audio" => "Ήχος παιχνιδιού",
+-        "Mic" => "Μικρόφωνο",
+-        "Voice" => "Φωνή",
+-        "Music" => "Μουσική",
+-        "(Muted)" => "(Σε σίγαση)",
+-        "Loading audio tracks..." => "Φόρτωση καναλιών ήχου...",
+-        "Game Detection" => "Εύρεση παιχνιδιών",
+-        "Window-only matching; never inspects game processes or memory" => "Αντιστοίχιση μόνο παραθύρων, δεν ελέγχει διεργασίες ή μνήμη",
+-        "Recognized Game Executables" => "Αναγνωρισμένα εκτελέσιμα παιχνιδιών",
+-        "Always treat windows matching these .exe or game names as capturable games" => "Αναγνώριση παραθύρων με αυτά τα .exe ή ονόματα ως παιχνίδια",
+-        "Game.exe or title..." => "Game.exe ή τίτλος...",
+-        "Add" => "Προσθήκη",
+-        "Browse .exe..." => "Επιλογή .exe...",
+-        "None configured" => "Δεν έχει οριστεί",
+-        "Ignored Executables & Apps" => "Αγνοημένα εκτελέσιμα & εφαρμογές",
+-        "Exclude false-positive windows (e.g. Yapfast.exe) from Auto game detection" => "Εξαίρεση ψευδών παραθύρων (π.χ. Yapfast.exe) από τον αυτόματο εντοπισμό",
+-        "App.exe (e.g. Yapfast.exe)..." => "App.exe (π.χ. Yapfast.exe)...",
+-        "Ignore" => "Αγνόηση",
+-        "Open Storage Settings" => "Άνοιγμα ρυθμίσεων αποθήκευσης",
+-        "Launch a game and press" => "Ξεκινήστε ένα παιχνίδι και πατήστε",
+-        "to capture an instant replay." => "για να αποθηκεύσετε ένα άμεσο replay.",
+-        "No game folders yet. Saved clips are organized automatically by game." => "Δεν υπάρχουν φάκελοι παιχνιδιών ακόμα. Τα κλιπ οργανώνονται αυτόματα ανά παιχνίδι.",
+-        "No clips match your current filter" => "Κανένα κλιπ δεν ταιριάζει με το φίλτρο",
+-        "Click to rename" => "Κλικ για μετονομασία",
+-        "Delete permanently?" => "Οριστική διαγραφή;",
+-        "Upload custom cover (16:9 recommended, e.g. 640×360)" => "Μεταφόρτωση προσαρμοσμένου εξωφύλλου (προτείνεται 16:9, π.χ. 640×360)",
+-        "Set Custom Cover..." => "Ορισμός προσαρμοσμένου εξωφύλλου...",
+-        "Refresh SteamGridDB Cover" => "Ανανέωση εξωφύλλου SteamGridDB",
+-        "Use SteamGridDB Covers..." => "Χρήση εξωφύλλων SteamGridDB...",
+-        "Remove Cover (Use Latest Clip)" => "Αφαίρεση εξωφύλλου (χρήση τελευταίου κλιπ)",
+-        "Restore SteamGridDB Cover" => "Επαναφορά εξωφύλλου SteamGridDB",
+-        "Recommended: 16:9 (640×360 or 1280×720)" => "Προτείνεται: 16:9 (640×360 ή 1280×720)",
+-        "Supports PNG, JPG, WebP, BMP, GIF" => "Υποστηρίζει PNG, JPG, WebP, BMP, GIF",
+-        "No captures or daemon events yet." => "Δεν υπάρχουν καταγραφές ή συμβάντα ακόμα.",
+-        "Unsaved edits" => "Μη αποθηκευμένες αλλαγές",
+-        "You have unsaved changes to this clip. Continue editing or exit?" => "Υπάρχουν μη αποθηκευμένες αλλαγές σε αυτό το κλιπ. Συνέχεια επεξεργασίας ή έξοδος;",
+-        "Binaries are unsigned and updates are verified by SHA-256 digest only." => "Τα εκτελέσιμα δεν είναι υπογεγραμμένα και οι ενημερώσεις επαληθεύονται μόνο με SHA-256.",
+-        "Estimated for active game motion. Static desktop scenes compress much smaller under CQP." => "Εκτίμηση για ενεργή κίνηση παιχνιδιού. Στατικές σκηνές συμπιέζονται πολύ μικρότερα με CQP.",
+-        "Change profile picture" => "Αλλαγή εικόνας προφίλ",
+-        "Enter your name..." => "Εισάγετε το όνομά σας...",
+-        "Optional: paste a free API key from steamgriddb.com/profile/preferences/api to download real game cover icons for Home, Folders, and filter pills. Leave blank for default letter badges." => "Προαιρετικό: επικολλήστε ένα δωρεάν κλειδί API από steamgriddb.com/profile/preferences/api για εξώφυλλα παιχνιδιών. Αφήστε κενό για προεπιλεγμένα εικονίδια.",
+-        "Undo" => "Αναίρεση",
+-        "High encoder load" => "Υψηλό φορτίο κωδικοποιητή",
+-        "This mode is above your GPU encoder's measured capacity. Recording still runs; steps are taken automatically if frames are dropped." => "Αυτή η λειτουργία υπερβαίνει τη μετρημένη ικανότητα του κωδικοποιητή GPU. Η εγγραφή συνεχίζεται με αυτόματη προσαρμογή αν χαθούν καρέ.",
+-        "Edit Clip Name" => "Επεξεργασία ονόματος κλιπ",
+-        "Move files" => "Μετακίνηση αρχείων",
+-        "Skip" => "Παράλειψη",
+-        "Skip Setup" => "Παράλειψη ρύθμισης",
+-        "Welcome to Rewind" => "Καλώς ήρθατε στο Rewind",
+-        "A clipping software. Set up your profile & preferences:" => "Λογισμικό καταγραφής κλιπ. Ρυθμίστε το προφίλ και τις προτιμήσεις σας:",
+-        "Click to choose a profile picture" => "Κλικ για επιλογή εικόνας προφίλ",
+-        "Clip Preferences" => "Προτιμήσεις κλιπ",
+-        "You can always adjust these later in Settings." => "Μπορείτε πάντα να τα προσαρμόσετε αργότερα στις Ρυθμίσεις.",
+-        "Default Replay Clip Length" => "Προεπιλεγμένη διάρκεια κλιπ replay",
+-        "Save Instant Replay Hotkey" => "Πλήκτρο αποθήκευσης άμεσου replay",
+-        "Press anytime in-game to save a clip" => "Πατήστε οποτεδήποτε στο παιχνίδι για αποθήκευση κλιπ",
+-        "Coming from another clipper?" => "Έρχεστε από άλλο clipper;",
+-        "We can import your existing clips into Rewind with your permission." => "Μπορούμε να εισάγουμε τα υπάρχοντα κλιπ σας στο Rewind με την άδειά σας.",
+-        "You're all set" => "Όλα είναι έτοιμα",
+-        "Take a 15-second interactive tour to see where Capture, Library, Discord export, and Settings live." => "Κάντε μια διαδραστική ξενάγηση 15 δευτερολέπτων για Καταγραφή, Βιβλιοθήκη, Discord και Ρυθμίσεις.",
+-        "Export separate audio tracks (advanced — most players use the mixed track)" => "Εξαγωγή ξεχωριστών καναλιών ήχου (για προχωρημένους — οι περισσότεροι players χρησιμοποιούν τη μίξη)",
+-        "Rewind Mix + isolated Game, Voice, Music, and Microphone tracks" => "Rewind Mix + ξεχωριστά κανάλια Παιχνιδιού, Φωνής, Μουσικής και Μικροφώνου",
+-        "Show in folder" => "Εμφάνιση στον φάκελο",
+-        "Show folder location" => "Εμφάνιση τοποθεσίας φακέλου",
+-        "Couldn't open the folder — the file may have been moved" => "Δεν ήταν δυνατό το άνοιγμα του φακέλου — το αρχείο ίσως μετακινήθηκε",
+-        "Save as Copy" => "Αποθήκευση ως αντίγραφο",
+-        "Save Trim" => "Αποθήκευση κοπής",
+-        "Save & Replace" => "Αποθήκευση & Αντικατάσταση",
+-        "Replace the original clip? This cannot be undone." => "Αντικατάσταση του αρχικού κλιπ; Αυτή η ενέργεια δεν αναιρείται.",
+-        "Longest" => "Μεγαλύτερη διάρκεια",
+-        "Clip moved to trash" => "Το κλιπ μεταφέρθηκε στον κάδο",
+-        "Manual recording is active" => "Η χειροκίνητη εγγραφή είναι ενεργή",
+-        "Closing this window keeps Rewind recording in your system tray until you stop it via hotkey or tray menu." => "Κλείνοντας αυτό το παράθυρο, το Rewind συνεχίζει την εγγραφή στο system tray μέχρι να τη σταματήσετε από το πλήκτρο ή το μενού.",
+-        "Rewind is still running" => "Το Rewind εκτελείται ακόμα",
+-        "Closing this window keeps Rewind running in your system tray so your hotkeys stay active. Open it anytime from the tray icon." => "Κλείνοντας αυτό το παράθυρο, το Rewind παραμένει ενεργό στο system tray ώστε τα πλήκτρα σας να λειτουργούν. Ανοίξτε το οποτεδήποτε από το εικονίδιο.",
+-        "Don't remind me again" => "Να μην εμφανιστεί ξανά",
+-        "Okay" => "Εντάξει",
+-        "TOUR" => "ΞΕΝΑΓΗΣΗ",
+-        "Capture & Instant Replay" => "Καταγραφή & Άμεσο Replay",
+-        "Choose your capture source, replay length, and toggle Instant Replay on or off anytime." => "Επιλέξτε πηγή καταγραφής, διάρκεια replay και ενεργοποιήστε ή απενεργοποιήστε το Άμεσο Replay οποτεδήποτε.",
+-        "Games & Clip Library" => "Παιχνίδια & Βιβλιοθήκη κλιπ",
+-        "Browse your games on Home, filter All Clips or Favorites, and right-click any clip for quick actions." => "Περιηγηθείτε στα παιχνίδια στην Αρχική, φιλτράρετε Όλα τα κλιπ ή Αγαπημένα και κάντε δεξί κλικ για γρήγορες ενέργειες.",
+-        "Clip Editor & Exports" => "Επεξεργαστής κλιπ & Εξαγωγές",
+-        "Click any clip to trim frame-by-frame or choose an export preset; longer clips export at reduced quality." => "Κάντε κλικ σε οποιοδήποτε κλιπ για κοπή καρέ-καρέ ή επιλέξτε προεπιλογή εξαγωγής· τα μεγαλύτερα κλιπ εξάγονται σε μειωμένη ποιότητα.",
+-        "Settings & Customization" => "Ρυθμίσεις & Προσαρμογή",
+-        "Configure hotkeys, 120fps quality, custom games, or replay this tour whenever you want." => "Ρυθμίστε πλήκτρα, ποιότητα 120fps, προσαρμοσμένα παιχνίδια ή ξαναδείτε αυτή την ξενάγηση όποτε θέλετε.",
+-        "Next" => "Επόμενο",
+-        "Get Started" => "Έναρξη",
+-        "Back" => "Πίσω",
+-        "Continue" => "Συνέχεια",
+-        "Start Quick Tour" => "Έναρξη ξενάγησης",
+-        "Skip Tour" => "Παράλειψη ξενάγησης",
+-        "Start Rewind with Windows" => "Εκκίνηση Rewind με τα Windows",
+-        "Keeps instant replay ready automatically when you turn on your PC." => "Διατηρεί το άμεσο replay έτοιμο αυτόματα όταν ανοίγετε τον υπολογιστή σας.",
+-        "Hide UI when a game launches" => "Απόκρυψη παραθύρου στην εκκίνηση παιχνιδιού",
+-        "Closes this window while you play and reopens it when you exit." => "Κλείνει αυτό το παράθυρο όσο παίζετε και το ανοίγει ξανά όταν βγείτε.",
+-        "30 seconds" => "30 δευτερόλεπτα",
+-        "1 minute" => "1 λεπτό",
+-        "2 minutes" => "2 λεπτά",
+-        "Press any key..." => "Πατήστε οποιοδήποτε πλήκτρο...",
+-        "Mic On" => "Μικρόφωνο Ενεργό",
+-        "Mic Muted" => "Μικρόφωνο Σίγαση",
+-        "Microphone recording enabled globally (click to mute)" => "Η εγγραφή μικροφώνου είναι ενεργή (κλικ για σίγαση)",
+-        "Microphone recording muted globally (click to unmute)" => "Η εγγραφή μικροφώνου είναι σε σίγαση (κλικ για ενεργοποίηση)",
+-        "Stop manual recording and save to library" => "Διακοπή χειροκίνητης εγγραφής και αποθήκευση",
+-        "Start manual recording (game or screen)" => "Έναρξη χειροκίνητης εγγραφής (παιχνίδι ή οθόνη)",
+-        "Ready to clip!" => "Έτοιμο για κλιπ!",
+-        "Open any game" => "Ανοίξτε ένα παιχνίδι",
+-        "Press" => "Πατήστε",
+-        "Click a clip to trim or share to Discord" => "Κλικ σε κλιπ για κοπή ή Discord",
+-        "Save Test Clip" => "Δοκιμαστικό κλιπ",
+-        "Saves a quick clip right now so you can test video and audio" => "Αποθηκεύει ένα γρήγορο κλιπ τώρα για δοκιμή εικόνας και ήχου",
+-        "No account needed. Check your setup below — takes 10 seconds." => "Χωρίς λογαριασμό. Ελέγξτε τις ρυθμίσεις παρακάτω — διαρκεί 10 δευτερόλεπτα.",
+-        "Start Clipping" => "Έναρξη καταγραφής",
+-        "Never miss the clip." => "Μην χάσεις κανένα κλιπ.",
+-        "Zero bloat. Zero accounts. Hit" => "Χωρίς bloat. Χωρίς λογαριασμό. Πάτα",
+-        "when something crazy happens." => "όταν γίνει κάτι τρελό.",
+-        "Make it yours." => "Κάνε το δικό σου.",
+-        "Drop in a wallpaper, match your accent, or keep it stealth dark." => "Βάλε ταπετσαρία, διάλεξε χρώμα έμφασης ή κράτα το σκοτεινό.",
+-        "No background image" => "Χωρίς εικόνα φόντου",
+-        "Auto-Adjust Palette" => "Αυτόματη παλέτα",
+-        "Pulls your accent color straight from your wallpaper." => "Επιλέγει αυτόματα χρώμα έμφασης από την ταπετσαρία σου.",
+-        "Pick a background above to unlock auto palette." => "Διάλεξε εικόνα παραπάνω για αυτόματη παλέτα.",
+-        "Accent Color" => "Χρώμα έμφασης",
+-        "Auto from wallpaper" => "Αυτόματα από φόντο",
+-        "Blur" => "Θόλωμα",
+-        "Brightness" => "Φωτεινότητα",
+-        "Clip Length" => "Διάρκεια κλιπ",
+-        "Frame Rate" => "Ρυθμός καρέ",
+-        "Resolution" => "Ανάλυση",
+-        "Toggle Mic" => "Μικρόφωνο",
+-        "Capture Preset" => "Προεπιλογή καταγραφής",
+-        "Lite" => "Ελαφρύ",
+-        "Balanced" => "Ισορροπημένο",
+-        "High" => "Υψηλό",
+-        "Max" => "Μέγιστο",
+-        "Your shortcuts, your way." => "Οι συντομεύσεις σου.",
+-        "Pick a preset or click any keycap to rebind. Press Esc to disable." => "Διάλεξε προεπιλογή ή πάτα ένα πλήκτρο για αλλαγή. Esc για απενεργοποίηση.",
+-        "Rewind Default" => "Προεπιλογή Rewind",
+-        "Save instant replay immediately" => "Άμεση αποθήκευση επανάληψης",
+-        "Mute or unmute mic globally" => "Σίγαση/ενεργοποίηση μικροφώνου",
+-        "Mark a highlight in the active buffer" => "Σημείωση στιγμιότυπου στην εγγραφή",
+-        "Start or stop manual recording" => "Έναρξη ή διακοπή χειροκίνητης εγγραφής",
+-        "READY" => "ΕΤΟΙΜΟ",
+-        "Click to switch microphone" => "Κλικ για αλλαγή μικροφώνου",
+-        "No external clippers detected" => "Δεν βρέθηκαν άλλα προγράμματα κλιπ",
+-        "Checked Medal, ShadowPlay, OBS, SteelSeries, Outplayed, and Game Bar" => "Ελέγχθηκαν: Medal, ShadowPlay, OBS, SteelSeries, Outplayed & Game Bar",
+-        "Hide" => "Απόκρυψη",
+-        "Preview" => "Προεπισκόπηση",
+-        "Capturing Desktop..." => "Καταγραφή επιφάνειας...",
+-        "Auto Clipper" => "Αυτόματο Κλιπ",
+-        "Auto Clips" => "Αυτόματα Κλιπ",
+-        "Auto On" => "Αυτόματο Ενεργό",
+-        "Auto" => "Αυτόματο",
+-        "Auto Clipper is enabled (click to turn off)" => "Το Αυτόματο Κλιπ είναι ενεργό (κλικ για απενεργοποίηση)",
+-        "Auto Clipper is off (click to turn on)" => "Το Αυτόματο Κλιπ είναι ανενεργό (κλικ για ενεργοποίηση)",
+-        "click to toggle" => "κλικ για εναλλαγή",
+-        "Automatically save clips on game events" => "Αυτόματη αποθήκευση κλιπ σε συμβάντα παιχνιδιού",
+-        "CS2 Game State Integration (GSI)" => "CS2 Game State Integration (GSI)",
+-        "Detect CS2 kills, multi-kills, aces, and round wins via local GSI" => "Εντοπισμός kills, multi-kills, aces και νικών γύρου στο CS2 μέσω τοπικού GSI",
+-        "League of Legends Live Client" => "League of Legends Live Client",
+-        "Detect League of Legends kills, multi-kills, and victories via Live Client API" => "Εντοπισμός kills, multi-kills και νικών στο LoL μέσω Live Client API",
+-        "Audio Excitement Spikes" => "Κορυφώσεις έντασης ήχου",
+-        "Trigger clips on sudden game/mic excitement peaks" => "Ενεργοποίηση κλιπ σε απότομες κορυφώσεις ήχου παιχνιδιού/μικροφώνου",
+-        "Kills" => "Kills",
+-        "Save clips for individual eliminations" => "Αποθήκευση κλιπ για μεμονωμένα kills",
+-        "Multi-Kills" => "Multi-Kills",
+-        "Save clips for double kills, triples, and aces" => "Αποθήκευση κλιπ για double, triple kills και aces",
+-        "Wins / Clutch" => "Νίκες / Clutch",
+-        "Save clips for round wins, clutches, and match victories" => "Αποθήκευση κλιπ για νίκες γύρου, clutches και νίκες αγώνα",
+-        "Merge Window" => "Παράθυρο συγχώνευσης",
+-        "Combine consecutive events within this window into one clip" => "Συνδυασμός διαδοχικών συμβάντων σε ένα κλιπ εντός αυτού του παραθύρου",
+-        "Cooldown" => "Χρόνος αναμονής",
+-        "Minimum wait after saving an auto clip before starting another" => "Ελάχιστη αναμονή μετά από ένα αυτόματο κλιπ πριν το επόμενο",
+-        "Auto Clipping" => "Αυτόματο Κλιπάρισμα",
+-        "Automatic Event Detection" => "Αυτόματος Εντοπισμός Συμβάντων",
+-        "Auto Clipping Games" => "Παιχνίδια Αυτόματου Κλιπ",
+-        "Search Games" => "Αναζήτηση παιχνιδιών",
+-        "All games" => "Όλα τα παιχνίδια",
+-        "Available" => "Διαθέσιμα",
+-        "Coming soon" => "Σύντομα",
+-        "Close" => "Κλείσιμο",
+-        "Restore" => "Επαναφορά",
+-        "Maximize" => "Μεγιστοποίηση",
+-        "Minimize" => "Ελαχιστοποίηση",
+-        "Library" => "Βιβλιοθήκη",
+-        "Search clips or games" => "Αναζήτηση κλιπ ή παιχνιδιών",
+-        "of" => "από",
+-        "used" => "σε χρήση",
+-        "Drive" => "Δίσκος",
+-        "Replace" => "Αντικατάσταση",
+-        "Discard your changes?" => "Απόρριψη αλλαγών;",
+-        "You edited {} but didn't save it. The original clip stays the same." => "Επεξεργάστηκες το {} αλλά δεν το αποθήκευσες. Το αρχικό κλιπ μένει ίδιο.",
+-        "Discard" => "Απόρριψη",
+-        "Keep Editing" => "Συνέχεια επεξεργασίας",
+-        "Close editor" => "Κλείσιμο επεξεργασίας",
+-        "Back to library" => "Πίσω στη βιβλιοθήκη",
+-        "Previous" => "Προηγούμενο",
+-        "Edited, not saved" => "Έχει αλλαγές, δεν αποθηκεύτηκε",
+-        "Editing" => "Επεξεργασία",
+-        "Rename" => "Μετονομασία",
+-        "Pause" => "Παύση",
+-        "Play" => "Αναπαραγωγή",
+-        "Space" => "Διάστημα",
+-        "Unmute" => "Με ήχο",
+-        "Mute" => "Σίγαση",
+-        "Exit full screen" => "Έξοδος από πλήρη οθόνη",
+-        "Full screen" => "Πλήρης οθόνη",
+-        "Position" => "Θέση",
+-        "Game" => "Παιχνίδι",
+-        "Created" => "Δημιουργήθηκε",
+-        "Auto Clip" => "Αυτόματο Κλιπ",
+-        "On" => "Ναι",
+-        "Quality" => "Ποιότητα",
+-        "Length" => "Διάρκεια",
+-        "Speed" => "Ταχύτητα",
+-        "Size" => "Μέγεθος",
+-        "Details" => "Λεπτομέρειες",
+-        "Open in Editor" => "Άνοιγμα για επεξεργασία",
+-        "Copied video file to clipboard" => "Το βίντεο αντιγράφηκε στο πρόχειρο",
+-        "Failed to copy video to clipboard" => "Η αντιγραφή του βίντεο απέτυχε",
+-        "Preparing the edited video for the clipboard…" => "Ετοιμάζεται το επεξεργασμένο βίντεο για αντιγραφή…",
+-        "Loading audio tracks…" => "Φόρτωση ήχου…",
+-        "This clip has no sound" => "Αυτό το κλιπ δεν έχει ήχο",
+-        "Split the clip at the playhead" => "Κόβει το κλιπ στο σημείο αναπαραγωγής",
+-        "Split the clip, then click the part to remove" => "Κόψε το κλιπ και μετά κάνε κλικ στο κομμάτι που θα φύγει",
+-        "Unmute Segment" => "Ήχος στο κομμάτι",
+-        "Click a part of the clip or a sound layer first" => "Κάνε πρώτα κλικ σε κομμάτι του κλιπ ή σε ήχο",
+-        "to" => "έως",
+-        "Start" => "Αρχή",
+-        "End" => "Τέλος",
+-        "Solo" => "Μόνο",
+-        "Hear only this layer" => "Άκου μόνο αυτόν τον ήχο",
+-        "Clips & Highlights" => "Κλιπ & Στιγμές",
+-        "Your games" => "Τα παιχνίδια σου",
+-        "Recent Captures" => "Πρόσφατα κλιπ",
+-        "See all clips" => "Όλα τα κλιπ",
+-        "more games" => "ακόμα παιχνίδια",
+-        "OFF" => "ΚΛΕΙΣΤΟ",
+-        "PAUSED" => "ΠΑΥΣΗ",
+-        "CLIPPED" => "ΚΛΙΠ",
+-        "{}m ago" => "πριν {} λ.",
+-        "{}h ago" => "πριν {} ώρ.",
+-        "{}d ago" => "πριν {} ημ.",
+-        "minute" => "λεπτό",
+-        "{} is ready, now go play" => "Το {} είναι έτοιμο, παίξε",
+-        "Rewind is recording. Press this after a good moment to save the last {}" => "Το Rewind γράφει. Πάτησε αυτό μετά από μια καλή στιγμή για να σωθεί: {}",
+-        "Your first clip will show up here" => "Το πρώτο σου κλιπ θα εμφανιστεί εδώ",
+-        "While you play, press this to save the last {}" => "Όσο παίζεις, πάτησε αυτό για να σωθεί: {}",
+-        "Imported" => "Εισαγωγές",
+-        "Your next game" => "Το επόμενο παιχνίδι σου",
+-        "Open it and it shows up here" => "Άνοιξέ το και θα εμφανιστεί εδώ",
+-        "No games yet" => "Κανένα παιχνίδι ακόμα",
+-        "Open a game and Rewind finds it by itself. It will show up here." => "Άνοιξε ένα παιχνίδι και το Rewind θα το βρει μόνο του. Θα εμφανιστεί εδώ.",
+-        "Add a game" => "Προσθήκη παιχνιδιού",
+-        "Import clips" => "Εισαγωγή κλιπ",
+-        "Choose cover picture" => "Επιλογή εξωφύλλου",
+-        "Use latest clip as cover" => "Τελευταίο κλιπ ως εξώφυλλο",
+-        "Record with Rewind" => "Εγγραφή με το Rewind",
+-        "Clip length" => "Διάρκεια κλιπ",
+-        "Microphone" => "Μικρόφωνο",
+-        "Your Library" => "Η βιβλιοθήκη σου",
+-        "No favorites yet" => "Κανένα αγαπημένο ακόμα",
+-        "Click the star on a clip to keep it here" => "Κάνε κλικ στο αστέρι ενός κλιπ για να μείνει εδώ",
+-        "No clips found" => "Δεν βρέθηκαν κλιπ",
+-        "Try another filter or search" => "Δοκίμασε άλλο φίλτρο ή αναζήτηση",
+-        "more" => "ακόμα",
+-        "Search games" => "Αναζήτηση παιχνιδιών",
+-        "Date" => "Ημερομηνία",
+-        "Select" => "Επιλογή",
+-        "Copy" => "Αντιγραφή",
+-        "Clip copied. Press Ctrl+V to share" => "Το κλιπ αντιγράφηκε. Πάτησε Ctrl+V για κοινοποίηση",
+-        "Failed to copy clip to clipboard" => "Η αντιγραφή του κλιπ απέτυχε",
+-        "Send to Discord" => "Αποστολή στο Discord",
+-        "Move to Trash" => "Μεταφορά στον Κάδο",
+-        "permanently?" => "οριστικά;",
+-        "selected" => "επιλεγμένα",
+-        "Hold to Delete" => "Κράτα για διαγραφή",
+-        "Starting recorder" => "Εκκίνηση εγγραφής",
+-        "This takes a few seconds" => "Θέλει λίγα δευτερόλεπτα",
+-        "Recording" => "Εγγραφή",
+-        "Recorder is off" => "Εγγραφή κλειστή",
+-        "Turn it on to save clips" => "Άνοιξέ την για κλιπ",
+-        "Ready to clip" => "Έτοιμο για κλιπ",
+-        "Waiting for game" => "Αναμονή παιχνιδιού",
+-        "Open a game to start" => "Άνοιξε ένα παιχνίδι",
+-        "Save a clip" => "Αποθήκευση κλιπ",
+-        "Stop Recording" => "Διακοπή εγγραφής",
+-        "Long Recording" => "Μεγάλη εγγραφή",
+-        "Video Capture Source" => "Πηγή βίντεο",
+-        "Microphone Source" => "Πηγή μικροφώνου",
+-        "No microphones detected" => "Δεν βρέθηκαν μικρόφωνα",
+-        "Audio Source" => "Πηγή ήχου",
+-        "Waiting for game to be detected" => "Αναμονή για εντοπισμό παιχνιδιού",
+-        "Click to switch to Screen Capture" => "Κλικ για καταγραφή οθόνης",
+-        "Stop Desktop Capture" => "Διακοπή καταγραφής οθόνης",
+-        "Save the last" => "Αποθήκευση των τελευταίων",
+-        "Clipping settings" => "Ρυθμίσεις κλιπ",
+-        "installed" => "εγκατεστημένο",
+-        "is up to date" => "είναι ενημερωμένο",
+-        "is available" => "είναι διαθέσιμη",
+-        "Downloading" => "Λήψη",
+-        "Update failed:" => "Η ενημέρωση απέτυχε:",
+-        "New update available" => "Νέα ενημέρωση",
+-        "Click to see what changed" => "Κλικ για να δεις τι άλλαξε",
+-        "Updates and recent events" => "Ενημερώσεις και συμβάντα",
+-        "Nothing has happened yet" => "Τίποτα ακόμα",
+-        "Exporting" => "Εξαγωγή",
+-        "Too long to encode (trim to <= 10m)" => "Πολύ μεγάλο (κόψε το στα 10 λεπτά)",
+-        "MP4 / MKV clips only" => "Μόνο κλιπ MP4 / MKV",
+-        "RECORDING" => "ΕΓΓΡΑΦΗ",
+-        "CLIPS" => "ΚΛΙΠ",
+-        "IN GAME" => "ΣΤΟ ΠΑΙΧΝΙΔΙ",
+-        "APP" => "ΕΦΑΡΜΟΓΗ",
+-        "Choose how Rewind records your gameplay, from resolution and frame rate to encoder quality." => "Διάλεξε πώς γράφει το Rewind το παιχνίδι σου, από ανάλυση και καρέ μέχρι ποιότητα.",
+-        "CBR Bitrate Target" => "Στόχος bitrate CBR",
+-        "Low-End / Eco Mode" => "Οικονομική λειτουργία",
+-        "VSync / Refresh Rate" => "VSync / Ρυθμός ανανέωσης",
+-        "Control which audio tracks are recorded and how loud they are." => "Διάλεξε ποιοι ήχοι γράφονται και πόσο δυνατά.",
+-        "Game Audio (System Loopback)" => "Ήχος παιχνιδιού (συστήματος)",
+-        "Separate Audio Tracks" => "Ξεχωριστά κανάλια ήχου",
+-        "Custom Keybind Sounds" => "Δικοί σου ήχοι πλήκτρων",
+-        "Choose which games are detected and how Rewind behaves when they launch." => "Διάλεξε ποια παιχνίδια εντοπίζονται και τι κάνει το Rewind όταν ανοίγουν.",
+-        "Choose how clips are captured, saved, and trimmed." => "Διάλεξε πώς γράφονται, σώζονται και κόβονται τα κλιπ.",
+-        "Post-Clip Tail (Instant)" => "Συνέχεια μετά το κλιπ (άμεσα)",
+-        "Auto-Start Screen Capture on Launch" => "Αυτόματη καταγραφή οθόνης στην εκκίνηση",
+-        "Auto-Switch to Game Capture" => "Αυτόματη αλλαγή στο παιχνίδι",
+-        "Clip Aspect Ratio" => "Αναλογία εικόνας κλιπ",
+-        "Automatically clip kills, highlights, and wins across supported games." => "Σώζει μόνο του kills, στιγμές και νίκες στα παιχνίδια που υποστηρίζονται.",
+-        "Enable Auto Clip" => "Ενεργοποίηση αυτόματου κλιπ",
+-        "Loud Moment Detection (Any Game)" => "Εντοπισμός δυνατών στιγμών (όλα τα παιχνίδια)",
+-        "Loud Moment Sensitivity" => "Ευαισθησία δυνατών στιγμών",
+-        "Combine Nearby Moments" => "Ένωση κοντινών στιγμών",
+-        "Wait Between Clips" => "Αναμονή ανάμεσα στα κλιπ",
+-        "What gets clipped" => "Τι γίνεται κλιπ",
+-        "Snipping Tool" => "Αποκόμματα οθόνης",
+-        "Video" => "Βίντεο",
+-        "Clips" => "Κλιπ",
+-        "Clipping & Storage" => "Κλιπ & αποθήκευση",
+-        "Hotkeys & Overlay" => "Πλήκτρα & overlay",
+-        "Appearance" => "Εμφάνιση",
+-        "System" => "Σύστημα",
+-        "Encoder" => "Κωδικοποιητής",
+-        "Advanced" => "Για προχωρημένους",
+-        "Tracks" => "Κανάλια ήχου",
+-        "Saving clips" => "Αποθήκευση κλιπ",
+-        "Colors" => "Χρώματα",
+-        "Keystrokes" => "Πλήκτρα",
+-        "What Your Clips Show" => "Τι δείχνουν τα κλιπ σου",
+-        "Experimental. Shows Q W E R T, A S D F G, Z X C V B, ~, 1 to 5, Shift, Ctrl, Alt, Space, Tab and the mouse buttons in new clips. That is enough to read parts of what you type in a game chat, so check a clip before you share it." => "Πειραματικό. Δείχνει τα Q W E R T, A S D F G, Z X C V B, ~, 1 έως 5, Shift, Ctrl, Alt, Space, Tab και τα κουμπιά του ποντικιού στα νέα κλιπ. Αυτό αρκεί για να διαβάσει κάποιος μέρη από όσα γράφεις στο chat ενός παιχνιδιού, γι' αυτό δες ένα κλιπ πριν το μοιραστείς.",
+-        "Keystroke Corner" => "Γωνία πλήκτρων",
+-        "Choose which corner of the video shows the keys" => "Διάλεξε σε ποια γωνία του βίντεο φαίνονται τα πλήκτρα",
+-        "Keystroke Size" => "Μέγεθος πλήκτρων",
+-        "How big the keys are in the video" => "Πόσο μεγάλα είναι τα πλήκτρα στο βίντεο",
+-        "Keystroke Opacity" => "Αδιαφάνεια πλήκτρων",
+-        "How see-through the keys are" => "Πόσο διαφανή είναι τα πλήκτρα",
+-        "Keystroke Preview" => "Προεπισκόπηση πλήκτρων",
+-        "This is how the keys look in your clips. Pressed keys turn white." => "Έτσι φαίνονται τα πλήκτρα στα κλιπ σου. Τα πατημένα πλήκτρα γίνονται άσπρα.",
+-        "Keystroke Distance" => "Απόσταση πλήκτρων",
+-        "How far the keys are from the edge of the video" => "Πόσο απέχουν τα πλήκτρα από την άκρη του βίντεο",
+-        "Show Mouse Buttons" => "Εμφάνιση κουμπιών ποντικιού",
+-        "Draws a mouse next to the keys. Off shows only the keyboard." => "Σχεδιάζει ένα ποντίκι δίπλα στα πλήκτρα. Ανενεργό δείχνει μόνο το πληκτρολόγιο.",
+-        "Also on Desktop" => "Και στην επιφάνεια εργασίας",
+-        "Shows the keys while you record the Desktop too. Clips can then show parts of passwords and messages you type." => "Δείχνει τα πλήκτρα και όταν γράφεις την επιφάνεια εργασίας. Τα κλιπ μπορεί τότε να δείχνουν μέρη από κωδικούς και μηνύματα που πληκτρολογείς.",
+-        "Not showing right now" => "Δεν εμφανίζονται τώρα",
+-        "Waiting for a game" => "Αναμονή για παιχνίδι",
+-        "You are recording the Desktop. Keys show when Rewind records a game, or turn on Also on Desktop." => "Γράφεις την επιφάνεια εργασίας. Τα πλήκτρα εμφανίζονται όταν το Rewind γράφει ένα παιχνίδι, ή ενεργοποίησε το Και στην επιφάνεια εργασίας.",
+-        "Color Preview" => "Προεπισκόπηση χρωμάτων",
+-        "Changes new recordings only. Your screen and your old clips stay the same." => "Αλλάζει μόνο τις νέες εγγραφές. Η οθόνη και τα παλιά κλιπ σου μένουν ίδια.",
+-        "Contrast" => "Αντίθεση",
+-        "Saturation" => "Κορεσμός",
+-        "Hue" => "Απόχρωση",
+-        "Makes recordings lighter or darker" => "Κάνει τις εγγραφές πιο φωτεινές ή πιο σκούρες",
+-        "The difference between dark and bright areas" => "Η διαφορά ανάμεσα σε σκούρα και φωτεινά σημεία",
+-        "How strong the colors are" => "Πόσο έντονα είναι τα χρώματα",
+-        "Shifts all colors around the color wheel" => "Μετακινεί όλα τα χρώματα στον χρωματικό κύκλο",
+-        "When to clip" => "Πότε γίνεται κλιπ",
+-        "Popup" => "Αναδυόμενη ειδοποίηση",
+-        "Theme" => "Θέμα",
+-        "Profile" => "Προφίλ",
+-        "Background" => "Φόντο",
+-        "Startup & language" => "Εκκίνηση & γλώσσα",
+-        "How long clips are, when Rewind saves them, and where they go." => "Πόσο διαρκούν τα κλιπ, πότε τα αποθηκεύει το Rewind και πού πάνε.",
+-        "Your shortcuts, and what you see while you play." => "Οι συντομεύσεις σου και τι βλέπεις όσο παίζεις.",
+-        "On-demand lossless screenshot capture with zero background usage." => "Στιγμιότυπα οθόνης χωρίς απώλεια, μόνο όταν τα ζητάς.",
+-        "Snipping Hotkey" => "Πλήκτρο αποκόμματος",
+-        "Replace Windows Snip (Win+Shift+S)" => "Αντί για το εργαλείο των Windows (Win+Shift+S)",
+-        "Auto-Copy Lossless Image" => "Αυτόματη αντιγραφή εικόνας",
+-        "Auto-Save Lossless PNG" => "Αυτόματη αποθήκευση PNG",
+-        "Manage where clips are saved and how much disk space they can use." => "Διάλεξε πού σώζονται τα κλιπ και πόσο χώρο πιάνουν.",
+-        "Customize hotkeys for clipping, recording, screenshots, bookmarks, and voice clipping." => "Άλλαξε πλήκτρα για κλιπ, εγγραφή, στιγμιότυπα, σελιδοδείκτες και φωνή.",
+-        "Overlay" => "Ειδοποιήσεις",
+-        "Show a quick on-screen popup when clips are saved or actions happen." => "Δείχνει ένα μικρό παράθυρο όταν σώζεται ένα κλιπ ή γίνεται κάτι.",
+-        "Overlay Mode" => "Τύπος ειδοποίησης",
+-        "Screen Corner" => "Γωνία οθόνης",
+-        "Preview Notification" => "Δοκιμή ειδοποίησης",
+-        "Display Duration" => "Διάρκεια εμφάνισης",
+-        "Opacity" => "Αδιαφάνεια",
+-        "Smooth Animation" => "Ομαλή κίνηση",
+-        "Hide from Recordings" => "Απόκρυψη από εγγραφές",
+-        "Change how Rewind looks, including theme, profile, background, and accent color." => "Άλλαξε την εμφάνιση του Rewind: θέμα, προφίλ, φόντο και χρώμα.",
+-        "Interface Theme" => "Θέμα εμφάνισης",
+-        "App Size" => "Μέγεθος εφαρμογής",
+-        "Background Image / Video" => "Εικόνα / βίντεο φόντου",
+-        "System & Updates" => "Σύστημα & Εκδόσεις",
+-        "Your version, startup, and language." => "Έκδοση, εκκίνηση και γλώσσα.",
+-        "Search Settings" => "Αναζήτηση ρυθμίσεων",
+-        "Nothing found" => "Δεν βρέθηκε τίποτα",
+-        "Measuring..." => "Μέτρηση...",
+-        "Synced live with the recorder pop-up" => "Ίδιο με το παράθυρο εγγραφής",
+-        "Requires HEVC or AV1" => "Θέλει HEVC ή AV1",
+-        "Unsupported on this GPU" => "Δεν υποστηρίζεται από την κάρτα γραφικών",
+-        "Detected on your GPU" => "Βρέθηκε στην κάρτα γραφικών σου",
+-        "Not available on this GPU" => "Δεν υπάρχει σε αυτή την κάρτα γραφικών",
+-        "Higher bitrate keeps more detail and makes bigger files" => "Μεγαλύτερο bitrate κρατά περισσότερη λεπτομέρεια και κάνει μεγαλύτερα αρχεία",
+-        "motion" => "κίνηση",
+-        "Auto-scales playback and pauses heavy UI effects on weak GPUs or battery" => "Μειώνει την αναπαραγωγή και σταματά βαριά εφέ σε αδύναμη κάρτα ή μπαταρία",
+-        "Live UI frame rate matched against your active monitor refresh rate" => "Τα καρέ της εφαρμογής σε σχέση με την οθόνη σου",
+-        "Record Start" => "Έναρξη εγγραφής",
+-        "Record Stop" => "Τέλος εγγραφής",
+-        "Microphone Unmute" => "Μικρόφωνο ανοιχτό",
+-        "Microphone Mute" => "Μικρόφωνο σε σίγαση",
+-        "Preview sound" => "Δοκιμή ήχου",
+-        "Reset to default chime" => "Επαναφορά αρχικού ήχου",
+-        "Default chime" => "Αρχικός ήχος",
+-        "Captures default system audio without touching any game process" => "Γράφει τον ήχο του συστήματος χωρίς να αγγίζει το παιχνίδι",
+-        "Use custom audio files and per-hotkey volumes instead of default chimes" => "Δικά σου αρχεία και ένταση ανά πλήκτρο αντί για τους αρχικούς ήχους",
+-        "audio_diag.log opened from Settings" => "Το audio_diag.log άνοιξε από τις Ρυθμίσεις",
+-        "or" => "ή",
+-        "Remove" => "Αφαίρεση",
+-        "How much gameplay is saved when you press the clip hotkey" => "Πόσο παιχνίδι σώζεται όταν πατάς το πλήκτρο κλιπ",
+-        "Keep recording 5–15 seconds after pressing the clip hotkey" => "Συνεχίζει 5–15 δευτερόλεπτα αφού πατήσεις το πλήκτρο κλιπ",
+-        "Instant (0s)" => "Άμεσα (0 δ.)",
+-        "seconds" => "δευτερόλεπτα",
+-        "Say \"Rewind, clip that\" or \"Rewind, clip it\"" => "Πες \"Rewind, clip that\" ή \"Rewind, clip it\"",
+-        "Listening" => "Ακούει",
+-        "Start desktop capture when Rewind starts (otherwise waits for a game or Desktop)" => "Ξεκινά καταγραφή οθόνης μαζί με το Rewind (αλλιώς περιμένει παιχνίδι ή οθόνη)",
+-        "Switch from Desktop capture to game capture when a game launches" => "Αλλάζει από οθόνη σε παιχνίδι όταν ανοίγει ένα παιχνίδι",
+-        "Keep clips in their native aspect ratio or stretch them to 16:9 in the player" => "Τα κλιπ μένουν όπως είναι ή απλώνονται σε 16:9",
+-        "Keep Original" => "Αρχική",
+-        "Stretch 16:9" => "Σε 16:9",
+-        "Save clips by themselves when something happens in your game" => "Σώζει κλιπ μόνο του όταν γίνεται κάτι στο παιχνίδι",
+-        "Paused, the recorder is off" => "Σε παύση, η εγγραφή είναι κλειστή",
+-        "Auto clip failed" => "Το αυτόματο κλιπ απέτυχε",
+-        "Ready, waiting for triggers" => "Έτοιμο, περιμένει στιγμές",
+-        "Last check" => "Τελευταίος έλεγχος",
+-        "Save a clip when game or mic volume suddenly spikes" => "Σώζει κλιπ όταν ο ήχος δυναμώνει ξαφνικά",
+-        "Uses Valve's official local game events" => "Με τα επίσημα τοπικά συμβάντα της Valve",
+-        "Uses Riot's official local game events" => "Με τα επίσημα τοπικά συμβάντα της Riot",
+-        "Moments this close together become one clip" => "Στιγμές τόσο κοντά γίνονται ένα κλιπ",
+-        "Pause before the next clip is saved" => "Παύση πριν σωθεί το επόμενο κλιπ",
+-        "Pick the moments you want for each game. Click one to turn it on or off." => "Διάλεξε στιγμές για κάθε παιχνίδι. Κάνε κλικ για άνοιγμα ή κλείσιμο.",
+-        "No matching games" => "Κανένα παιχνίδι",
+-        "Official Game Events" => "Επίσημα συμβάντα",
+-        "Game Log Files" => "Αρχεία καταγραφής",
+-        "Screen Detection" => "Εντοπισμός από την οθόνη",
+-        "Audio Highlights" => "Στιγμές από τον ήχο",
+-        "Soon" => "Σύντομα",
+-        "Click to change" => "Κλικ για αλλαγή",
+-        "Save the last minute of gameplay right away" => "Σώζει αμέσως το τελευταίο λεπτό",
+-        "Launch lossless on-demand screenshot overlay" => "Ανοίγει το στιγμιότυπο οθόνης",
+-        "Only runs when triggered by its hotkey or button; exits immediately after" => "Τρέχει μόνο με το πλήκτρο ή το κουμπί του και μετά κλείνει",
+-        "Take Snip" => "Λήψη",
+-        "Custom shortcut to open the snipping overlay" => "Δικό σου πλήκτρο για το στιγμιότυπο",
+-        "Disables the built-in Windows shortcut (sign out or restart Explorer once to apply)" => "Κλείνει τη συντόμευση των Windows (θέλει αποσύνδεση ή επανεκκίνηση του Explorer)",
+-        "Copy pixel-exact PNG + DIB to clipboard when snipping" => "Αντιγράφει την εικόνα ακριβώς ως PNG και DIB",
+-        "Save PNG to" => "Αποθήκευση PNG στο",
+-        "Rescan" => "Νέα σάρωση",
+-        "Look for clips added outside Rewind" => "Ψάχνει κλιπ που μπήκαν εκτός Rewind",
+-        "Drag to the end for no limit" => "Σύρε τέρμα δεξιά για χωρίς όριο",
+-        "No limit" => "Χωρίς όριο",
+-        "Windows Notifications" => "Ειδοποιήσεις Windows",
+-        "Top Left" => "Πάνω αριστερά",
+-        "Top Right" => "Πάνω δεξιά",
+-        "Bottom Left" => "Κάτω αριστερά",
+-        "Bottom Right" => "Κάτω δεξιά",
+-        "Choose how Rewind confirms saved clips and actions" => "Πώς σε ενημερώνει το Rewind για κλιπ και ενέργειες",
+-        "Choose which corner of your screen shows the popup" => "Σε ποια γωνία εμφανίζεται",
+-        "Send a test popup right now to check its position and style" => "Δείχνει τώρα μια δοκιμαστική ειδοποίηση",
+-        "Test Overlay" => "Δοκιμή",
+-        "How long the popup stays on screen" => "Πόση ώρα μένει στην οθόνη",
+-        "How see-through the popup is" => "Πόσο διάφανη είναι",
+-        "Smoothly animate the popup in and out" => "Εμφανίζεται και φεύγει ομαλά",
+-        "Keep the popup invisible in your recorded clips and streams" => "Δεν φαίνεται στα κλιπ και στα streams σου",
+-        "Switch themes instantly. Your settings and clips stay the same" => "Άμεση αλλαγή θέματος. Ρυθμίσεις και κλιπ μένουν ίδια",
+-        "Auto fits your screen. Ctrl + and Ctrl - work too" => "Το Αυτόματο ταιριάζει στην οθόνη σου. Δουλεύουν και τα Ctrl + και Ctrl -",
+-        "The picture shown in Rewind" => "Η εικόνα που φαίνεται στο Rewind",
+-        "Your name" => "Το όνομά σου",
+-        "Optional PNG/JPG/GIF or looping MP4/MOV" => "Προαιρετικά PNG/JPG/GIF ή MP4/MOV σε επανάληψη",
+-        "Choose File..." => "Επιλογή αρχείου...",
+-        "Soften custom background image or video behind cards and navigation" => "Θολώνει την εικόνα ή το βίντεο φόντου",
+-        "Colors the app to match your background picture" => "Χρωματίζει την εφαρμογή όπως το φόντο",
+-        "Choose a background picture above to enable auto palette" => "Διάλεξε εικόνα φόντου πιο πάνω για αυτόματα χρώματα",
+-        "Colors the buttons, toggles, sliders and storage circle" => "Χρωματίζει κουμπιά, διακόπτες, ρυθμιστικά και τον κύκλο αποθήκευσης",
+-        "Custom" => "Δικό σου",
+-        "Close the Rewind window when a game starts and reopen it after you exit the game" => "Κλείνει το παράθυρο όταν ξεκινά παιχνίδι και το ανοίγει ξανά μετά",
+-        "No hotkey" => "Χωρίς πλήκτρο",
+-        "Saved" => "Αποθηκεύτηκε",
+-        "Press a key" => "Πάτησε ένα πλήκτρο",
+-        "Press Esc for no hotkey" => "Πάτησε Esc για κανένα πλήκτρο",
+-        "Now press another key" => "Πάτησε άλλο ένα πλήκτρο",
+-        "Hold to confirm" => "Κράτα για επιβεβαίωση",
+-        "{} removed" => "{} αφαιρέθηκαν",
+-        "Change cover" => "Αλλαγή εξωφύλλου",
+-        "16:9 works best" => "Το 16:9 ταιριάζει καλύτερα",
+-        "Grid view" => "Προβολή πλέγματος",
+-        "List view" => "Προβολή λίστας",
+-        "All" => "Όλα",
+-        "Creator of Rewind" => "Δημιουργός του Rewind",
+-        "Open GitHub" => "Άνοιγμα GitHub",
+-        "Join Discord" => "Μπες στο Discord",
+-        "Open Instagram" => "Άνοιγμα Instagram",
+-        "Created the new UI, the refreshed UI design and the website" => "Δημιούργησε το νέο περιβάλλον, τον ανανεωμένο σχεδιασμό και την ιστοσελίδα",
+-        "Special thank you for their contribution" => "Ιδιαίτερες ευχαριστίες για τη συνεισφορά",
+-        "Project" => "Έργο",
+-        "Credits" => "Συντελεστές",
+-        "Creator" => "Δημιουργός",
+-        "Version" => "Έκδοση",
+-        "Info" => "Πληροφορίες",
+-        "Who made Rewind, and where to find us." => "Ποιοι έφτιαξαν το Rewind και πού θα μας βρεις.",
+-        "How sharp your clips are, and how much space they take." => "Πόσο καθαρά είναι τα κλιπ σου και πόσο χώρο πιάνουν.",
+-        "How long your clips are, and when Rewind saves them." => "Πόσο διαρκούν τα κλιπ σου και πότε τα αποθηκεύει το Rewind.",
+-        "Rewind saves the big moments for you." => "Το Rewind κρατάει τις μεγάλες στιγμές για σένα.",
+-        "Quick on-screen notifications without affecting game performance." => "Γρήγορες ειδοποιήσεις στην οθόνη χωρίς να επηρεάζεται το παιχνίδι.",
+-        "What gets recorded, and how loud it is." => "Τι ηχογραφείται και πόσο δυνατά.",
+-        "Click a shortcut to change it." => "Κάνε κλικ σε μια συντόμευση για να την αλλάξεις.",
+-        "Window-only matching. Never inspects game processes or memory." => "Κοιτάζει μόνο παράθυρα. Ποτέ διεργασίες ή μνήμη παιχνιδιών.",
+-        "Where your clips live, and how much space they can use." => "Πού βρίσκονται τα κλιπ σου και πόσο χώρο μπορούν να πιάσουν.",
+-        "Make Rewind look like yours." => "Κάνε το Rewind δικό σου.",
+-        "What people see on your Discord profile." => "Τι βλέπουν οι άλλοι στο προφίλ σου στο Discord.",
+-        "How Rewind starts and behaves on your PC." => "Πώς ξεκινά και λειτουργεί το Rewind στον υπολογιστή σου.",
+-        "Your version, and what's new." => "Η έκδοσή σου και τα νέα.",
+-        "App" => "Εφαρμογή",
+-        "In game" => "Στο παιχνίδι",
+-        "Capture" => "Καταγραφή",
+-        "Capture source" => "Πηγή καταγραφής",
+-        "Click for recorder options" => "Κάνε κλικ για επιλογές εγγραφής",
+-        "Frame rate" => "Ρυθμός καρέ",
+-        "Recorder" => "Εγγραφή",
+-        "Player" => "Παίκτης",
+-        "Replay" => "Replay",
+-        "Forward" => "Μπροστά",
+-        "Click to start a recording" => "Κλικ για έναρξη εγγραφής",
+-        "Click to stop" => "Κλικ για διακοπή",
+-        "Follows the game you play" => "Ακολουθεί το παιχνίδι που παίζεις",
+-        "Record everything" => "Εγγραφή όλων",
+-        "See what was saved" => "Δες τι αποθηκεύτηκε",
+-        "Waiting For Game" => "Αναμονή παιχνιδιού",
+-        "Recorder Disabled" => "Εγγραφή κλειστή",
+-        "Filter by:" => "Φίλτρο:",
+-        "Toggle Sidebar" => "Πλαϊνή μπάρα",
+-        "COLLECTIONS" => "ΣΥΛΛΟΓΕΣ",
+-        "MORE" => "ΠΕΡΙΣΣΟΤΕΡΑ",
+-        "Settings matching your search." => "Ρυθμίσεις που ταιριάζουν στην αναζήτηση.",
+-        "Trigger Rules" => "Κανόνες",
+-        "Game Event Sources" => "Πηγές συμβάντων",
+-        "Keybind Sounds" => "Ήχοι πλήκτρων",
+-        "Custom audio cues and independent volume per hotkey" => "Δικοί σου ήχοι και ένταση ανά πλήκτρο",
+-        "Browse..." => "Αναζήτηση...",
+-        "Mute microphone" => "Σίγαση μικροφώνου",
+-        "Unmute microphone" => "Ενεργοποίηση μικροφώνου",
+-        "Recent" => "Πρόσφατα",
+-        "Largest" => "Μεγαλύτερα",
+-        "Shortest" => "Συντομότερα",
+-        "Control startup, tray, language, and system-level behavior." => "Εκκίνηση, γλώσσα και συμπεριφορά συστήματος.",
+-        "Check for updates and see what's new in Rewind." => "Έλεγχος για ενημερώσεις και τα νέα του Rewind.",
+-        "Continue Editing" => "Συνέχεια επεξεργασίας",
+-        "Open Releases Page" => "Άνοιγμα σελίδας εκδόσεων",
+-        "No .mp4 or .mkv clips found in that folder" => "Δεν βρέθηκαν κλιπ .mp4 ή .mkv σε αυτόν τον φάκελο",
+-        "Already exporting a clip..." => "Γίνεται ήδη εξαγωγή ενός κλιπ...",
+-        "Original quality export requires an MP4 clip" => "Η εξαγωγή αρχικής ποιότητας θέλει κλιπ MP4",
+-        "Too long to encode (max 10 min) — trim first or use Original Quality" => "Πολύ μεγάλο (έως 10 λεπτά). Κόψε το πρώτα ή διάλεξε αρχική ποιότητα",
+-        "Export cancelled" => "Η εξαγωγή ακυρώθηκε",
+-        "Could not open this background video. Pick another file." => "Δεν άνοιξε αυτό το βίντεο φόντου. Διάλεξε άλλο αρχείο.",
+-        _ => return None,
+-    })
++pub fn tr_dyn(_lang: AppLanguage, en: &str) -> &str {
++    en
+ }
+diff --git a/src/ipc.rs b/src/ipc.rs
+index 535601d..39f470f 100644
+--- a/src/ipc.rs
++++ b/src/ipc.rs
+@@ -90,6 +90,7 @@ pub struct DaemonSnapshot {
+ #[serde(tag = "cmd", content = "payload")]
+ pub enum IpcRequest {
+     GetSnapshot,
++    GetMicLevel,
+     SetReplay(bool),
+     SetMicEnabled(bool),
+     SetAutoClipEnabled(bool),
+@@ -141,6 +142,8 @@ pub struct IpcResponse {
+     pub restarting: bool,
+     #[serde(default)]
+     pub external_sources: Option<Vec<ExternalClipSource>>,
++    #[serde(default)]
++    pub mic_level: Option<f32>,
+ }
+ 
+ impl IpcResponse {
+@@ -152,6 +155,19 @@ impl IpcResponse {
+             snapshot: Some(snapshot),
+             restarting: false,
+             external_sources: None,
++            mic_level: None,
++        }
++    }
++
++    pub fn ok_mic_level(mic_level: f32) -> Self {
++        Self {
++            ok: true,
++            message: None,
++            picked_folder: None,
++            snapshot: None,
++            restarting: false,
++            external_sources: None,
++            mic_level: Some(mic_level),
+         }
+     }
+ 
+@@ -163,6 +179,7 @@ impl IpcResponse {
+             snapshot: None,
+             restarting: false,
+             external_sources: None,
++            mic_level: None,
+         }
+     }
+ }
+diff --git a/src/lib.rs b/src/lib.rs
+index d5e127e..587a027 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -7,7 +7,6 @@ pub mod auto_clip;
+ pub mod capture;
+ pub mod config;
+ #[cfg(feature = "media")]
+-pub mod discord_rpc;
+ #[cfg(feature = "media")]
+ pub mod enhance;
+ pub mod game_detector;
+diff --git a/src/state.rs b/src/state.rs
+index 9b81164..b26797e 100644
+--- a/src/state.rs
++++ b/src/state.rs
+@@ -141,7 +141,6 @@ pub enum ActivePopup {
+     SettingsMusicApp,
+     SettingsCustomGameApp,
+     SettingsIgnoredGameApp,
+-    SettingsLanguage,
+     SettingsOverlayMode,
+     SettingsOverlayPosition,
+     SettingsKeystrokeCorner,
+@@ -435,6 +434,9 @@ pub struct RewindUiState {
+     pub snapshot_loaded: bool,
+     pub daemon_connecting_since: Option<f64>,
+     pub last_poll_secs: f64,
++    pub mic_level: f32,
++    last_meter_poll_secs: f64,
++    meter_inflight: Arc<AtomicBool>,
+ 
+     pub active_tab: NavTab,
+     pub history: Vec<NavTab>,
+@@ -656,13 +658,17 @@ impl RewindUiState {
+         let (avatar_tx, avatar_rx) = mpsc::channel::<(String, Option<ColorImage>)>();
+         let (reveal_tx, reveal_rx) = mpsc::channel::<bool>();
+         let snapshot_inflight = Arc::new(AtomicBool::new(false));
++        let meter_inflight = Arc::new(AtomicBool::new(false));
+         let ipc_mutations_inflight = Arc::new(AtomicU32::new(0));
+         if spawn_ipc_worker {
+             let inflight_bg = Arc::clone(&snapshot_inflight);
++            let meter_bg = Arc::clone(&meter_inflight);
+             let mutations_bg = Arc::clone(&ipc_mutations_inflight);
+             struct IpcFlagGuard {
+                 is_snap: bool,
++                is_meter: bool,
+                 inflight: Arc<AtomicBool>,
++                meter: Arc<AtomicBool>,
+                 mutations: Arc<AtomicU32>,
+                 armed: bool,
+             }
+@@ -671,6 +677,8 @@ impl RewindUiState {
+                     if self.armed {
+                         if self.is_snap {
+                             self.inflight.store(false, Ordering::Release);
++                        } else if self.is_meter {
++                            self.meter.store(false, Ordering::Release);
+                         } else {
+                             self.mutations.fetch_sub(1, Ordering::AcqRel);
+                         }
+@@ -680,9 +688,12 @@ impl RewindUiState {
+             thread::spawn(move || {
+                 while let Ok(req) = req_rx.recv() {
+                     let is_snap = matches!(req, IpcRequest::GetSnapshot);
++                    let is_meter = matches!(req, IpcRequest::GetMicLevel);
+                     let mut guard = IpcFlagGuard {
+                         is_snap,
++                        is_meter,
+                         inflight: Arc::clone(&inflight_bg),
++                        meter: Arc::clone(&meter_bg),
+                         mutations: Arc::clone(&mutations_bg),
+                         armed: true,
+                     };
+@@ -700,6 +711,8 @@ impl RewindUiState {
+                     guard.armed = false;
+                     if is_snap {
+                         inflight_bg.store(false, Ordering::Release);
++                    } else if is_meter {
++                        meter_bg.store(false, Ordering::Release);
+                     } else {
+                         mutations_bg.fetch_sub(1, Ordering::AcqRel);
+                     }
+@@ -716,6 +729,9 @@ impl RewindUiState {
+             daemon_connected: connected,
+             snapshot_loaded: false,
+             last_poll_secs: 0.0,
++            mic_level: 0.0,
++            last_meter_poll_secs: 0.0,
++            meter_inflight,
+             snapshot_inflight,
+             ipc_mutations_inflight,
+ 
+@@ -925,7 +941,7 @@ impl RewindUiState {
+     }
+ 
+     pub fn send_async(&self, req: IpcRequest) {
+-        let is_mutation = !matches!(req, IpcRequest::GetSnapshot);
++        let is_mutation = !matches!(req, IpcRequest::GetSnapshot | IpcRequest::GetMicLevel);
+         if is_mutation {
+             self.ipc_mutations_inflight.fetch_add(1, Ordering::AcqRel);
+         }
+@@ -1158,6 +1174,9 @@ impl RewindUiState {
+                             self.apply_snapshot(snap, now_secs);
+                         }
+                     }
++                    if let Some(level) = resp.mic_level {
++                        self.mic_level = level;
++                    }
+                     if let Some(sources) = resp.external_sources {
+                         self.external_selected = vec![true; sources.len()];
+                         self.external_sources = sources;
+@@ -1317,6 +1336,17 @@ impl RewindUiState {
+             self.last_poll_secs = now_secs;
+             self.send_async(IpcRequest::GetSnapshot);
+         }
++        let meter_visible = self.active_tab == NavTab::Settings
++            && self.settings_category == SettingsCategory::Audio
++            && self.snapshot.capture_active
++            && self.snapshot.config.mic_enabled;
++        if meter_visible
++            && now_secs - self.last_meter_poll_secs >= 0.08
++            && !self.meter_inflight.swap(true, Ordering::AcqRel)
++        {
++            self.last_meter_poll_secs = now_secs;
++            self.send_async(IpcRequest::GetMicLevel);
++        }
+         let repaint_ms = if !self.daemon_connected || self.restarting_from_pid.is_some() {
+             120
+         } else if minimized || !focused {
+diff --git a/src/ui.rs b/src/ui.rs
+index bf1fcd1..7f6449a 100644
+--- a/src/ui.rs
++++ b/src/ui.rs
+@@ -3944,77 +3944,11 @@ fn render_medal_card(
+         ui.ctx()
+             .data_mut(|d| d.insert_temp(Id::new("medal_card_hover_seen"), true));
+     }
+-    if ptr_over && state.card_hover_id != Some(clip.id) {
+-        state.card_hover_id = Some(clip.id);
+-        state.card_hover_since = grid.now_secs;
+-        state.clear_card_preview();
+-    }
+-    if !ptr_over && state.card_hover_id == Some(clip.id) {
++    if state.card_hover_id == Some(clip.id) && !ptr_over {
+         state.card_hover_id = None;
+         state.clear_card_preview();
+     }
+-    let preview_active = state.card_hover_id == Some(clip.id)
+-        && !grid.selection_active
+-        && (grid.now_secs - state.card_hover_since) >= 0.55;
+-    if state.card_hover_id == Some(clip.id) {
+-        if preview_active {
+-            if state.card_preview_path.as_deref() != Some(clip.file_path.as_str()) {
+-                let max_w = ((card_w * ui.ctx().pixels_per_point()) as u32).clamp(480, 960);
+-                state.card_preview = rewind::player::PreviewPlaybackDecoder::open(
+-                    std::path::Path::new(&clip.file_path),
+-                    max_w,
+-                    Some(ui.ctx().clone()),
+-                );
+-                state.card_preview_audio = if state.card_preview_muted {
+-                    None
+-                } else {
+-                    rewind::player::PreviewAudioPlayer::start(
+-                        std::path::Path::new(&clip.file_path),
+-                        clip.duration_secs,
+-                    )
+-                };
+-                state.card_preview_path = Some(clip.file_path.clone());
+-                state.card_preview_tex = None;
+-            }
+-            let mut got = None;
+-            if let Some(dec) = &state.card_preview {
+-                got = dec.take_latest();
+-            }
+-            if let Some((_seq, w, h, rgba)) = got {
+-                let sz = [w as usize, h as usize];
+-                let img = egui::ColorImage::from_rgba_unmultiplied(sz, &rgba);
+-                match state.card_preview_tex.as_mut() {
+-                    Some((p, tex)) if p == &clip.file_path && tex.size() == sz => {
+-                        tex.set(img, egui::TextureOptions::LINEAR);
+-                    }
+-                    _ => {
+-                        let tex = ui.ctx().load_texture(
+-                            format!("card_preview_{}", clip.id),
+-                            img,
+-                            egui::TextureOptions::LINEAR,
+-                        );
+-                        state.card_preview_tex = Some((clip.file_path.clone(), tex));
+-                    }
+-                }
+-            }
+-            ui.ctx().request_repaint();
+-        } else {
+-            ui.ctx().request_repaint();
+-        }
+-    }
+-    let preview_tex = if preview_active {
+-        state
+-            .card_preview_tex
+-            .as_ref()
+-            .filter(|(p, _)| p == &clip.file_path)
+-            .map(|(_, t)| t.clone())
+-    } else {
+-        None
+-    };
+-    let thumb_tex = match preview_tex {
+-        Some(t) => Some(t),
+-        None => state.get_or_load_thumbnail(ui.ctx(), &clip.thumb_path),
+-    };
++    let thumb_tex = state.get_or_load_thumbnail(ui.ctx(), &clip.thumb_path);
+     let thumb_fade = ui.ctx().animate_bool_with_time(
+         Id::new(("medal_thumb_fade", clip.id)),
+         thumb_tex.is_some(),
+@@ -4161,68 +4095,6 @@ fn render_medal_card(
+         );
+     }
+ 
+-    let mut mute_clicked = false;
+-    if hover_t > 0.01 {
+-        let mute_c = Pos2::new(thumb_rect.left() + 20.0, thumb_rect.bottom() - 20.0);
+-        let mute_hit = Rect::from_center_size(mute_c, Vec2::splat(36.0));
+-        let mute_resp = ui.interact(
+-            mute_hit,
+-            Id::new(("medal_mute", slot.salt, clip.id)),
+-            Sense::click(),
+-        );
+-        let mute_h = ui.ctx().animate_bool_with_time(
+-            Id::new(("medal_mute_h", slot.salt, clip.id)),
+-            mute_resp.hovered(),
+-            0.12,
+-        );
+-        let p = ui.painter();
+-        let fill_a = ((150.0 + 35.0 * mute_h) * hover_t) as u8;
+-        p.circle_filled(mute_c, 14.0, Color32::from_rgba_unmultiplied(10, 10, 12, fill_a));
+-        let glyph_col = Color32::from_rgba_unmultiplied(255, 255, 255, (255.0 * hover_t) as u8);
+-        if state.card_preview_muted {
+-            paint_medal_svg(
+-                p,
+-                mute_c,
+-                18.0,
+-                glyph_col,
+-                MEDAL_SVG_VOL_MUTED_VERTS,
+-                MEDAL_SVG_VOL_MUTED_TRIS,
+-            );
+-        } else {
+-            paint_medal_svg(
+-                p,
+-                mute_c,
+-                18.0,
+-                glyph_col,
+-                MEDAL_SVG_VOL_HIGH_VERTS,
+-                MEDAL_SVG_VOL_HIGH_TRIS,
+-            );
+-        }
+-        let mute_tip = if state.card_preview_muted {
+-            "Unmute"
+-        } else {
+-            "Mute"
+-        };
+-        mute_clicked = mute_resp
+-            .on_hover_text(mute_tip)
+-            .on_hover_cursor(CursorIcon::PointingHand)
+-            .clicked();
+-    }
+-    if mute_clicked {
+-        state.card_preview_muted = !state.card_preview_muted;
+-        if state.card_preview_muted {
+-            state.card_preview_audio = None;
+-        } else if preview_active
+-            && state.card_preview_audio.is_none()
+-            && state.card_preview_path.as_deref() == Some(clip.file_path.as_str())
+-        {
+-            state.card_preview_audio = rewind::player::PreviewAudioPlayer::start(
+-                std::path::Path::new(&clip.file_path),
+-                clip.duration_secs,
+-            );
+-        }
+-    }
+-
+     let footer_top = thumb_rect.bottom() + 10.0;
+     let tile = Rect::from_min_size(
+         Pos2::new(card_rect.left(), footer_top),
+@@ -4288,9 +4160,6 @@ fn render_medal_card(
+         state.dispatch_ipc(IpcRequest::ToggleFavorite { id: clip.id }, grid.now_secs);
+         return true;
+     }
+-    if mute_clicked {
+-        return true;
+-    }
+     if card_resp.secondary_clicked() {
+         if let Some(pos) = ui.ctx().pointer_interact_pos() {
+             state.clip_context_menu = Some((clip.id, pos));
+@@ -6820,7 +6689,6 @@ fn settings_medal_icon(cat: SettingsCategory) -> UiIcon {
+         SettingsCategory::Games => UiIcon::Grid,
+         SettingsCategory::Storage => UiIcon::Folder,
+         SettingsCategory::Personalization => UiIcon::Palette,
+-        SettingsCategory::Discord => UiIcon::Codec,
+         SettingsCategory::System => UiIcon::Gear,
+         SettingsCategory::Updates => UiIcon::Bell,
+         SettingsCategory::Info => UiIcon::Link,
+@@ -8211,11 +8079,7 @@ fn render_settings(
+                             rewind::i18n::tr(lang, "Voice Clip Trigger (\"Rewind, clip that\")"),
+                             &format!(
+                                 "{} · {voice_status}",
+-                                match lang {
+-                                    rewind::config::AppLanguage::Deutsch => "Sag \"Rewind, clip das\" oder \"Rewind, clip that\"",
+-                                    rewind::config::AppLanguage::Greek => "Πείτε \"Rewind, κόψε το\" ή \"Rewind, clip that\"",
+-                                    rewind::config::AppLanguage::English => "Say \"Rewind, clip that\" or \"Rewind, clip it\"",
+-                                }
++                                "Say \"Rewind, clip that\" or \"Rewind, clip it\""
+                             ),
+                             |ui| {
+                                 if toggle_switch(
+@@ -10235,25 +10099,6 @@ fn render_settings(
+                             });
+                         });
+ 
+-                        settings_divider(ui);
+-
+-                        settings_row(
+-                            ui,
+-                            UiIcon::Codec,
+-                            Color32::from_rgb(88, 101, 242),
+-                            "Show Activity on Discord",
+-                            "Displays active game and Instant Replay status on your Discord profile",
+-                            |ui| {
+-                                if toggle_switch(
+-                                    ui,
+-                                    "discord_rpc_switch",
+-                                    &mut state.snapshot.config.discord_rich_presence,
+-                                    accent.color(),
+-                                ) {
+-                                    cfg_changed = true;
+-                                }
+-                            },
+-                        );
+                     });
+                     ui.add_space(20.0);
+                 }
+@@ -10630,33 +10475,6 @@ fn render_settings(
+                     let lang = state.snapshot.config.language;
+                     settings_section_header(ui, "Startup & language", None);
+                     settings_card(ui, |ui| {
+-                        settings_row(
+-                            ui,
+-                            UiIcon::Gear,
+-                            accent.color(),
+-                            tr_sys(lang, "Language"),
+-                            tr_sys(lang, "Choose display language for Rewind"),
+-                            |ui| {
+-                                let resp = dropdown_pill(
+-                                    ui,
+-                                    lang.label(),
+-                                    None,
+-                                    None,
+-                                    state.active_popup == ActivePopup::SettingsLanguage,
+-                                    184.0,
+-                                );
+-                                if resp.clicked() {
+-                                    state.toggle_popup(ActivePopup::SettingsLanguage);
+-                                    pop.toggled_this_frame = true;
+-                                }
+-                                if state.active_popup == ActivePopup::SettingsLanguage {
+-                                    pop.anchor = Some(resp.rect);
+-                                }
+-                            },
+-                        );
+-
+-                        settings_divider(ui);
+-
+                         settings_row(
+                             ui,
+                             UiIcon::Gear,
+@@ -10937,7 +10755,6 @@ fn render_active_popover(
+         | ActivePopup::SettingsVoiceApp
+         | ActivePopup::SettingsMusicApp => (240.0, true),
+         ActivePopup::SettingsCustomGameApp | ActivePopup::SettingsIgnoredGameApp => (284.0, true),
+-        ActivePopup::SettingsLanguage => (184.0, true),
+         ActivePopup::SettingsOverlayMode => (196.0, true),
+         ActivePopup::SettingsOverlayPosition
+         | ActivePopup::SettingsKeystrokeCorner => (154.0, true),
+@@ -12289,16 +12106,6 @@ fn render_active_popover(
+                                     });
+                             }
+                         }
+-                        ActivePopup::SettingsLanguage => {
+-                            for lang in rewind::config::AppLanguage::ALL {
+-                                let sel = state.snapshot.config.language == lang;
+-                                if popover_check_item(ui, lang.label(), None, sel, accent) {
+-                                    state.snapshot.config.language = lang;
+-                                    state.push_config_update(now_secs);
+-                                    state.active_popup = ActivePopup::None;
+-                                }
+-                            }
+-                        }
+                         ActivePopup::None => {}
+                     }
+                 });
+@@ -14136,7 +13943,46 @@ fn render_clip_modal(ctx: &egui::Context, state: &mut RewindUiState, now_secs: f
+                                     now_secs,
+                                 );
+                             }
++                            ui.add_space(6.0);
++                            mic_level_row(
++                                ui,
++                                state.mic_level,
++                                accent.color(),
++                                state.snapshot.capture_active,
++                            );
++                            ui.add_space(4.0);
++                            settings_row(
++                                ui,
++                                UiIcon::Mic,
++                                text_muted(),
++                                "Automatic Mic Gain",
++                                "Boosts quiet microphones to your target level and limits peaks (max +34 dB)",
++                                |ui| {
++                                    if toggle_switch(
++                                        ui,
++                                        "mic_agc_switch",
++                                        &mut state.snapshot.config.mic_auto_gain,
++                                        accent.color(),
++                                    ) {
++                                        cfg_changed = true;
++                                    }
++                                },
++                            );
+                         });
++                        ui.add_enabled_ui(
++                            state.snapshot.config.mic_enabled
++                                && state.snapshot.config.mic_auto_gain,
++                            |ui| {
++                                if target_level_row(
++                                    ui,
++                                    "mic_agc_level_slider",
++                                    &mut state.snapshot.config.mic_agc_level,
++                                    accent.color(),
++                                ) {
++                                    cfg_changed = true;
++                                }
++                            },
++                        );
+ 
+                     ui.add_space(18.0);
+                     ui.label(RichText::new("GAME").font(ui_semibold(10.5)).color(Color32::from_rgb(142, 142, 147)));
+@@ -16420,6 +16266,83 @@ fn custom_sound_row(
+     changed
+ }
+ 
++fn target_level_row(ui: &mut Ui, id_salt: &str, vol: &mut u32, accent: Color32) -> bool {
++    let mut changed = false;
++    ui.horizontal(|ui| {
++        ui.add_space(44.0);
++        ui.label(RichText::new(tr_ui("Target Loudness")).size(11.0).color(text_muted()));
++        ui.add_space(8.0);
++        let slider_w = (ui.available_width() - 48.0).max(120.0);
++        ui.allocate_ui(Vec2::new(slider_w, 18.0), |ui| {
++            let mut v = *vol as f32;
++            if custom_slider(ui, id_salt, &mut v, 0.0, 100.0, accent) {
++                *vol = v.round() as u32;
++                changed = true;
++            }
++        });
++        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
++            ui.label(RichText::new(format!("{}%", *vol)).size(12.0).color(text_primary()));
++        });
++    });
++    changed
++}
++
++fn mic_level_row(ui: &mut Ui, level: f32, accent: Color32, capture_active: bool) {
++    let level = if level.is_finite() { level.clamp(0.0, 1.0) } else { 0.0 };
++    let db = if level > 0.0005 {
++        20.0 * level.log10()
++    } else {
++        -60.0
++    };
++    let frac = ((db + 60.0) / 60.0).clamp(0.0, 1.0);
++    let db_text = format!("{:.0} dB", db.round());
++    ui.horizontal(|ui| {
++        ui.add_space(44.0);
++        ui.label(RichText::new(tr_ui("Mic Level")).size(11.0).color(text_muted()));
++        ui.add_space(8.0);
++        let slider_w = (ui.available_width() - 48.0).max(120.0);
++        ui.allocate_ui(Vec2::new(slider_w, 18.0), |ui| {
++            let (rect, _) =
++                ui.allocate_exact_size(Vec2::new(ui.available_width().max(60.0), 18.0), Sense::hover());
++            let track_r = Rect::from_min_max(
++                Pos2::new(rect.left() + 6.0, rect.center().y - 3.0),
++                Pos2::new(rect.right() - 6.0, rect.center().y + 3.0),
++            );
++            ui.painter()
++                .rect_filled(track_r, Rounding::same(3.0), track_bg());
++            if frac > 0.001 {
++                let fill_r = Rect::from_min_max(
++                    track_r.left_top(),
++                    Pos2::new(track_r.left() + frac * track_r.width(), track_r.bottom()),
++                );
++                let fill_color = if db > -3.0 {
++                    Color32::from_rgb(232, 96, 96)
++                } else if db > -12.0 {
++                    Color32::from_rgb(236, 190, 92)
++                } else {
++                    accent
++                };
++                ui.painter()
++                    .rect_filled(fill_r, Rounding::same(3.0), fill_color);
++            }
++        });
++        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
++            ui.label(RichText::new(db_text).size(12.0).color(text_primary()));
++        });
++    });
++    if !capture_active {
++        ui.horizontal(|ui| {
++            ui.add_space(44.0);
++            ui.label(
++                RichText::new(tr_ui("Start replay to see your mic level"))
++                    .size(10.0)
++                    .color(text_muted()),
++            );
++        });
++    }
++    ui.ctx().request_repaint_after(std::time::Duration::from_millis(80));
++}
++
+ fn volume_row(ui: &mut Ui, id_salt: &str, vol: &mut u32, accent: Color32) -> bool {
+     let mut changed = false;
+     ui.horizontal(|ui| {
+@@ -19595,31 +19518,6 @@ fn render_onboarding_and_tour(ctx: &egui::Context, state: &mut RewindUiState, no
+                                     state.snapshot.config.onboarding_completed = true;
+                                     state.push_config_update(now_secs);
+                                 }
+-                                ui.add_space(10.0);
+-                                let lang_code = match state.snapshot.config.language {
+-                                    rewind::config::AppLanguage::English => "EN",
+-                                    rewind::config::AppLanguage::Deutsch => "DE",
+-                                    rewind::config::AppLanguage::Greek => "EL",
+-                                };
+-                                let lang_resp = ui.add(
+-                                    egui::Label::new(
+-                                        RichText::new(lang_code).size(11.0).strong().color(text_muted()),
+-                                    )
+-                                    .sense(Sense::click()),
+-                                );
+-                                if lang_resp
+-                                    .on_hover_cursor(CursorIcon::PointingHand)
+-                                    .on_hover_text(state.snapshot.config.language.label())
+-                                    .clicked()
+-                                {
+-                                    let idx = rewind::config::AppLanguage::ALL
+-                                        .iter()
+-                                        .position(|l| *l == state.snapshot.config.language)
+-                                        .unwrap_or(0);
+-                                    state.snapshot.config.language = rewind::config::AppLanguage::ALL
+-                                        [(idx + 1) % rewind::config::AppLanguage::ALL.len()];
+-                                    state.push_config_update(now_secs);
+-                                }
+                             });
+                         });
+                         ui.add_space(14.0);
+diff --git a/src/ui/v1/library.rs b/src/ui/v1/library.rs
+index 3a7ddcc..6da125f 100644
+--- a/src/ui/v1/library.rs
++++ b/src/ui/v1/library.rs
+@@ -604,58 +604,15 @@ fn update_preview(
+     width: f32,
+     now_secs: f64,
+ ) -> Option<TextureHandle> {
++    let _ = (width, selecting);
+     let current = state.card_hover_id == Some(clip.id);
+     if over != current {
+         state.card_hover_id = over.then_some(clip.id);
+         state.card_hover_since = now_secs;
+         state.clear_card_preview();
+     }
+-    if !over || selecting {
+-        return None;
+-    }
+-    let wait = 0.55 - (now_secs - state.card_hover_since);
+-    if wait > 0.0 {
+-        ui.ctx()
+-            .request_repaint_after(std::time::Duration::from_secs_f64(wait));
+-        return None;
+-    }
+-    let path = std::path::Path::new(&clip.file_path);
+-    if state.card_preview_path.as_deref() != Some(clip.file_path.as_str()) {
+-        let max_w = ((width * ui.ctx().pixels_per_point()) as u32).clamp(480, 960);
+-        state.card_preview =
+-            rewind::player::PreviewPlaybackDecoder::open(path, max_w, Some(ui.ctx().clone()));
+-        state.card_preview_audio = if state.card_preview_muted {
+-            None
+-        } else {
+-            rewind::player::PreviewAudioPlayer::start(path, clip.duration_secs)
+-        };
+-        state.card_preview_path = Some(clip.file_path.clone());
+-        state.card_preview_tex = None;
+-    }
+-    let frame = state.card_preview.as_ref().and_then(|d| d.take_latest());
+-    if let Some((_, w, h, rgba)) = frame {
+-        let size = [w as usize, h as usize];
+-        let image = egui::ColorImage::from_rgba_unmultiplied(size, &rgba);
+-        match state.card_preview_tex.as_mut() {
+-            Some((p, tex)) if p == &clip.file_path && tex.size() == size => {
+-                tex.set(image, egui::TextureOptions::LINEAR);
+-            }
+-            _ => {
+-                let tex = ui.ctx().load_texture(
+-                    format!("card_preview_{}", clip.id),
+-                    image,
+-                    egui::TextureOptions::LINEAR,
+-                );
+-                state.card_preview_tex = Some((clip.file_path.clone(), tex));
+-            }
+-        }
+-    }
+-    ui.ctx().request_repaint();
+-    state
+-        .card_preview_tex
+-        .as_ref()
+-        .filter(|(p, _)| p == &clip.file_path)
+-        .map(|(_, t)| t.clone())
++    let _ = ui;
++    None
+ }
+ 
+ pub fn round_button(ui: &Ui, center: Pos2, id: Id, icon: Icon, label: &str, alpha: f32) -> Hit {
+@@ -830,31 +787,6 @@ fn clip_card(
+         }
+         tip(hit.resp, tr_ui(label), "");
+     }
+-    if show > 0.01 && !list {
+-        let center = Pos2::new(picture.left() + 25.0, picture.bottom() - 25.0);
+-        let (icon, label) = if state.card_preview_muted {
+-            (Icon::SoundOff, "Unmute")
+-        } else {
+-            (Icon::SoundOn, "Mute")
+-        };
+-        let hit = round_button(ui, center, id.with("mute"), icon, tr_ui(label), show);
+-        if hit.clicked() {
+-            state.card_preview_muted = !state.card_preview_muted;
+-            state.card_preview_audio = if !state.card_preview_muted
+-                && state.card_preview_path.as_deref() == Some(clip.file_path.as_str())
+-            {
+-                rewind::player::PreviewAudioPlayer::start(
+-                    std::path::Path::new(&clip.file_path),
+-                    clip.duration_secs,
+-                )
+-            } else {
+-                None
+-            };
+-            used = true;
+-        }
+-        tip(hit.resp, tr_ui(label), "");
+-    }
+-
+     if refresh() {
+         card_text(ui, state, clip, &title, rect, picture, list);
+     } else {
+diff --git a/src/ui/v1/settings.rs b/src/ui/v1/settings.rs
+index 0137644..74aaa25 100644
+--- a/src/ui/v1/settings.rs
++++ b/src/ui/v1/settings.rs
+@@ -2,7 +2,7 @@ use super::*;
+ use rewind::audio::SoundCueKind;
+ use rewind::ipc::DaemonSnapshot;
+ use rewind::config::{
+-    AppLanguage, AutoClipGameSpec, AutoClipSensitivity, ColorAdjust, EcoMode, KeystrokeConfig,
++    AutoClipGameSpec, AutoClipSensitivity, ColorAdjust, EcoMode, KeystrokeConfig,
+     OverlayMode, OverlayPosition, SharpenLevel,
+ };
+ 
+@@ -170,7 +170,6 @@ pub static PAGES: [Page; 8] = [
+             "Profile",
+             "Profile Picture",
+             "Display Name",
+-            "Show Activity on Discord",
+             "Background",
+             "Background Image / Video",
+             "Background Blur",
+@@ -188,8 +187,7 @@ pub static PAGES: [Page; 8] = [
+         title: "System",
+         text: "How Rewind starts and behaves on your PC.",
+         rows: &[
+-            "Startup & language",
+-            "Language",
++            "Startup",
+             "Start with Windows",
+             "Auto-Start Screen Capture on Launch",
+             "Close UI on Game Launch",
+@@ -1385,6 +1383,8 @@ fn audio(ui: &mut Ui, state: &mut RewindUiState) -> bool {
+     let outputs = state.snapshot.audio_outputs.clone();
+     let inputs = state.snapshot.audio_inputs.clone();
+     let apps = app_choices(state);
++    let mic_level = state.mic_level;
++    let capture_active = state.snapshot.capture_active;
+     let cfg = &mut state.snapshot.config;
+     section(ui, "Recording", None);
+     card(ui, |ui| {
+@@ -1410,6 +1410,21 @@ fn audio(ui: &mut Ui, state: &mut RewindUiState) -> bool {
+         );
+         changed |= edited || picked.is_some();
+         cfg.mic_device = picked.unwrap_or(current);
++        changed |= switch_row(
++            ui,
++            "Automatic Mic Gain",
++            "Boosts quiet microphones to your target level and limits peaks (max +34 dB)",
++            &mut cfg.mic_auto_gain,
++        );
++        if cfg.mic_enabled && cfg.mic_auto_gain {
++            let title = "Target Loudness";
++            let mut v = cfg.mic_agc_level as f32;
++            if slider_row(ui, title, &mut v, 0.0..=100.0, 1.0, |v| format!("{v:.0}%")) {
++                cfg.mic_agc_level = v.round() as u32;
++                changed = true;
++            }
++        }
++        mic_meter_row(ui, mic_level, capture_active);
+     });
+     section(ui, "Tracks", None);
+     card(ui, |ui| {
+@@ -1481,6 +1496,48 @@ fn audio(ui: &mut Ui, state: &mut RewindUiState) -> bool {
+     changed
+ }
+ 
++fn mic_meter_row(ui: &mut Ui, level: f32, capture_active: bool) {
++    let level = if level.is_finite() { level.clamp(0.0, 1.0) } else { 0.0 };
++    let db = if level > 0.0005 {
++        20.0 * level.log10()
++    } else {
++        -60.0
++    };
++    let frac = ((db + 60.0) / 60.0).clamp(0.0, 1.0);
++    let hint = if capture_active { "" } else { "Start replay to see your mic level" };
++    row(ui, "Mic Level", hint, |ui| {
++        let (text_rect, _) = ui.allocate_exact_size(Vec2::new(56.0, 20.0), Sense::hover());
++        ui.add_space(2.0);
++        let (rect, _) = ui.allocate_exact_size(Vec2::new(220.0, 18.0), Sense::hover());
++        let line = Rect::from_center_size(rect.center(), Vec2::new(rect.width(), pick(4.0, 5.0)));
++        let p = ui.painter();
++        p.rect_filled(line, Rounding::same(line.height() * 0.5), on_card(track()));
++        if frac > 0.001 {
++            let fill = Rect::from_min_max(
++                line.min,
++                Pos2::new(line.left() + line.width() * frac, line.bottom()),
++            );
++            let color = if db > -3.0 {
++                Color32::from_rgb(232, 96, 96)
++            } else if db > -12.0 {
++                Color32::from_rgb(236, 190, 92)
++            } else {
++                accent().main
++            };
++            p.rect_filled(fill, Rounding::same(line.height() * 0.5), color);
++        }
++        text_right(
++            ui,
++            text_rect.right(),
++            text_rect.center().y,
++            &format!("{db:.0} dB"),
++            label_font(),
++            ink(),
++        );
++    });
++    ui.ctx().request_repaint_after(std::time::Duration::from_millis(80));
++}
++
+ fn put_entry(raw: &str, list: &mut Vec<String>, other: &mut Vec<String>) -> bool {
+     let entry = normalize_game_entry(raw);
+     if entry.is_empty() {
+@@ -2367,12 +2424,6 @@ fn appearance(ui: &mut Ui, state: &mut RewindUiState, now_secs: f64) -> bool {
+             let hint = tr_ui("Your name");
+             changed |= text_field(ui, id, 220.0, &mut cfg.profile_name, hint, false).changed();
+         });
+-        changed |= switch_row(
+-            ui,
+-            "Show Activity on Discord",
+-            "Displays active game and Instant Replay status on your Discord profile",
+-            &mut cfg.discord_rich_presence,
+-        );
+     });
+     section(ui, "Background", None);
+     card(ui, |ui| {
+@@ -2558,19 +2609,9 @@ fn update_card(ui: &mut Ui, state: &mut RewindUiState) {
+ 
+ fn system(ui: &mut Ui, state: &mut RewindUiState) -> bool {
+     let mut changed = false;
+-    section(ui, "Startup & language", None);
++    section(ui, "Startup", None);
+     card(ui, |ui| {
+         let cfg = &mut state.snapshot.config;
+-        row(ui, "Language", "Choose display language for Rewind", |ui| {
+-            let current = cfg.language;
+-            let list = || AppLanguage::ALL.iter().map(|l| Opt::from(l.label())).collect();
+-            if let Some(i) = select(ui, "language", current.label(), None, list, |i| {
+-                AppLanguage::ALL[i] == current
+-            }) {
+-                cfg.language = AppLanguage::ALL[i];
+-                changed = true;
+-            }
+-        });
+         changed |= switch_row(
+             ui,
+             "Start with Windows",
+diff --git a/src/voice_trigger.rs b/src/voice_trigger.rs
+index e223005..1963e3f 100644
+--- a/src/voice_trigger.rs
++++ b/src/voice_trigger.rs
+@@ -74,17 +74,7 @@ fn build_phrase_aliases(lang: AppLanguage) -> Vec<String> {
+         "rewind clip det".to_owned(),
+         "rewind clipped that".to_owned(),
+     ];
+-    match lang {
+-        AppLanguage::Deutsch => {
+-            out.push("rewind clip das".to_owned());
+-            out.push("rewind clip es".to_owned());
+-        }
+-        AppLanguage::Greek => {
+-            out.push("rewind kopse to".to_owned());
+-            out.push("rewind kopse afto".to_owned());
+-        }
+-        AppLanguage::English => {}
+-    }
++    let _ = lang;
+     out
+ }
+ 
+@@ -141,30 +131,7 @@ pub fn build_kws_keywords_buf_for_lang(lang: AppLanguage) -> String {
+         "R IH0 W AY1 N D K L IH1 P DH AE1 @rewind_clip_that",
+         "R IY1 W AY0 N K L IH1 P DH AE1 @rewind_clip_that",
+     ];
+-    match lang {
+-        AppLanguage::Deutsch => {
+-            lines.extend_from_slice(&[
+-                "R IY1 W AY0 N D K L IH1 P D AH0 S @rewind_clip_that",
+-                "R IY1 W AY0 N D K L IH1 P D AE1 S @rewind_clip_that",
+-                "R IY1 W AY0 N D K L IH1 P D AA1 S @rewind_clip_that",
+-                "R IY1 W AY0 N K L IH1 P D AH0 S @rewind_clip_that",
+-                "R IY1 W AY0 N K L IH1 P D AE1 S @rewind_clip_that",
+-                "R IY1 W AY0 N D K L IH1 P EH1 S @rewind_clip_that",
+-                "R IY1 W AY0 N K L IH1 P EH1 S @rewind_clip_that",
+-            ]);
+-        }
+-        AppLanguage::Greek => {
+-            lines.extend_from_slice(&[
+-                "R IY1 W AY0 N D K AO1 P S EH0 T OW1 @rewind_clip_that",
+-                "R IY1 W AY0 N D K OW1 P S EH0 T OW1 @rewind_clip_that",
+-                "R IY1 W AY0 N K AO1 P S EH0 T OW1 @rewind_clip_that",
+-                "R IY1 W AY0 N D K AO1 P S EH0 AA0 F T AO1 @rewind_clip_that",
+-                "R IY1 W AY0 N K AO1 P S EH0 AA0 F T AO1 @rewind_clip_that",
+-                "R IY1 W AY0 N D S AO1 S EH0 T OW1 @rewind_clip_that",
+-            ]);
+-        }
+-        AppLanguage::English => {}
+-    }
++    let _ = lang;
+     lines.join("\n")
+ }
+ 
+@@ -811,17 +778,8 @@ impl VoiceFrontEnd {
+ }
+ 
+ fn listening_status_msg(language: AppLanguage) -> &'static str {
+-    match language {
+-        AppLanguage::Deutsch => {
+-            "Bereit für \"Rewind, clip das\" / \"Rewind, clip that\" (Neural KWS)"
+-        }
+-        AppLanguage::Greek => {
+-            "Έτοιμο για \"Rewind, κόψε το\" / \"Rewind, clip that\" (Neural KWS)"
+-        }
+-        AppLanguage::English => {
+-            "Listening for \"Rewind, clip that\" / \"Rewind, clip it\" (Neural KWS)"
+-        }
+-    }
++    let _ = language;
++    "Listening for \"Rewind, clip that\" / \"Rewind, clip it\" (Neural KWS)"
+ }
+ 
+ #[allow(clippy::too_many_arguments)]
+@@ -995,7 +953,8 @@ fn run_sherpa_kws_loop(
+             set_status(status, "Microphone busy or unavailable — retrying");
+             continue;
+         }
+-        let pcm = mic.drain_pcm_raw(100, false);
++        // Keyword spotting reads the raw level; the AGC is for recorded tracks.
++        let pcm = mic.drain_pcm_raw(100, false, None);
+         if !pcm.is_empty() {
+             mono_16k.clear();
+             for frame in pcm.as_chunks::<4>().0 {
