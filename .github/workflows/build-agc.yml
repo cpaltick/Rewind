@@ -4,9 +4,13 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (for example v2.0.0-agc16)"
+        description: "Release tag (for example v2.0.2-agc17)"
         required: true
-        default: "v2.0.0-agc16"
+        default: "v2.0.2-agc17"
+      base:
+        description: "Upstream Rewind version to build"
+        required: true
+        default: "v2.0.2"
 
 permissions:
   contents: write
@@ -15,14 +19,22 @@ jobs:
   build:
     runs-on: windows-latest
     steps:
-      - name: Check out the code
+      - name: Check out the patch
         uses: actions/checkout@v4
+        with:
+          path: patchrepo
+
+      - name: Check out the upstream release
+        uses: actions/checkout@v4
+        with:
+          repository: BioBuch/Rewind
+          ref: ${{ inputs.base }}
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
 
       - name: Apply the mic auto gain patch
-        run: git apply -C1 mic-autogain.patch
+        run: git apply -C1 patchrepo/mic-autogain.patch
 
       - name: Build
         run: cargo build --release --bin rewind --bin rewind-daemon
