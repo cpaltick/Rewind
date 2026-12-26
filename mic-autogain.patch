@@ -402,7 +402,7 @@ index 2ebe555..ebea688 100644
                  self.mic_qpc = 0;
              } else {
 diff --git a/src/bin/rewind_daemon.rs b/src/bin/rewind_daemon.rs
-index 02c8df5..0064d85 100644
+index 02c8df5..ffab0b2 100644
 --- a/src/bin/rewind_daemon.rs
 +++ b/src/bin/rewind_daemon.rs
 @@ -7,8 +7,6 @@ use std::sync::{Arc, Mutex, OnceLock};
@@ -414,7 +414,17 @@ index 02c8df5..0064d85 100644
  use windows::core::PCWSTR;
  use windows::Win32::Foundation::{
      CloseHandle, ERROR_ALREADY_EXISTS, HWND, LPARAM, LRESULT, POINT, WPARAM,
-@@ -1596,9 +1594,24 @@ fn trigger_save_clip_with_source(
+@@ -132,6 +130,9 @@ fn has_video_idr(packets: &[rewind::ring_buffer::EncodedPacket]) -> bool {
+ }
+ 
+ fn sanitize_config_for_hardware(cfg: &mut AppConfig, hw: &HardwareInfo) {
++    if matches!(cfg.encoder_preference, EncoderPreference::Auto) && hw.vendor_id == 0x10DE {
++        cfg.encoder_preference = EncoderPreference::Nvenc;
++    }
+     if !hw.is_encoder_supported(cfg.encoder_preference) {
+         cfg.encoder_preference = EncoderPreference::Auto;
+     }
+@@ -1596,9 +1597,24 @@ fn trigger_save_clip_with_source(
      trigger_at: Instant,
  ) -> Result<String, String> {
      let (post_secs, has_idr, game_label) = {
@@ -441,7 +451,7 @@ index 02c8df5..0064d85 100644
          check_trigger_source_allowed(source, &guard.config, has_capture_source)?;
          let post_secs = guard.config.clip_post_buffer_secs.min(15);
          let has_idr = if post_secs > 0 {
-@@ -1834,10 +1847,14 @@ fn save_clip_immediate_with_meta(
+@@ -1834,10 +1850,14 @@ fn save_clip_immediate_with_meta(
              for _ in 0..45 {
                  live_pkts.extend(temp_pipe.capture_and_encode_frame());
                  if let Some(ga) = &mut temp_ga {
@@ -458,7 +468,7 @@ index 02c8df5..0064d85 100644
                  }
                  thread::sleep(Duration::from_millis(25));
              }
-@@ -2605,6 +2622,7 @@ fn handle_ipc_request(
+@@ -2605,6 +2625,7 @@ fn handle_ipc_request(
              };
              IpcResponse::ok_snapshot(g.snapshot(), None)
          }
@@ -466,7 +476,7 @@ index 02c8df5..0064d85 100644
          IpcRequest::SetReplay(on) => {
              let Ok(mut g) = core.lock() else {
                  return IpcResponse::err("Daemon lock failed");
-@@ -2686,6 +2704,7 @@ fn handle_ipc_request(
+@@ -2686,6 +2707,7 @@ fn handle_ipc_request(
              snapshot: None,
              restarting: false,
              external_sources: None,
@@ -474,7 +484,7 @@ index 02c8df5..0064d85 100644
          },
          IpcRequest::SaveClipNow => {
              match trigger_save_clip_with_source(
-@@ -3335,6 +3354,7 @@ fn handle_ipc_request(
+@@ -3335,6 +3357,7 @@ fn handle_ipc_request(
                  snapshot: None,
                  restarting: false,
                  external_sources: None,
@@ -482,7 +492,7 @@ index 02c8df5..0064d85 100644
              }
          }
      }
-@@ -4958,11 +4978,6 @@ fn main() {
+@@ -4958,11 +4981,6 @@ fn main() {
          });
      });
  
@@ -494,7 +504,7 @@ index 02c8df5..0064d85 100644
  
      let ac_core = core.clone();
      let ac_stop = stop.clone();
-@@ -5081,7 +5096,6 @@ fn main() {
+@@ -5081,7 +5099,6 @@ fn main() {
          }
      }
      let _ = ipc_thread.join();
@@ -502,7 +512,7 @@ index 02c8df5..0064d85 100644
      let _ = auto_clip_thread.join();
      let _ = screen_detect_thread.join();
      let _ = prune_thread.join();
-@@ -5105,117 +5119,6 @@ fn main() {
+@@ -5105,117 +5122,6 @@ fn main() {
      }
  }
  
@@ -620,6 +630,49 @@ index 02c8df5..0064d85 100644
  #[cfg(test)]
  mod tests {
      use super::*;
+diff --git a/src/capture.rs b/src/capture.rs
+index 6d942e5..75e8191 100644
+--- a/src/capture.rs
++++ b/src/capture.rs
+@@ -278,16 +278,30 @@ pub fn detect_hardware() -> HardwareInfo {
+         ensure_mf_started();
+ 
+         if let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory1>() {
+-            if let Ok(adapter) = factory.EnumAdapters1(0) {
+-                if let Ok(desc) = adapter.GetDesc1() {
+-                    info.gpu_name = from_wide_slice(&desc.Description).trim().to_owned();
+-                    info.vendor_id = desc.VendorId;
+-                    info.vram_mb = (desc.DedicatedVideoMemory / (1024 * 1024)) as u32;
+-                    let vendor = classify_vendor(desc.VendorId);
+-                    info.vendor = vendor.label().to_owned();
+-                    info.encoder_backend = vendor.backend_label().to_owned();
++            let mut best_vram = 0_usize;
++            let mut best: Option<(String, u32, u32)> = None;
++            let mut i = 0;
++            while let Ok(adapter) = factory.EnumAdapters1(i) {
++                i += 1;
++                let Ok(desc) = adapter.GetDesc1() else { continue };
++                let name = from_wide_slice(&desc.Description).trim().to_owned();
++                if desc.VendorId == 0x1414 || name.is_empty() {
++                    continue;
++                }
++                let vram = desc.DedicatedVideoMemory;
++                if best.is_none() || vram > best_vram {
++                    best_vram = vram;
++                    best = Some((name, desc.VendorId, (vram / (1024 * 1024)) as u32));
+                 }
+             }
++            if let Some((name, vendor_id, vram_mb)) = best {
++                info.gpu_name = name;
++                info.vendor_id = vendor_id;
++                info.vram_mb = vram_mb;
++                let vendor = classify_vendor(vendor_id);
++                info.vendor = vendor.label().to_owned();
++                info.encoder_backend = vendor.backend_label().to_owned();
++            }
+         }
+ 
+         info.supports_hevc = has_hardware_encoder(MFVideoFormat_HEVC);
 diff --git a/src/config.rs b/src/config.rs
 index 741f7b0..5621e84 100644
 --- a/src/config.rs
