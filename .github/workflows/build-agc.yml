@@ -87,7 +87,7 @@ jobs:
           - Clip cards in the library have no hover preview. Thumbnails always show.
           - Rewind is English only. Discord Rich Presence is removed.
           - The clip hotkey works in the tray. If no game is found, it captures the desktop.
-- Laptop performance: Rewind now picks the strongest GPU in the laptop and uses its hardware encoder. On NVIDIA laptops like the Lenovo Legion Pro 5, it uses NVENC for the RTX card and does not fall back to the weaker built-in graphics.
+          - Laptop performance: Rewind now picks the strongest GPU in the laptop and uses its hardware encoder. On NVIDIA laptops like the Lenovo Legion Pro 5, it uses NVENC for the RTX card and does not fall back to the weaker built-in graphics.
 
           ## How to use
           1. Download rewind-mic-agc-windows-x64.zip and unzip it.
