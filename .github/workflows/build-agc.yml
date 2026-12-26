@@ -19,16 +19,16 @@ jobs:
   build:
     runs-on: windows-latest
     steps:
-      - name: Check out the patch
-        uses: actions/checkout@v4
-        with:
-          path: patchrepo
-
       - name: Check out the upstream release
         uses: actions/checkout@v4
         with:
           repository: BioBuch/Rewind
           ref: ${{ inputs.base }}
+
+      - name: Check out the patch
+        uses: actions/checkout@v4
+        with:
+          path: patchrepo
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
