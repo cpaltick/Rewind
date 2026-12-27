@@ -1,5 +1,5 @@
 diff --git a/src/audio.rs b/src/audio.rs
-index 2ebe555..ebea688 100644
+index bff637b..ad3ce41 100644
 --- a/src/audio.rs
 +++ b/src/audio.rs
 @@ -1,5 +1,6 @@
@@ -9,47 +9,47 @@ index 2ebe555..ebea688 100644
  use std::sync::{Arc, Mutex, OnceLock};
  
  use windows::core::{implement, Interface, GUID, HRESULT, PCWSTR, PROPVARIANT};
-@@ -478,6 +479,7 @@ pub struct WasapiTrackStream {
+@@ -637,6 +638,7 @@ pub struct WasapiTrackStream {
      scratch_pcm: Vec<u8>,
      pending_pcm: Vec<u8>,
      resampler: StreamResampler,
 +    mic_agc: MicAgc,
+     mic_mirror: MicChannelMirror,
      diag_frames_total: u64,
      diag_frames_silent: u64,
-     diag_peak_pcm: i32,
-@@ -614,6 +616,7 @@ impl WasapiTrackStream {
+@@ -774,6 +776,7 @@ impl WasapiTrackStream {
                  scratch_pcm: Vec::with_capacity(65_536),
                  pending_pcm: Vec::with_capacity(65_536),
                  resampler: StreamResampler::default(),
 +                mic_agc: MicAgc::default(),
+                 mic_mirror: MicChannelMirror::default(),
                  diag_frames_total: 0,
                  diag_frames_silent: 0,
-                 diag_peak_pcm: 0,
-@@ -668,6 +671,7 @@ impl WasapiTrackStream {
+@@ -829,6 +832,7 @@ impl WasapiTrackStream {
                                      scratch_pcm: Vec::with_capacity(65_536),
                                      pending_pcm: Vec::with_capacity(65_536),
                  resampler: StreamResampler::default(),
 +                                    mic_agc: MicAgc::default(),
+                                     mic_mirror: MicChannelMirror::default(),
                                      diag_frames_total: 0,
                                      diag_frames_silent: 0,
-                                     diag_peak_pcm: 0,
-@@ -705,6 +709,7 @@ impl WasapiTrackStream {
+@@ -867,6 +871,7 @@ impl WasapiTrackStream {
              scratch_pcm: Vec::with_capacity(65_536),
              pending_pcm: Vec::with_capacity(65_536),
              resampler: StreamResampler::default(),
 +            mic_agc: MicAgc::default(),
+             mic_mirror: MicChannelMirror::default(),
              diag_frames_total: 0,
              diag_frames_silent: 0,
-             diag_peak_pcm: 0,
-@@ -838,6 +843,7 @@ impl WasapiTrackStream {
+@@ -1001,6 +1006,7 @@ impl WasapiTrackStream {
                  scratch_pcm: Vec::with_capacity(65_536),
                  pending_pcm: Vec::with_capacity(65_536),
                  resampler: StreamResampler::default(),
 +                mic_agc: MicAgc::default(),
+                 mic_mirror: MicChannelMirror::default(),
                  diag_frames_total: 0,
                  diag_frames_silent: 0,
-                 diag_peak_pcm: 0,
-@@ -846,7 +852,15 @@ impl WasapiTrackStream {
+@@ -1010,7 +1016,15 @@ impl WasapiTrackStream {
          }
      }
  
@@ -66,7 +66,7 @@ index 2ebe555..ebea688 100644
          unsafe {
              match self.capture_client.GetNextPacketSize() {
                  Ok(0) => {
-@@ -897,7 +911,7 @@ impl WasapiTrackStream {
+@@ -1061,7 +1075,7 @@ impl WasapiTrackStream {
  
                  let frames = num_frames as usize;
                  let silent = (flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32) != 0 || data_ptr.is_null();
@@ -75,7 +75,7 @@ index 2ebe555..ebea688 100644
                      (Vec::new(), 0)
                  } else if silent {
                      let out_f = if fmt.sample_rate == 48_000 {
-@@ -980,6 +994,11 @@ impl WasapiTrackStream {
+@@ -1137,6 +1151,11 @@ impl WasapiTrackStream {
                              self.diag_peak_pcm = self.diag_peak_pcm.max(s.abs());
                          }
                      }
@@ -87,7 +87,7 @@ index 2ebe555..ebea688 100644
                      let dur_100ns = (((out_frames as i64) * 10_000_000 + 24_000) / 48_000).max(1);
                      raw_chunks.push((pcm, dur_100ns));
                  }
-@@ -1035,7 +1054,15 @@ impl WasapiTrackStream {
+@@ -1192,7 +1211,15 @@ impl WasapiTrackStream {
          packets
      }
  
@@ -104,32 +104,23 @@ index 2ebe555..ebea688 100644
          self.scratch_pcm.clear();
          unsafe {
              match self.capture_client.GetNextPacketSize() {
-@@ -1105,19 +1132,256 @@ impl WasapiTrackStream {
+@@ -1262,13 +1289,249 @@ impl WasapiTrackStream {
              }
          }
-         if self.track == PacketTrack::MicAudio && self.scratch_pcm.len() > start_len {
+         if self.track == PacketTrack::MicAudio && ch >= 2 && self.scratch_pcm.len() > start_len {
 +            if let Some(level) = agc_level {
-+                self.mic_agc
-+                    .process_i16_stereo(&mut self.scratch_pcm[start_len..], gain, level);
++                self.mic_agc.process_i16_stereo(&mut self.scratch_pcm[start_len..], gain, level);
 +            }
              let slice = &mut self.scratch_pcm[start_len..];
-             let mut peak_l = 0_i32;
-             let mut peak_r = 0_i32;
+             self.mic_mirror.process(slice);
 +            let mut sum_sq = 0.0_f64;
 +            let mut n = 0_u64;
-             for stereo in slice.as_chunks::<4>().0 {
--                peak_l = peak_l.max((i16::from_le_bytes([stereo[0], stereo[1]]) as i32).abs());
--                peak_r = peak_r.max((i16::from_le_bytes([stereo[2], stereo[3]]) as i32).abs());
-+                let l = i16::from_le_bytes([stereo[0], stereo[1]]) as i32;
-+                let r = i16::from_le_bytes([stereo[2], stereo[3]]) as i32;
-+                peak_l = peak_l.max(l.abs());
-+                peak_r = peak_r.max(r.abs());
-+                let lf = l as f64 / 32768.0;
-+                let rf = r as f64 / 32768.0;
++            for stereo in slice.as_chunks::<4>().0 {
++                let lf = i16::from_le_bytes([stereo[0], stereo[1]]) as f64 / 32768.0;
++                let rf = i16::from_le_bytes([stereo[2], stereo[3]]) as f64 / 32768.0;
 +                sum_sq += lf * lf + rf * rf;
 +                n += 2;
-             }
-             mirror_silent_mic_channel(slice, peak_l, peak_r);
++            }
 +            if n > 0 {
 +                set_mic_level((sum_sq / n as f64).sqrt() as f32);
 +            }
@@ -363,7 +354,7 @@ index 2ebe555..ebea688 100644
  fn read_sample_norm(bytes: &[u8], bits: u16, is_float: bool) -> f32 {
      if is_float && bits == 32 && bytes.len() >= 4 {
          let v = f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
-@@ -1683,7 +1947,7 @@ impl AudioCaptureManager {
+@@ -1850,7 +2113,7 @@ impl AudioCaptureManager {
      ) {
          if muted {
              for s in streams.iter_mut() {
@@ -372,7 +363,7 @@ index 2ebe555..ebea688 100644
                  s.pending_pcm.clear();
              }
              *qpc_cursor = 0;
-@@ -1694,13 +1958,13 @@ impl AudioCaptureManager {
+@@ -1861,13 +2124,13 @@ impl AudioCaptureManager {
          }
          if streams.len() == 1 {
              streams[0].pending_pcm.clear();
@@ -388,13 +379,13 @@ index 2ebe555..ebea688 100644
              if n > 0 {
                  s.pending_pcm.extend_from_slice(&s.scratch_pcm[..n]);
                  if s.pending_pcm.len() > 38_400 {
-@@ -1835,7 +2099,11 @@ impl AudioCaptureManager {
-             );
+@@ -2021,7 +2284,11 @@ impl AudioCaptureManager {
          }
          if let Some(ma) = &mut self.mic_stream {
--            let pcm = ma.drain_pcm_raw(cfg.mic_volume, !cfg.mic_enabled);
+             let volume = PUSH_TO_TALK.mic_volume(cfg, now_qpc);
+-            let pcm = ma.drain_pcm_raw(volume, !cfg.mic_enabled);
 +            let pcm = ma.drain_pcm_raw(
-+                cfg.mic_volume,
++                volume,
 +                !cfg.mic_enabled,
 +                cfg.mic_auto_gain.then_some(cfg.mic_agc_level),
 +            );
@@ -402,19 +393,10 @@ index 2ebe555..ebea688 100644
                  self.mic_qpc = 0;
              } else {
 diff --git a/src/bin/rewind_daemon.rs b/src/bin/rewind_daemon.rs
-index 02c8df5..ffab0b2 100644
+index 4251876..b8af3d4 100644
 --- a/src/bin/rewind_daemon.rs
 +++ b/src/bin/rewind_daemon.rs
-@@ -7,8 +7,6 @@ use std::sync::{Arc, Mutex, OnceLock};
- use std::thread;
- use std::time::{Duration, Instant};
- 
--use rewind::discord_rpc::{build_activity_strings, DiscordRpcClient};
--
- use windows::core::PCWSTR;
- use windows::Win32::Foundation::{
-     CloseHandle, ERROR_ALREADY_EXISTS, HWND, LPARAM, LRESULT, POINT, WPARAM,
-@@ -132,6 +130,9 @@ fn has_video_idr(packets: &[rewind::ring_buffer::EncodedPacket]) -> bool {
+@@ -149,6 +149,9 @@ fn apply_first_run_codec_default(cfg: &mut AppConfig, hw: &HardwareInfo, is_firs
  }
  
  fn sanitize_config_for_hardware(cfg: &mut AppConfig, hw: &HardwareInfo) {
@@ -424,7 +406,7 @@ index 02c8df5..ffab0b2 100644
      if !hw.is_encoder_supported(cfg.encoder_preference) {
          cfg.encoder_preference = EncoderPreference::Auto;
      }
-@@ -1596,9 +1597,24 @@ fn trigger_save_clip_with_source(
+@@ -1669,9 +1672,24 @@ fn trigger_save_clip_with_source(
      trigger_at: Instant,
  ) -> Result<String, String> {
      let (post_secs, has_idr, game_label) = {
@@ -451,7 +433,7 @@ index 02c8df5..ffab0b2 100644
          check_trigger_source_allowed(source, &guard.config, has_capture_source)?;
          let post_secs = guard.config.clip_post_buffer_secs.min(15);
          let has_idr = if post_secs > 0 {
-@@ -1834,10 +1850,14 @@ fn save_clip_immediate_with_meta(
+@@ -1907,11 +1925,15 @@ fn save_clip_immediate_with_meta(
              for _ in 0..45 {
                  live_pkts.extend(temp_pipe.capture_and_encode_frame());
                  if let Some(ga) = &mut temp_ga {
@@ -459,16 +441,17 @@ index 02c8df5..ffab0b2 100644
 +                    live_pkts.extend(ga.drain_packets(cfg.game_audio_volume, false, None));
                  }
                  if let Some(ma) = &mut temp_ma {
--                    live_pkts.extend(ma.drain_packets(cfg.mic_volume, !cfg.mic_enabled));
+                     let volume = PUSH_TO_TALK.mic_volume(&cfg, qpc_now_100ns());
+-                    live_pkts.extend(ma.drain_packets(volume, !cfg.mic_enabled));
 +                    live_pkts.extend(ma.drain_packets(
-+                        cfg.mic_volume,
++                        volume,
 +                        !cfg.mic_enabled,
 +                        cfg.mic_auto_gain.then_some(cfg.mic_agc_level),
 +                    ));
                  }
                  thread::sleep(Duration::from_millis(25));
              }
-@@ -2605,6 +2625,7 @@ fn handle_ipc_request(
+@@ -2690,6 +2712,7 @@ fn handle_ipc_request(
              };
              IpcResponse::ok_snapshot(g.snapshot(), None)
          }
@@ -476,23 +459,23 @@ index 02c8df5..ffab0b2 100644
          IpcRequest::SetReplay(on) => {
              let Ok(mut g) = core.lock() else {
                  return IpcResponse::err("Daemon lock failed");
-@@ -2686,6 +2707,7 @@ fn handle_ipc_request(
+@@ -2774,6 +2797,7 @@ fn handle_ipc_request(
              snapshot: None,
              restarting: false,
              external_sources: None,
 +            mic_level: None,
+             problem_report: None,
          },
          IpcRequest::SaveClipNow => {
-             match trigger_save_clip_with_source(
-@@ -3335,6 +3357,7 @@ fn handle_ipc_request(
+@@ -3439,6 +3463,7 @@ fn handle_ipc_request(
                  snapshot: None,
                  restarting: false,
                  external_sources: None,
 +                mic_level: None,
+                 problem_report: None,
              }
          }
-     }
-@@ -4958,11 +4981,6 @@ fn main() {
+@@ -5184,11 +5209,6 @@ fn main() {
          });
      });
  
@@ -504,7 +487,7 @@ index 02c8df5..ffab0b2 100644
  
      let ac_core = core.clone();
      let ac_stop = stop.clone();
-@@ -5081,7 +5099,6 @@ fn main() {
+@@ -5307,7 +5327,6 @@ fn main() {
          }
      }
      let _ = ipc_thread.join();
@@ -512,7 +495,7 @@ index 02c8df5..ffab0b2 100644
      let _ = auto_clip_thread.join();
      let _ = screen_detect_thread.join();
      let _ = prune_thread.join();
-@@ -5105,117 +5122,6 @@ fn main() {
+@@ -5331,117 +5350,6 @@ fn main() {
      }
  }
  
@@ -631,10 +614,10 @@ index 02c8df5..ffab0b2 100644
  mod tests {
      use super::*;
 diff --git a/src/capture.rs b/src/capture.rs
-index 6d942e5..75e8191 100644
+index 858c4ae..bf24f50 100644
 --- a/src/capture.rs
 +++ b/src/capture.rs
-@@ -278,16 +278,30 @@ pub fn detect_hardware() -> HardwareInfo {
+@@ -290,16 +290,30 @@ pub fn detect_hardware() -> HardwareInfo {
          ensure_mf_started();
  
          if let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory1>() {
@@ -674,12 +657,12 @@ index 6d942e5..75e8191 100644
  
          info.supports_hevc = has_hardware_encoder(MFVideoFormat_HEVC);
 diff --git a/src/config.rs b/src/config.rs
-index 741f7b0..5621e84 100644
+index ed39324..249fbfa 100644
 --- a/src/config.rs
 +++ b/src/config.rs
-@@ -580,6 +580,10 @@ pub struct AppConfig {
-     pub mic_device: String,
-     pub mic_enabled: bool,
+@@ -656,6 +656,10 @@ pub struct AppConfig {
+     #[serde(default)]
+     pub mic_input_mode: MicInputMode,
      pub mic_volume: u32,
 +    #[serde(default = "default_mic_auto_gain")]
 +    pub mic_auto_gain: bool,
@@ -688,7 +671,7 @@ index 741f7b0..5621e84 100644
      #[serde(default = "default_clip_editor_enabled")]
      pub clip_editor_enabled: bool,
      #[serde(default)]
-@@ -635,8 +639,6 @@ pub struct AppConfig {
+@@ -717,8 +721,6 @@ pub struct AppConfig {
      pub custom_games: Vec<String>,
      pub ignored_games: Vec<String>,
      pub onboarding_completed: bool,
@@ -697,42 +680,31 @@ index 741f7b0..5621e84 100644
      #[serde(default)]
      pub clip_post_buffer_secs: u32,
      #[serde(default)]
-@@ -1280,23 +1282,16 @@ impl AutoClipConfig {
- #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
- pub enum AppLanguage {
-     #[default]
-+    #[serde(alias = "Deutsch", alias = "Greek")]
-     English,
--    Deutsch,
--    Greek,
+@@ -1379,13 +1381,7 @@ pub enum AppLanguage {
  }
  
  impl AppLanguage {
--    pub const ALL: [AppLanguage; 3] = [
+-    pub const ALL: [AppLanguage; 5] = [
 -        AppLanguage::English,
 -        AppLanguage::Deutsch,
 -        AppLanguage::Greek,
+-        AppLanguage::ArabicEgypt,
+-        AppLanguage::Russian,
 -    ];
 +    pub const ALL: [AppLanguage; 1] = [AppLanguage::English];
  
-     pub fn label(self) -> &'static str {
-         match self {
-             AppLanguage::English => "English",
--            AppLanguage::Deutsch => "Deutsch",
--            AppLanguage::Greek => "Ελληνικά",
-         }
-     }
- }
-@@ -1320,6 +1315,8 @@ impl Default for AppConfig {
-             mic_device: "Default Input Device".to_owned(),
+     pub fn is_rtl(self) -> bool {
+         self == AppLanguage::ArabicEgypt
+@@ -1422,6 +1418,8 @@ impl Default for AppConfig {
              mic_enabled: true,
+             mic_input_mode: MicInputMode::default(),
              mic_volume: 85,
 +            mic_auto_gain: true,
 +            mic_agc_level: 50,
              clip_editor_enabled: true,
              clip_editor_v2_migrated: true,
              separate_audio_tracks: false,
-@@ -1356,8 +1353,6 @@ impl Default for AppConfig {
+@@ -1461,8 +1459,6 @@ impl Default for AppConfig {
              custom_games: Vec::new(),
              ignored_games: Vec::new(),
              onboarding_completed: false,
@@ -741,7 +713,7 @@ index 741f7b0..5621e84 100644
              clip_post_buffer_secs: 0,
              suppress_recording_close_prompt: false,
              capture_sharpen: SharpenLevel::Off,
-@@ -1430,8 +1425,6 @@ fn default_last_export_preset() -> String {
+@@ -1535,8 +1531,6 @@ fn default_last_export_preset() -> String {
      "discord".to_owned()
  }
  
@@ -750,7 +722,7 @@ index 741f7b0..5621e84 100644
  fn default_hotkey_toggle_recording() -> String {
      "F10".to_owned()
  }
-@@ -1468,6 +1461,14 @@ fn default_voice_audio_volume() -> u32 {
+@@ -1577,6 +1571,14 @@ fn default_voice_audio_volume() -> u32 {
      100
  }
  
@@ -765,7 +737,15 @@ index 741f7b0..5621e84 100644
  fn default_music_app() -> String {
      "Spotify.exe".to_owned()
  }
-@@ -1489,9 +1490,6 @@ pub fn normalize_loaded_config(mut cfg: AppConfig) -> AppConfig {
+@@ -1598,6 +1600,7 @@ fn default_voice_clip_phrase() -> String {
+ }
+ 
+ pub fn normalize_loaded_config(mut cfg: AppConfig) -> AppConfig {
++    cfg.language = AppLanguage::English;
+     if !cfg.audio_tracks_v2_migrated {
+         cfg.separate_audio_tracks = false;
+         cfg.audio_tracks_v2_migrated = true;
+@@ -1606,9 +1609,6 @@ pub fn normalize_loaded_config(mut cfg: AppConfig) -> AppConfig {
          cfg.clip_editor_enabled = true;
          cfg.clip_editor_v2_migrated = true;
      }
@@ -1035,15 +1015,47 @@ index 5a5130b..0000000
 -    Some((op, val))
 -}
 diff --git a/src/i18n.rs b/src/i18n.rs
-index 0d9f69f..19308d3 100644
+index f5e3ccb..6f757c8 100644
 --- a/src/i18n.rs
 +++ b/src/i18n.rs
-@@ -1,1565 +1,9 @@
+@@ -1,50 +1,16 @@
+-use crate::arabic::shape_arabic_forms;
++// English only build: every translation call returns the English text unchanged.
  use crate::config::AppLanguage;
+-use std::collections::HashMap;
+-use std::sync::atomic::{AtomicU8, Ordering};
+-use std::sync::LazyLock;
  
+-struct Arabic {
+-    plain: String,
+-    joined: String,
++pub fn tr(_lang: AppLanguage, en: &'static str) -> &'static str {
++    en
+ }
+ 
+-static ARABIC: LazyLock<HashMap<&'static str, Arabic>> = LazyLock::new(|| {
+-    file_texts(include_str!("../translations/ar-EG.txt"))
+-        .map(|(en, plain)| (en, Arabic { joined: shape_arabic_forms(&plain), plain }))
+-        .collect()
+-});
+-
+-static RUSSIAN: LazyLock<HashMap<&'static str, String>> =
+-    LazyLock::new(|| file_texts(include_str!("../translations/ru.txt")).collect());
+-
+-fn file_texts(file: &'static str) -> impl Iterator<Item = (&'static str, String)> {
+-    file.lines()
+-        .filter(|line| !line.starts_with('#'))
+-        .filter_map(|line| line.split_once(" => "))
+-        .filter(|(_, text)| !text.trim().is_empty())
+-        .map(|(en, text)| {
+-            let en = if en.contains("\\n") { en.replace("\\n", "\n").leak() } else { en };
+-            (en, text.trim().replace("\\n", "\n"))
+-        })
+-}
+-
 -pub fn tr(lang: AppLanguage, en: &'static str) -> &'static str {
 -    tr_dyn(lang, en)
-+pub fn tr(_lang: AppLanguage, en: &'static str) -> &'static str {
++pub fn tr_dyn(_lang: AppLanguage, en: &str) -> &str {
 +    en
  }
  
@@ -1052,8 +1064,144 @@ index 0d9f69f..19308d3 100644
 -        AppLanguage::English => en,
 -        AppLanguage::Deutsch => tr_de(en).unwrap_or(en),
 -        AppLanguage::Greek => tr_el(en).unwrap_or(en),
+-        AppLanguage::ArabicEgypt => ARABIC.get(en).map_or(en, |text| &text.joined),
+-        AppLanguage::Russian => RUSSIAN.get(en).map_or(en, |text| text),
 -    }
 -}
+-
+-pub fn tr_fill(lang: AppLanguage, en: &str, values: &[&str]) -> String {
+-    fill(tr_dyn(lang, en), values)
++pub fn tr_fill(_lang: AppLanguage, en: &str, values: &[&str]) -> String {
++    fill(en, values)
+ }
+ 
+ fn fill(text: &str, values: &[&str]) -> String {
+@@ -57,2298 +23,39 @@ fn fill(text: &str, values: &[&str]) -> String {
+     text
+ }
+ 
+-pub fn tr_search(lang: AppLanguage, en: &str) -> &str {
+-    match lang {
+-        AppLanguage::ArabicEgypt => ARABIC.get(en).map_or(en, |text| &text.plain),
+-        _ => tr_dyn(lang, en),
+-    }
+-}
+-
+-static NATIVE_LANG: AtomicU8 = AtomicU8::new(0);
+-
+-pub fn set_native_lang(lang: AppLanguage) {
+-    NATIVE_LANG.store(lang as u8, Ordering::Relaxed);
++pub fn tr_search(_lang: AppLanguage, en: &str) -> &str {
++    en
+ }
+ 
+-fn native_lang() -> AppLanguage {
+-    AppLanguage::ALL
+-        .into_iter()
+-        .find(|lang| *lang as u8 == NATIVE_LANG.load(Ordering::Relaxed))
+-        .unwrap_or(AppLanguage::English)
+-}
++pub fn set_native_lang(_lang: AppLanguage) {}
+ 
+ pub fn native_is_rtl() -> bool {
+-    native_lang() == AppLanguage::ArabicEgypt
++    false
+ }
+ 
+ pub fn native(en: &str) -> &str {
+-    tr_search(native_lang(), en)
++    en
+ }
+ 
+ pub fn native_message(msg: &str) -> String {
+-    message(native_lang(), msg, tr_search)
+-}
+-
+-pub fn tr_message(lang: AppLanguage, msg: &str) -> String {
+-    message(lang, msg, tr_dyn)
+-}
+-
+-fn message(lang: AppLanguage, msg: &str, tr: fn(AppLanguage, &str) -> &str) -> String {
+-    let whole = tr(lang, msg);
+-    if lang == AppLanguage::English || whole != msg {
+-        return whole.to_owned();
+-    }
+-    let found = REASON_MESSAGES
+-        .iter()
+-        .map(|en| (en, true))
+-        .chain(NAME_MESSAGES.iter().map(|en| (en, false)))
+-        .find_map(|(en, reason)| Some((en, reason, message_values(en, msg)?)));
+-    let Some((en, reason, values)) = found else {
+-        return msg.to_owned();
+-    };
+-    let text = tr(lang, en);
+-    if text == *en {
+-        return msg.to_owned();
+-    }
+-    if !reason {
+-        return fill(text, &values);
+-    }
+-    let values: Vec<String> = values.iter().map(|value| message(lang, value, tr)).collect();
+-    fill(text, &values.iter().map(String::as_str).collect::<Vec<_>>())
+-}
+-
+-fn message_values<'a>(en: &str, msg: &'a str) -> Option<Vec<&'a str>> {
+-    let mut parts = en.split("{}");
+-    let mut rest = msg.strip_prefix(parts.next()?)?;
+-    let mut values = Vec::new();
+-    let mut parts = parts.peekable();
+-    while let Some(part) = parts.next() {
+-        let value = if parts.peek().is_none() {
+-            rest.strip_suffix(part)?
+-        } else {
+-            let (value, after) = rest.split_once(part)?;
+-            rest = after;
+-            value
+-        };
+-        values.push(value);
+-    }
+-    Some(values)
++    msg.to_owned()
+ }
+ 
+-const REASON_MESSAGES: &[&str] = &[
+-    "Clip save failed: {}",
+-    "Save failed: {}",
+-    "Save skipped: {}",
+-    "Voice clip skipped: {}",
+-    "Auto-clip skipped ({}): {}",
+-    "Imported {} clip(s) — library refresh failed, see log",
+-    "Imported {} clip(s) ({} already present)",
+-    "Imported {} clip(s) into Rewind",
+-    "Library updated: {} missing clip(s) removed",
+-    "Low disk space: {} MB free, need {} MB (incl. 500 MB reserve)",
+-    "Not enough free disk space to record ({} MB free; need 2048 MB)",
+-    "Storage quota cleanup failed: {}",
+-    "Stopping recording ({})...",
+-    "Recording started: {}",
+-    "Recording started ({})",
+-    "Recording stopped: {}",
+-    "Recording saved, but it ends early: {} ({})",
+-    "Recording not saved: {}. Rewind tries again when it starts",
+-    "Recording dropped {} packet(s) — disk was too slow",
+-    "Recording not recovered yet: {}",
+-    "Recording at {}x{}: the video encoder is too slow for {}x{} at {} fps",
+-    "Recording at {}x{} — the capture source is smaller than {}",
+-    "Using {} — your GPU encoder tops out at ~{} Mpix/s",
+-    "Encoder capacity: ~{} Mpix/s — switched to {}",
+-    "Encoder capacity: ~{} Mpix/s",
+-    "{} was closed",
+-];
+-
+-const NAME_MESSAGES: &[&str] = &[
+-    "Saved clip: {}",
+-    "Saved edits to {}",
+-    "Exported edited clip: {}",
+-    "Renamed clip to {}",
+-    "Recording saved: {}",
+-    "Recovered recording: {}",
+-    "Saved {}",
+-];
 -
 -fn tr_de(en: &str) -> Option<&'static str> {
 -    Some(match en {
@@ -1166,6 +1314,16 @@ index 0d9f69f..19308d3 100644
 -        "Isolate Discord or comms app onto Track 3 (excluded from Game Audio)" => "Discord/Comms auf Spur 3 isolieren (aus Spiel-Audio entfernt)",
 -        "Music / Media Track" => "Musik- / Medien-Spur",
 -        "Isolate music or browser onto Track 4 (excluded from Game Audio)" => "Musik/Browser auf Spur 4 isolieren (aus Spiel-Audio entfernt)",
+-        "Custom Audio Tracks" => "Eigene Tonspuren",
+-        "Add Track" => "Spur hinzufügen",
+-        "Add up to 4 extra app tracks (~11 MB/min RAM each while playing)" => "Bis zu 4 weitere App-Spuren hinzufügen (~11 MB/Min. RAM pro aktiver Spur)",
+-        "Maximum 4 custom audio tracks" => "Maximal 4 eigene Tonspuren",
+-        "Isolate app onto its own audio track (excluded from Game Audio)" => "App auf eigener Tonspur isolieren (aus Spiel-Audio entfernt)",
+-        "MKV keeps extra tracks in Rewind Mix only" => "MKV speichert zusätzliche Spuren nur im Rewind-Mix",
+-        "Already used by another track (will stay silent)" => "Bereits in einer anderen Spur belegt (bleibt stumm)",
+-        "Remove track" => "Spur entfernen",
+-        "Rename track" => "Spur umbenennen",
+-        "Stop recording to remove track" => "Aufnahme stoppen, um Spur zu entfernen",
 -        "Audio Diagnostics Log" => "Audio-Diagnoseprotokoll",
 -        "Logs WASAPI endpoints, formats, and packet stats to audio_diag.log" => "Protokolliert WASAPI-Geräte, Formate und Pakete in audio_diag.log",
 -        "Open Audio Log" => "Audio-Log öffnen",
@@ -1767,6 +1925,7 @@ index 0d9f69f..19308d3 100644
 -        "Open Instagram" => "Instagram öffnen",
 -        "Created the new UI, the refreshed UI design and the website" => "Hat die neue Oberfläche, das aufgefrischte Design und die Website gestaltet",
 -        "Special thank you for their contribution" => "Besonderer Dank für die Mitarbeit",
+-        "Egyptian Arabic translation" => "Übersetzung in ägyptisches Arabisch",
 -        "Project" => "Projekt",
 -        "Credits" => "Mitwirkende",
 -        "Creator" => "Entwickler",
@@ -1827,10 +1986,231 @@ index 0d9f69f..19308d3 100644
 -        "Too long to encode (max 10 min) — trim first or use Original Quality" => "Zu lang (max. 10 Min.). Erst kürzen oder Originalqualität nutzen",
 -        "Export cancelled" => "Export abgebrochen",
 -        "Could not open this background video. Pick another file." => "Dieses Hintergrundvideo lässt sich nicht öffnen. Wähle eine andere Datei.",
+-        "Allow Overlapping Clips" => "Überlappende Clips erlauben",
+-        "Keep the full clip length even if you clip again right after" => "Volle Cliplänge behalten, auch wenn du kurz danach erneut clipst",
+-        "Mark Kills Only (Don't Auto-Save)" => "Nur Kills markieren (nicht automatisch speichern)",
+-        "Add kill markers to your manual clips and recordings without saving clips automatically" => "Fügt manuellen Clips und Aufnahmen Kill-Markierungen hinzu, ohne automatisch zu speichern",
+-        "Paused, replay and recording are off" => "Pausiert, Replay und Aufnahme sind aus",
+-        "Auto-Clip only marks kills" => "Auto-Clip markiert nur Kills",
+-        "LoL Live Client API not reachable" => "LoL Live Client API nicht erreichbar",
+-        "Problem Report" => "Problembericht",
+-        "Support" => "Hilfe & Diagnose",
+-        "Copies system, GPU, monitor, settings, and recent warnings with paths and private names removed" => "Kopiert System, GPU, Monitor, Einstellungen und letzte Warnungen ohne Pfade oder private Namen",
+-        "Copy Problem Report" => "Problembericht kopieren",
+-        "Problem report copied to clipboard" => "Problembericht in die Zwischenablage kopiert",
+-        "Switched recording to 60 fps" => "Aufnahme auf 60 fps umgestellt",
+-        "Switched recording to 90 fps" => "Aufnahme auf 90 fps umgestellt",
+-        "Switched codec to H.264" => "Codec auf H.264 umgestellt",
+-        "Switch to 60 fps" => "Auf 60 fps wechseln",
+-        "Try 90 fps" => "90 fps testen",
+-        "Try H.264" => "H.264 testen",
+-        "Switch to H.264" => "Auf H.264 wechseln",
+-        "Needs HEVC Video Extensions to play back" => "Benötigt HEVC-Videoerweiterungen zur Wiedergabe",
+-        "HEVC Playback Extension Missing" => "HEVC-Wiedergabeerweiterung fehlt",
+-        "Windows needs HEVC Video Extensions to play H.265 clips. New clips in H.264 play without them." => "Windows braucht für H.265-Clips die HEVC-Videoerweiterungen. Neue Clips in H.264 laufen auch ohne.",
+-        "Dismiss" => "Schließen",
+-        "MARKS" => "MARK.",
+-        "Microphone Mode" => "Mikrofonmodus",
+-        "Record microphone continuously or only while holding a key" => "Mikrofon dauerhaft oder nur beim Halten einer Taste aufnehmen",
+-        "Open Mic" => "Offenes Mikro",
+-        "Push to Talk" => "Push-to-Talk",
+-        "Hold this key or Mouse 3/4/5 to record your microphone" => "Diese Taste oder Maus 3/4/5 halten, um das Mikrofon aufzunehmen",
+-        "No key set. Microphone stays silent while Push to Talk is on." => "Keine Taste gesetzt. Das Mikrofon bleibt bei Push-to-Talk stumm.",
+-        "Only works while Microphone Mode is set to Push to Talk" => "Wirkt nur, wenn der Mikrofonmodus auf Push-to-Talk steht",
+-        "Also bound to" => "Auch belegt mit",
+-        "Keyboard or Mouse 3/4/5 · Esc for no hotkey" => "Tastatur oder Maus 3/4/5 · Esc für keinen Hotkey",
+-        "Mic PTT" => "Mikro PTT",
+-        "PTT Live" => "PTT Aktiv",
+-        "Push to Talk active (click to mute)" => "Push-to-Talk aktiv (Klick zum Stummschalten)",
+-        "Push to Talk ready (click to mute)" => "Push-to-Talk bereit (Klick zum Stummschalten)",
+-        "Daemon RAM:" => "RAM des Dienstes:",
+-        "Constant target bitrate for CBR streams" => "Konstante Ziel-Bitrate für CBR",
+-        "Auto-scales playback & pauses heavy UI effects on weak GPUs or battery" => "Passt die Wiedergabe an und pausiert aufwendige Effekte bei schwacher GPU oder Akku",
+-        "Instant replay buffer duration synced with the top command bar" => "Länge des Instant-Replay-Puffers, abgeglichen mit der oberen Leiste",
+-        "Instant" => "Sofort",
+-        "5 seconds" => "5 Sekunden",
+-        "10 seconds" => "10 Sekunden",
+-        "15 seconds" => "15 Sekunden",
+-        "Off · 0% overhead" => "Aus · 0 % Mehrlast",
+-        "Disables Windows' built-in Win+Shift+S shortcut (sign out or restart Explorer once to apply)" => "Schaltet das Windows-Kürzel Win+Shift+S ab (einmal abmelden oder Explorer neu starten)",
+-        "Automatically switch from Desktop capture to game capture when a game launches" => "Wechselt beim Start eines Spiels automatisch von Desktop- zu Spielaufnahme",
+-        "Automatically save short clips when big moments happen in supported games" => "Speichert automatisch kurze Clips bei großen Momenten in unterstützten Spielen",
+-        "Auto Clip is off. Turn it on above to enable triggers and customize game rules." => "Auto Clip ist aus. Schalte es oben ein, um Auslöser und Spielregeln anzupassen.",
+-        "Loud Moment Detection (Extra Trigger)" => "Erkennung lauter Momente (Zusatz-Auslöser)",
+-        "Also save clips on loud audio spikes for games that have their own event detection" => "Speichert auch bei lauten Tonspitzen in Spielen mit eigener Ereigniserkennung",
+-        "Uses Riot's official local event API" => "Nutzt die offizielle lokale Ereignis-API von Riot",
+-        "Reads local game log files automatically" => "Liest lokale Protokolldateien des Spiels automatisch",
+-        "Automatic" => "Automatisch",
+-        "{} games" => "{} Spiele",
+-        "Showing {} of {}" => "{} von {} angezeigt",
+-        "Group back-to-back kills or plays within this time into one clip (default: 12s)" => "Fasst Kills oder Aktionen in dieser Zeit zu einem Clip zusammen (Standard: 12 s)",
+-        "Minimum pause after saving an Auto Clip before starting another (default: 15s)" => "Mindestpause nach einem Auto Clip bis zum nächsten (Standard: 15 s)",
+-        "Optional PNG/JPG/GIF or looping MP4/MOV behind Fluent UI" => "Optional: PNG/JPG/GIF oder MP4/MOV in Schleife als Hintergrund",
+-        "Choose a Background Picture above to enable auto palette" => "Wähle oben ein Hintergrundbild, um die automatische Palette zu nutzen",
+-        "Choose a Background Picture first" => "Wähle zuerst ein Hintergrundbild",
+-        "Windows 11 Accent Color" => "Windows-11-Akzentfarbe",
+-        "Themes active indicators, buttons, storage ring, and Mica glow" => "Färbt aktive Anzeigen, Schaltflächen, Speicherring und Mica-Schein",
+-        "Automatically start desktop capture when Rewind starts (otherwise waits for a game or Desktop)" => "Startet die Desktop-Aufnahme mit Rewind (sonst wartet Rewind auf ein Spiel oder den Desktop)",
+-        "Current: {}" => "Aktuell: {}",
+-        "Go to Clipping Settings" => "Zu den Clip-Einstellungen",
+-        "H.264 120fps may drop frames on this GPU; HEVC/AV1 recommended" => "H.264 mit 120 fps kann auf dieser GPU Bilder auslassen; HEVC/AV1 empfohlen",
+-        "Selected preset exceeds measured GPU budget; may drop frames" => "Die gewählte Stufe übersteigt die gemessene GPU-Leistung; Bilder können ausfallen",
+-        "Local User" => "Lokaler Benutzer",
+-        "Close Editor" => "Editor schließen",
+-        "Split clip at playhead" => "Clip an der Abspielposition teilen",
+-        "Click a segment below, then Delete Segment" => "Klicke unten auf einen Abschnitt, dann auf Abschnitt löschen",
+-        "Click a split clip or audio segment below, then Mute Segment" => "Klicke unten auf einen Clip- oder Tonabschnitt, dann auf Stummschalten",
+-        "CLIP TITLE" => "CLIP-TITEL",
+-        "GAME" => "SPIEL",
+-        "CREATED" => "ERSTELLT",
+-        "FILE LOCATION" => "SPEICHERORT",
+-        "On Device" => "Auf dem Gerät",
+-        "Exit" => "Beenden",
+-        "Update Required" => "Update erforderlich",
+-        "A newer Rewind release ({}) is available on GitHub (installed: v{}). Update to continue." => "Auf GitHub gibt es eine neuere Rewind-Version ({}, installiert: v{}). Aktualisiere, um fortzufahren.",
+-        "Includes latest capture, audio/video sync, and stability fixes." => "Enthält aktuelle Korrekturen für Aufnahme, Bild-Ton-Abgleich und Stabilität.",
+-        "Downloading Installer..." => "Installer wird geladen...",
+-        "Exporting {}... {}%" => "{} wird exportiert... {}%",
+-        "{} exceeds this GPU encoder's capacity; frames may drop" => "{} übersteigt die Leistung dieses GPU-Encoders; Bilder können ausfallen",
+-        "Exit Fullscreen (Esc)" => "Vollbild beenden (Esc)",
+-        "Fullscreen (F)" => "Vollbild (F)",
+-        "Share Clip" => "Clip teilen",
+-        "Loading" => "Lädt",
+-        "+ {} more clip(s)" => "+ {} weitere Clips",
+-        "Import ({})" => "Importieren ({})",
+-        "Native · 120" => "Nativ · 120",
+-        "Auto (GPU Vendor)" => "Auto (GPU-Hersteller)",
+-        "CQP (Quality)" => "CQP (Qualität)",
+-        "AV1 (Hardware)" => "AV1 (Hardware)",
+-        "Daemon is back online" => "Der Dienst läuft wieder",
+-        "Copied {} clips to folder" => "{} Clips in den Ordner kopiert",
+-        "Copied {} clips, {} failed" => "{} Clips kopiert, {} fehlgeschlagen",
+-        "Export failed: {}" => "Export fehlgeschlagen: {}",
+-        "Encoding for {}..." => "Kodierung für {}...",
+-        "Exporting under {} MB at {}p{} — longer clip, quality reduced" => "Export unter {} MB mit {}p{} — längerer Clip, geringere Qualität",
+-        "Discord clip ready ({} MB) — press Ctrl+V in Discord" => "Discord-Clip fertig ({} MB) — in Discord Strg+V drücken",
+-        "Export ready ({} MB) — press Ctrl+V" => "Export fertig ({} MB) — Strg+V drücken",
+-        "Export saved ({} MB): {}" => "Export gespeichert ({} MB): {}",
+-        "CLIP LENGTH" => "CLIP-LÄNGE",
+-        "Update Now" => "Jetzt aktualisieren",
+-        "Import Selected" => "Auswahl importieren",
+-        "Browse Folder" => "Ordner wählen",
+-        "Select detected folders to copy or move into your Rewind library." => "Wähle gefundene Ordner zum Kopieren oder Verschieben in deine Rewind-Bibliothek.",
+-        "Custom Folder" => "Eigener Ordner",
+-        "CBR (Bitrate)" => "CBR (Bitrate)",
+-        "Video Bitrate (CBR)" => "Video-Bitrate (CBR)",
+-        "Disk" => "Datenträger",
+-        "Search: \"{}\"" => "Suche: \"{}\"",
+-        "Low" => "Niedrig",
+-        "Pickiest: only huge, sustained audio spikes trigger a clip" => "Am strengsten: nur sehr laute, anhaltende Audiospitzen lösen einen Clip aus",
+-        "Balanced: strong audio spikes trigger a clip, smaller spikes are ignored" => "Ausgewogen: starke Audiospitzen lösen einen Clip aus, kleinere werden ignoriert",
+-        "Most sensitive: smaller or shorter audio spikes trigger more clips" => "Am empfindlichsten: auch kleinere oder kürzere Audiospitzen lösen Clips aus",
+-        "Russian translation" => "Russische Übersetzung",
+-        "Clip Saved" => "Clip gespeichert",
+-        "Saved the last {}s" => "Letzte {} s gespeichert",
+-        "Saved the last {}m" => "Letzte {} min gespeichert",
+-        "{}s · {} MB" => "{} s · {} MB",
+-        "Capturing {}s post-clip..." => "Nimmt noch {} s auf...",
+-        "Recording Started" => "Aufnahme gestartet",
+-        "Recording Stopped" => "Aufnahme gestoppt",
+-        "The disk stopped accepting data" => "Der Datenträger nimmt keine Daten mehr an",
+-        "The disk is almost full" => "Der Datenträger ist fast voll",
+-        "Open Rewind" => "Rewind öffnen",
+-        "Save Clip Now" => "Clip jetzt speichern",
+-        "Start Recording" => "Aufnahme starten",
+-        "Toggle Replay On/Off" => "Replay ein-/ausschalten",
+-        "Exit Rewind Daemon" => "Rewind-Dienst beenden",
+-        "Rewind Instant Replay (Running in Tray)" => "Rewind Sofort-Replay (läuft im Infobereich)",
+-        "Region" => "Bereich",
+-        "Window" => "Fenster",
+-        "Display" => "Bildschirm",
+-        "Rewind Clip Save Failed" => "Rewind konnte den Clip nicht speichern",
+-        "Recording not saved" => "Aufnahme nicht gespeichert",
+-        "Recording ends early" => "Aufnahme endet zu früh",
+-        "Snipping Tool Error" => "Fehler im Snipping-Tool",
+-        "Snipping Tool is disabled in Settings" => "Das Snipping-Tool ist in den Einstellungen ausgeschaltet",
+-        "Snipping Tool (rewind-snip.exe) is missing from the installation folder. Re-run the installer to repair." => "Das Snipping-Tool (rewind-snip.exe) fehlt im Installationsordner. Starte das Setup erneut, um es zu reparieren.",
+-        "Replay is Off — turn Replay On to save clips." => "Replay ist aus — schalte Replay ein, um Clips zu speichern.",
+-        "No capture source active — launch a game or select Desktop." => "Keine Aufnahmequelle aktiv — starte ein Spiel oder wähle Desktop.",
+-        "No game/desktop keyframe captured yet. Turn Replay On while a game or display is active." => "Noch kein Bild vom Spiel oder Desktop aufgenommen. Schalte Replay ein, während ein Spiel oder Bildschirm aktiv ist.",
+-        "Save already in progress" => "Speichern läuft bereits",
+-        "Saving clip..." => "Clip wird gespeichert...",
+-        "Clip save failed: {}" => "Clip nicht gespeichert: {}",
+-        "Save failed: {}" => "Speichern fehlgeschlagen: {}",
+-        "Save skipped: {}" => "Speichern übersprungen: {}",
+-        "Voice clip skipped: {}" => "Sprach-Clip übersprungen: {}",
+-        "Auto-clip skipped ({}): {}" => "Auto-Clip übersprungen ({}): {}",
+-        "Saved clip: {}" => "Clip gespeichert: {}",
+-        "Saved edits to {}" => "Änderungen gespeichert in {}",
+-        "Exported edited clip: {}" => "Bearbeiteter Clip exportiert: {}",
+-        "Saved {}" => "Gespeichert: {}",
+-        "Renamed clip to {}" => "Clip umbenannt in {}",
+-        "Clip renamed" => "Clip umbenannt",
+-        "Clip deleted (Undo available)" => "Clip gelöscht (rückgängig möglich)",
+-        "Clip restored" => "Clip wiederhergestellt",
+-        "Source clip not found" => "Original-Clip nicht gefunden",
+-        "Clip not found" => "Clip nicht gefunden",
+-        "Title cannot be empty" => "Der Titel darf nicht leer sein",
+-        "Clip file is missing on disk" => "Die Clip-Datei fehlt auf dem Datenträger",
+-        "Capture source updated" => "Aufnahmequelle geändert",
+-        "Settings applied" => "Einstellungen übernommen",
+-        "Test toast triggered" => "Test-Einblendung gesendet",
+-        "Clips folder updated" => "Clip-Ordner geändert",
+-        "Cannot shut down while a recording is in progress" => "Beenden nicht möglich, solange eine Aufnahme läuft",
+-        "Imported {} clip(s) — library refresh failed, see log" => "{} Clip(s) importiert — Bibliothek nicht aktualisiert, siehe Protokoll",
+-        "Imported {} clip(s) ({} already present)" => "{} Clip(s) importiert ({} schon vorhanden)",
+-        "Imported {} clip(s) into Rewind" => "{} Clip(s) in Rewind importiert",
+-        "Library updated: {} missing clip(s) removed" => "Bibliothek aktualisiert: {} fehlende Clip(s) entfernt",
+-        "Low disk space: {} MB free, need {} MB (incl. 500 MB reserve)" => "Wenig Speicherplatz: {} MB frei, {} MB nötig (inkl. 500 MB Reserve)",
+-        "Not enough free disk space to record ({} MB free; need 2048 MB)" => "Zu wenig Speicherplatz für die Aufnahme ({} MB frei; 2048 MB nötig)",
+-        "Storage quota cleanup failed: {}" => "Aufräumen des Speichers fehlgeschlagen: {}",
+-        "Stopping recording..." => "Aufnahme wird gestoppt...",
+-        "Stopping recording ({})..." => "Aufnahme wird gestoppt ({})...",
+-        "Recording started: {}" => "Aufnahme gestartet: {}",
+-        "Recording started ({})" => "Aufnahme gestartet ({})",
+-        "{} was closed" => "{} wurde geschlossen",
+-        "Recording stopped: {}" => "Aufnahme gestoppt: {}",
+-        "Recording saved: {}" => "Aufnahme gespeichert: {}",
+-        "Recording saved, but it ends early: {} ({})" => "Aufnahme gespeichert, endet aber zu früh: {} ({})",
+-        "Recording not saved: {}. Rewind tries again when it starts" => "Aufnahme nicht gespeichert: {}. Rewind versucht es beim nächsten Start erneut",
+-        "Recording dropped {} packet(s) — disk was too slow" => "Aufnahme hat {} Paket(e) verloren — Datenträger war zu langsam",
+-        "Recovered recording: {}" => "Aufnahme wiederhergestellt: {}",
+-        "Recording not recovered yet: {}" => "Aufnahme noch nicht wiederhergestellt: {}",
+-        "Instant Replay enabled" => "Sofort-Replay eingeschaltet",
+-        "Instant Replay paused" => "Sofort-Replay pausiert",
+-        "Instant Replay turned On (hotkey)" => "Sofort-Replay eingeschaltet (Tastenkürzel)",
+-        "Instant Replay turned Off (hotkey)" => "Sofort-Replay ausgeschaltet (Tastenkürzel)",
+-        "Auto-Clip enabled" => "Auto-Clip eingeschaltet",
+-        "Auto-Clip disabled" => "Auto-Clip ausgeschaltet",
+-        "Microphone muted" => "Mikrofon stummgeschaltet",
+-        "Microphone unmuted" => "Mikrofon eingeschaltet",
+-        "Audio device disconnected — switched to default" => "Audiogerät getrennt — Standardgerät wird benutzt",
+-        "Game audio: per-app capture unavailable, using system audio for this session" => "Spielton: Aufnahme pro App nicht möglich, Systemton wird benutzt",
+-        "No hardware video encoder available for this codec" => "Kein Hardware-Encoder für diesen Codec verfügbar",
+-        "HDR display detected — GPU HDR-to-SDR tone mapping active." => "HDR-Bildschirm erkannt — Farben werden für SDR umgerechnet.",
+-        "Recording at {}x{}: the video encoder is too slow for {}x{} at {} fps" => "Aufnahme mit {}x{}: Der Encoder ist zu langsam für {}x{} bei {} fps",
+-        "Recording at {}x{} — the capture source is smaller than {}" => "Aufnahme mit {}x{} — die Aufnahmequelle ist kleiner als {}",
+-        "Using {} — your GPU encoder tops out at ~{} Mpix/s" => "Benutzt {} — dein GPU-Encoder schafft höchstens ~{} Mpix/s",
+-        "Encoder capacity: ~{} Mpix/s — switched to {}" => "Encoder-Leistung: ~{} Mpix/s — umgestellt auf {}",
+-        "Encoder capacity: ~{} Mpix/s" => "Encoder-Leistung: ~{} Mpix/s",
+-        "Downloading neural speech model (~40 MB)..." => "Sprachmodell wird geladen (~40 MB)...",
+-        "Voice model verification failed" => "Prüfung des Sprachmodells fehlgeschlagen",
+-        "Microphone busy or unavailable — retrying" => "Mikrofon belegt oder nicht verfügbar — neuer Versuch",
+-        "Microphone busy or unavailable" => "Mikrofon belegt oder nicht verfügbar",
+-        "Select Rewind Clips Folder" => "Ordner für Rewind-Clips wählen",
+-        "Export Selected Clips To Folder" => "Ausgewählte Clips in Ordner exportieren",
+-        "Select Background Image (PNG / JPG)" => "Hintergrundbild wählen (PNG / JPG)",
+-        "Select Game Executable (.exe)" => "Spieldatei wählen (.exe)",
+-        "Select Custom Keybind Sound" => "Eigenen Tastenton wählen",
+-        "Executable Files (*.exe)" => "Programme (*.exe)",
+-        "Audio Files (*.wav;*.mp3;*.ogg;*.flac)" => "Audiodateien (*.wav;*.mp3;*.ogg;*.flac)",
+-        "All Files (*.*)" => "Alle Dateien (*.*)",
 -        _ => return None,
 -    })
--}
--
++pub fn tr_message(_lang: AppLanguage, msg: &str) -> String {
++    msg.to_owned()
+ }
+ 
 -fn tr_el(en: &str) -> Option<&'static str> {
 -    Some(match en {
 -        "Home" => "Αρχική",
@@ -1942,6 +2322,16 @@ index 0d9f69f..19308d3 100644
 -        "Isolate Discord or comms app onto Track 3 (excluded from Game Audio)" => "Απομόνωση Discord/Comms στο Κανάλι 3 (εκτός ήχου παιχνιδιού)",
 -        "Music / Media Track" => "Κανάλι Μουσικής / Media",
 -        "Isolate music or browser onto Track 4 (excluded from Game Audio)" => "Απομόνωση μουσικής/browser στο Κανάλι 4 (εκτός ήχου παιχνιδιού)",
+-        "Custom Audio Tracks" => "Προσαρμοσμένα κανάλια ήχου",
+-        "Add Track" => "Προσθήκη καναλιού",
+-        "Add up to 4 extra app tracks (~11 MB/min RAM each while playing)" => "Πρόσθεσε έως 4 επιπλέον κανάλια εφαρμογών (~11 MB/λεπτό RAM το καθένα)",
+-        "Maximum 4 custom audio tracks" => "Μέγιστο 4 προσαρμοσμένα κανάλια ήχου",
+-        "Isolate app onto its own audio track (excluded from Game Audio)" => "Απομόνωση εφαρμογής σε δικό της κανάλι (εκτός ήχου παιχνιδιού)",
+-        "MKV keeps extra tracks in Rewind Mix only" => "Το MKV κρατά τα επιπλέον κανάλια μόνο στο Rewind Mix",
+-        "Already used by another track (will stay silent)" => "Χρησιμοποιείται ήδη από άλλο κανάλι (θα μείνει σιωπηλό)",
+-        "Remove track" => "Αφαίρεση καναλιού",
+-        "Rename track" => "Μετονομασία καναλιού",
+-        "Stop recording to remove track" => "Σταμάτησε την εγγραφή για αφαίρεση",
 -        "Audio Diagnostics Log" => "Αρχείο καταγραφής ήχου",
 -        "Logs WASAPI endpoints, formats, and packet stats to audio_diag.log" => "Καταγραφή συσκευών και πακέτων WASAPI στο audio_diag.log",
 -        "Open Audio Log" => "Άνοιγμα αρχείου ήχου",
@@ -2543,6 +2933,7 @@ index 0d9f69f..19308d3 100644
 -        "Open Instagram" => "Άνοιγμα Instagram",
 -        "Created the new UI, the refreshed UI design and the website" => "Δημιούργησε το νέο περιβάλλον, τον ανανεωμένο σχεδιασμό και την ιστοσελίδα",
 -        "Special thank you for their contribution" => "Ιδιαίτερες ευχαριστίες για τη συνεισφορά",
+-        "Egyptian Arabic translation" => "Μετάφραση στα αιγυπτιακά αραβικά",
 -        "Project" => "Έργο",
 -        "Credits" => "Συντελεστές",
 -        "Creator" => "Δημιουργός",
@@ -2603,16 +2994,406 @@ index 0d9f69f..19308d3 100644
 -        "Too long to encode (max 10 min) — trim first or use Original Quality" => "Πολύ μεγάλο (έως 10 λεπτά). Κόψε το πρώτα ή διάλεξε αρχική ποιότητα",
 -        "Export cancelled" => "Η εξαγωγή ακυρώθηκε",
 -        "Could not open this background video. Pick another file." => "Δεν άνοιξε αυτό το βίντεο φόντου. Διάλεξε άλλο αρχείο.",
+-        "Allow Overlapping Clips" => "Επικάλυψη κλιπ",
+-        "Keep the full clip length even if you clip again right after" => "Κρατά όλη τη διάρκεια του κλιπ ακόμα κι αν κόψεις ξανά αμέσως μετά",
+-        "Mark Kills Only (Don't Auto-Save)" => "Μόνο σήμανση kills (χωρίς αυτόματη αποθήκευση)",
+-        "Add kill markers to your manual clips and recordings without saving clips automatically" => "Προσθέτει σημάδια kill στα χειροκίνητα κλιπ και στις εγγραφές χωρίς αυτόματη αποθήκευση",
+-        "Paused, replay and recording are off" => "Σε παύση, το replay και η εγγραφή είναι κλειστά",
+-        "Auto-Clip only marks kills" => "Το Auto-Clip σημειώνει μόνο kills",
+-        "LoL Live Client API not reachable" => "Το LoL Live Client API δεν είναι προσβάσιμο",
+-        "Problem Report" => "Αναφορά προβλήματος",
+-        "Support" => "Υποστήριξη & Διάγνωση",
+-        "Copies system, GPU, monitor, settings, and recent warnings with paths and private names removed" => "Αντιγράφει σύστημα, GPU, οθόνη, ρυθμίσεις και πρόσφατες προειδοποιήσεις χωρίς διαδρομές ή ιδιωτικά ονόματα",
+-        "Copy Problem Report" => "Αντιγραφή αναφοράς",
+-        "Problem report copied to clipboard" => "Η αναφορά προβλήματος αντιγράφηκε στο πρόχειρο",
+-        "Switched recording to 60 fps" => "Η εγγραφή άλλαξε σε 60 fps",
+-        "Switched recording to 90 fps" => "Η εγγραφή άλλαξε σε 90 fps",
+-        "Switched codec to H.264" => "Ο κωδικοποιητής άλλαξε σε H.264",
+-        "Switch to 60 fps" => "Αλλαγή σε 60 fps",
+-        "Try 90 fps" => "Δοκιμή 90 fps",
+-        "Try H.264" => "Δοκιμή H.264",
+-        "Switch to H.264" => "Αλλαγή σε H.264",
+-        "Needs HEVC Video Extensions to play back" => "Χρειάζεται HEVC Video Extensions για αναπαραγωγή",
+-        "HEVC Playback Extension Missing" => "Λείπει η επέκταση αναπαραγωγής HEVC",
+-        "Windows needs HEVC Video Extensions to play H.265 clips. New clips in H.264 play without them." => "Τα Windows χρειάζονται τις HEVC Video Extensions για κλιπ H.265. Τα νέα κλιπ σε H.264 παίζουν και χωρίς αυτές.",
+-        "Dismiss" => "Απόρριψη",
+-        "MARKS" => "ΣΗΜ.",
+-        "Microphone Mode" => "Λειτουργία μικροφώνου",
+-        "Record microphone continuously or only while holding a key" => "Εγγραφή μικροφώνου συνεχώς ή μόνο όσο κρατάς ένα πλήκτρο",
+-        "Open Mic" => "Ανοιχτό μικρόφωνο",
+-        "Push to Talk" => "Push-to-Talk",
+-        "Hold this key or Mouse 3/4/5 to record your microphone" => "Κράτα αυτό το πλήκτρο ή Mouse 3/4/5 για εγγραφή μικροφώνου",
+-        "No key set. Microphone stays silent while Push to Talk is on." => "Δεν ορίστηκε πλήκτρο. Το μικρόφωνο μένει σιωπηλό στο Push-to-Talk.",
+-        "Only works while Microphone Mode is set to Push to Talk" => "Ισχύει μόνο όταν η Λειτουργία μικροφώνου είναι Push-to-Talk",
+-        "Also bound to" => "Επίσης δεσμευμένο για",
+-        "Keyboard or Mouse 3/4/5 · Esc for no hotkey" => "Πληκτρολόγιο ή Mouse 3/4/5 · Esc για κανένα πλήκτρο",
+-        "Mic PTT" => "Μικρ. PTT",
+-        "PTT Live" => "PTT Ενεργό",
+-        "Push to Talk active (click to mute)" => "Push-to-Talk ενεργό (κλικ για σίγαση)",
+-        "Push to Talk ready (click to mute)" => "Push-to-Talk έτοιμο (κλικ για σίγαση)",
+-        "Daemon RAM:" => "RAM υπηρεσίας:",
+-        "Constant target bitrate for CBR streams" => "Σταθερός ρυθμός bit για CBR",
+-        "Auto-scales playback & pauses heavy UI effects on weak GPUs or battery" => "Προσαρμόζει την αναπαραγωγή και παύει τα βαριά εφέ σε αδύναμη GPU ή μπαταρία",
+-        "Instant replay buffer duration synced with the top command bar" => "Διάρκεια του buffer Instant Replay, συγχρονισμένη με την πάνω μπάρα",
+-        "Instant" => "Άμεσα",
+-        "5 seconds" => "5 δευτερόλεπτα",
+-        "10 seconds" => "10 δευτερόλεπτα",
+-        "15 seconds" => "15 δευτερόλεπτα",
+-        "Off · 0% overhead" => "Ανενεργό · 0% επιβάρυνση",
+-        "Disables Windows' built-in Win+Shift+S shortcut (sign out or restart Explorer once to apply)" => "Απενεργοποιεί τη συντόμευση Win+Shift+S των Windows (κάντε μία φορά αποσύνδεση ή επανεκκίνηση του Explorer)",
+-        "Automatically switch from Desktop capture to game capture when a game launches" => "Αλλάζει αυτόματα από εγγραφή επιφάνειας εργασίας σε εγγραφή παιχνιδιού όταν ξεκινά ένα παιχνίδι",
+-        "Automatically save short clips when big moments happen in supported games" => "Αποθηκεύει αυτόματα σύντομα κλιπ στις μεγάλες στιγμές των υποστηριζόμενων παιχνιδιών",
+-        "Auto Clip is off. Turn it on above to enable triggers and customize game rules." => "Το Auto Clip είναι ανενεργό. Ενεργοποιήστε το παραπάνω για να ρυθμίσετε κανόνες ανά παιχνίδι.",
+-        "Loud Moment Detection (Extra Trigger)" => "Ανίχνευση δυνατών στιγμών (επιπλέον ενεργοποίηση)",
+-        "Also save clips on loud audio spikes for games that have their own event detection" => "Αποθηκεύει κλιπ και σε δυνατούς ήχους, σε παιχνίδια με δική τους ανίχνευση συμβάντων",
+-        "Uses Riot's official local event API" => "Χρησιμοποιεί το επίσημο τοπικό API συμβάντων της Riot",
+-        "Reads local game log files automatically" => "Διαβάζει αυτόματα τα τοπικά αρχεία καταγραφής του παιχνιδιού",
+-        "Automatic" => "Αυτόματα",
+-        "{} games" => "{} παιχνίδια",
+-        "Showing {} of {}" => "Εμφανίζονται {} από {}",
+-        "Group back-to-back kills or plays within this time into one clip (default: 12s)" => "Ενώνει διαδοχικά kills ή φάσεις μέσα σε αυτόν τον χρόνο σε ένα κλιπ (προεπιλογή: 12 δ.)",
+-        "Minimum pause after saving an Auto Clip before starting another (default: 15s)" => "Ελάχιστη παύση μετά από ένα Auto Clip πριν από το επόμενο (προεπιλογή: 15 δ.)",
+-        "Optional PNG/JPG/GIF or looping MP4/MOV behind Fluent UI" => "Προαιρετικά: PNG/JPG/GIF ή επαναλαμβανόμενο MP4/MOV ως φόντο",
+-        "Choose a Background Picture above to enable auto palette" => "Επιλέξτε παραπάνω εικόνα φόντου για την αυτόματη παλέτα",
+-        "Choose a Background Picture first" => "Επιλέξτε πρώτα εικόνα φόντου",
+-        "Windows 11 Accent Color" => "Χρώμα έμφασης των Windows 11",
+-        "Themes active indicators, buttons, storage ring, and Mica glow" => "Χρωματίζει ενεργές ενδείξεις, κουμπιά, δακτύλιο αποθήκευσης και λάμψη Mica",
+-        "Automatically start desktop capture when Rewind starts (otherwise waits for a game or Desktop)" => "Ξεκινά την εγγραφή επιφάνειας εργασίας μαζί με το Rewind (αλλιώς περιμένει παιχνίδι ή επιφάνεια εργασίας)",
+-        "Current: {}" => "Τρέχον: {}",
+-        "Go to Clipping Settings" => "Ρυθμίσεις κλιπ",
+-        "H.264 120fps may drop frames on this GPU; HEVC/AV1 recommended" => "Το H.264 στα 120 fps ίσως χάνει καρέ σε αυτή την GPU· προτείνεται HEVC/AV1",
+-        "Selected preset exceeds measured GPU budget; may drop frames" => "Η επιλογή ξεπερνά τη μετρημένη ισχύ της GPU· ίσως χαθούν καρέ",
+-        "Local User" => "Τοπικός χρήστης",
+-        "Close Editor" => "Κλείσιμο επεξεργασίας",
+-        "Split clip at playhead" => "Διαίρεση του κλιπ στη θέση αναπαραγωγής",
+-        "Click a segment below, then Delete Segment" => "Κάντε κλικ σε ένα τμήμα παρακάτω και μετά στη διαγραφή τμήματος",
+-        "Click a split clip or audio segment below, then Mute Segment" => "Κάντε κλικ σε ένα τμήμα κλιπ ή ήχου παρακάτω και μετά στη σίγαση τμήματος",
+-        "CLIP TITLE" => "ΤΙΤΛΟΣ ΚΛΙΠ",
+-        "GAME" => "ΠΑΙΧΝΙΔΙ",
+-        "CREATED" => "ΔΗΜΙΟΥΡΓΗΘΗΚΕ",
+-        "FILE LOCATION" => "ΘΕΣΗ ΑΡΧΕΙΟΥ",
+-        "On Device" => "Στη συσκευή",
+-        "Exit" => "Έξοδος",
+-        "Update Required" => "Απαιτείται ενημέρωση",
+-        "A newer Rewind release ({}) is available on GitHub (installed: v{}). Update to continue." => "Υπάρχει νεότερη έκδοση του Rewind ({}) στο GitHub (εγκατεστημένη: v{}). Ενημερώστε για να συνεχίσετε.",
+-        "Includes latest capture, audio/video sync, and stability fixes." => "Περιλαμβάνει τις τελευταίες διορθώσεις εγγραφής, συγχρονισμού ήχου/εικόνας και σταθερότητας.",
+-        "Downloading Installer..." => "Λήψη προγράμματος εγκατάστασης...",
+-        "Exporting {}... {}%" => "Εξαγωγή {}... {}%",
+-        "{} exceeds this GPU encoder's capacity; frames may drop" => "Το {} ξεπερνά τις δυνατότητες του κωδικοποιητή της GPU· ίσως χαθούν καρέ",
+-        "Exit Fullscreen (Esc)" => "Έξοδος από πλήρη οθόνη (Esc)",
+-        "Fullscreen (F)" => "Πλήρης οθόνη (F)",
+-        "Share Clip" => "Κοινοποίηση κλιπ",
+-        "Loading" => "Φόρτωση",
+-        "+ {} more clip(s)" => "+ {} ακόμη κλιπ",
+-        "Import ({})" => "Εισαγωγή ({})",
+-        "Native · 120" => "Εγγενής · 120",
+-        "Auto (GPU Vendor)" => "Αυτόματο (κατασκευαστής GPU)",
+-        "CQP (Quality)" => "CQP (Ποιότητα)",
+-        "AV1 (Hardware)" => "AV1 (Υλικό)",
+-        "Daemon is back online" => "Η υπηρεσία λειτουργεί ξανά",
+-        "Copied {} clips to folder" => "Αντιγράφηκαν {} κλιπ στον φάκελο",
+-        "Copied {} clips, {} failed" => "Αντιγράφηκαν {} κλιπ, απέτυχαν {}",
+-        "Export failed: {}" => "Η εξαγωγή απέτυχε: {}",
+-        "Encoding for {}..." => "Κωδικοποίηση για {}...",
+-        "Exporting under {} MB at {}p{} — longer clip, quality reduced" => "Εξαγωγή κάτω από {} MB στα {}p{} — μεγάλο κλιπ, μειωμένη ποιότητα",
+-        "Discord clip ready ({} MB) — press Ctrl+V in Discord" => "Το κλιπ για Discord είναι έτοιμο ({} MB) — πατήστε Ctrl+V στο Discord",
+-        "Export ready ({} MB) — press Ctrl+V" => "Η εξαγωγή είναι έτοιμη ({} MB) — πατήστε Ctrl+V",
+-        "Export saved ({} MB): {}" => "Η εξαγωγή αποθηκεύτηκε ({} MB): {}",
+-        "CLIP LENGTH" => "ΔΙΑΡΚΕΙΑ ΚΛΙΠ",
+-        "Update Now" => "Ενημέρωση τώρα",
+-        "Import Selected" => "Εισαγωγή επιλεγμένων",
+-        "Browse Folder" => "Επιλογή φακέλου",
+-        "Select detected folders to copy or move into your Rewind library." => "Επιλέξτε φακέλους για αντιγραφή ή μεταφορά στη βιβλιοθήκη του Rewind.",
+-        "Custom Folder" => "Προσαρμοσμένος φάκελος",
+-        "CBR (Bitrate)" => "CBR (Ρυθμός bit)",
+-        "Video Bitrate (CBR)" => "Ρυθμός bit βίντεο (CBR)",
+-        "Disk" => "Δίσκος",
+-        "Search: \"{}\"" => "Αναζήτηση: \"{}\"",
+-        "Low" => "Χαμηλή",
+-        "Pickiest: only huge, sustained audio spikes trigger a clip" => "Πιο αυστηρό: μόνο πολύ δυνατές, παρατεταμένες κορυφές ήχου δημιουργούν κλιπ",
+-        "Balanced: strong audio spikes trigger a clip, smaller spikes are ignored" => "Ισορροπημένο: οι δυνατές κορυφές ήχου δημιουργούν κλιπ, οι μικρότερες αγνοούνται",
+-        "Most sensitive: smaller or shorter audio spikes trigger more clips" => "Πιο ευαίσθητο: και μικρότερες ή συντομότερες κορυφές ήχου δημιουργούν κλιπ",
+-        "Russian translation" => "Μετάφραση στα ρωσικά",
+-        "Clip Saved" => "Το κλιπ αποθηκεύτηκε",
+-        "Saved the last {}s" => "Αποθηκεύτηκαν τα τελευταία {} δ.",
+-        "Saved the last {}m" => "Αποθηκεύτηκαν τα τελευταία {} λ.",
+-        "{}s · {} MB" => "{} δ. · {} MB",
+-        "Capturing {}s post-clip..." => "Εγγραφή για ακόμη {} δ....",
+-        "Recording Started" => "Η εγγραφή ξεκίνησε",
+-        "Recording Stopped" => "Η εγγραφή σταμάτησε",
+-        "The disk stopped accepting data" => "Ο δίσκος σταμάτησε να δέχεται δεδομένα",
+-        "The disk is almost full" => "Ο δίσκος είναι σχεδόν γεμάτος",
+-        "Open Rewind" => "Άνοιγμα Rewind",
+-        "Save Clip Now" => "Αποθήκευση κλιπ τώρα",
+-        "Start Recording" => "Έναρξη εγγραφής",
+-        "Toggle Replay On/Off" => "Ενεργοποίηση/απενεργοποίηση Replay",
+-        "Exit Rewind Daemon" => "Έξοδος από την υπηρεσία Rewind",
+-        "Rewind Instant Replay (Running in Tray)" => "Rewind άμεσο replay (εκτελείται στην περιοχή ειδοποιήσεων)",
+-        "Region" => "Περιοχή",
+-        "Window" => "Παράθυρο",
+-        "Display" => "Οθόνη",
+-        "Rewind Clip Save Failed" => "Το Rewind δεν αποθήκευσε το κλιπ",
+-        "Recording not saved" => "Η εγγραφή δεν αποθηκεύτηκε",
+-        "Recording ends early" => "Η εγγραφή τελειώνει νωρίτερα",
+-        "Snipping Tool Error" => "Σφάλμα εργαλείου αποκομμάτων",
+-        "Snipping Tool is disabled in Settings" => "Το εργαλείο αποκομμάτων είναι απενεργοποιημένο στις Ρυθμίσεις",
+-        "Snipping Tool (rewind-snip.exe) is missing from the installation folder. Re-run the installer to repair." => "Το εργαλείο αποκομμάτων (rewind-snip.exe) λείπει από τον φάκελο εγκατάστασης. Εκτελέστε ξανά το πρόγραμμα εγκατάστασης για επιδιόρθωση.",
+-        "Replay is Off — turn Replay On to save clips." => "Το Replay είναι ανενεργό — ενεργοποιήστε το για αποθήκευση κλιπ.",
+-        "No capture source active — launch a game or select Desktop." => "Δεν υπάρχει ενεργή πηγή — ανοίξτε ένα παιχνίδι ή επιλέξτε Επιφάνεια εργασίας.",
+-        "No game/desktop keyframe captured yet. Turn Replay On while a game or display is active." => "Δεν έχει καταγραφεί ακόμη εικόνα. Ενεργοποιήστε το Replay ενώ είναι ενεργό ένα παιχνίδι ή μια οθόνη.",
+-        "Save already in progress" => "Η αποθήκευση είναι ήδη σε εξέλιξη",
+-        "Saving clip..." => "Αποθήκευση κλιπ...",
+-        "Clip save failed: {}" => "Το κλιπ δεν αποθηκεύτηκε: {}",
+-        "Save failed: {}" => "Η αποθήκευση απέτυχε: {}",
+-        "Save skipped: {}" => "Η αποθήκευση παραλείφθηκε: {}",
+-        "Voice clip skipped: {}" => "Το φωνητικό κλιπ παραλείφθηκε: {}",
+-        "Auto-clip skipped ({}): {}" => "Το αυτόματο κλιπ παραλείφθηκε ({}): {}",
+-        "Saved clip: {}" => "Αποθηκεύτηκε κλιπ: {}",
+-        "Saved edits to {}" => "Οι αλλαγές αποθηκεύτηκαν στο {}",
+-        "Exported edited clip: {}" => "Εξαγωγή επεξεργασμένου κλιπ: {}",
+-        "Saved {}" => "Αποθηκεύτηκε: {}",
+-        "Renamed clip to {}" => "Το κλιπ μετονομάστηκε σε {}",
+-        "Clip renamed" => "Το κλιπ μετονομάστηκε",
+-        "Clip deleted (Undo available)" => "Το κλιπ διαγράφηκε (μπορεί να αναιρεθεί)",
+-        "Clip restored" => "Το κλιπ επαναφέρθηκε",
+-        "Source clip not found" => "Το αρχικό κλιπ δεν βρέθηκε",
+-        "Clip not found" => "Το κλιπ δεν βρέθηκε",
+-        "Title cannot be empty" => "Ο τίτλος δεν μπορεί να είναι κενός",
+-        "Clip file is missing on disk" => "Το αρχείο του κλιπ λείπει από τον δίσκο",
+-        "Capture source updated" => "Η πηγή εγγραφής άλλαξε",
+-        "Settings applied" => "Οι ρυθμίσεις εφαρμόστηκαν",
+-        "Test toast triggered" => "Στάλθηκε δοκιμαστική ειδοποίηση",
+-        "Clips folder updated" => "Ο φάκελος κλιπ άλλαξε",
+-        "Cannot shut down while a recording is in progress" => "Δεν γίνεται τερματισμός όσο υπάρχει εγγραφή σε εξέλιξη",
+-        "Imported {} clip(s) — library refresh failed, see log" => "Εισήχθησαν {} κλιπ — η βιβλιοθήκη δεν ανανεώθηκε, δείτε το αρχείο καταγραφής",
+-        "Imported {} clip(s) ({} already present)" => "Εισήχθησαν {} κλιπ ({} υπήρχαν ήδη)",
+-        "Imported {} clip(s) into Rewind" => "Εισήχθησαν {} κλιπ στο Rewind",
+-        "Library updated: {} missing clip(s) removed" => "Η βιβλιοθήκη ενημερώθηκε: αφαιρέθηκαν {} κλιπ που έλειπαν",
+-        "Low disk space: {} MB free, need {} MB (incl. 500 MB reserve)" => "Λίγος χώρος στον δίσκο: {} MB ελεύθερα, χρειάζονται {} MB (μαζί με 500 MB εφεδρεία)",
+-        "Not enough free disk space to record ({} MB free; need 2048 MB)" => "Δεν υπάρχει αρκετός χώρος για εγγραφή ({} MB ελεύθερα· χρειάζονται 2048 MB)",
+-        "Storage quota cleanup failed: {}" => "Ο καθαρισμός χώρου απέτυχε: {}",
+-        "Stopping recording..." => "Διακοπή εγγραφής...",
+-        "Stopping recording ({})..." => "Διακοπή εγγραφής ({})...",
+-        "Recording started: {}" => "Η εγγραφή ξεκίνησε: {}",
+-        "Recording started ({})" => "Η εγγραφή ξεκίνησε ({})",
+-        "{} was closed" => "Το {} έκλεισε",
+-        "Recording stopped: {}" => "Η εγγραφή σταμάτησε: {}",
+-        "Recording saved: {}" => "Η εγγραφή αποθηκεύτηκε: {}",
+-        "Recording saved, but it ends early: {} ({})" => "Η εγγραφή αποθηκεύτηκε, αλλά τελειώνει νωρίτερα: {} ({})",
+-        "Recording not saved: {}. Rewind tries again when it starts" => "Η εγγραφή δεν αποθηκεύτηκε: {}. Το Rewind θα προσπαθήσει ξανά όταν ξεκινήσει",
+-        "Recording dropped {} packet(s) — disk was too slow" => "Η εγγραφή έχασε {} πακέτα — ο δίσκος ήταν πολύ αργός",
+-        "Recovered recording: {}" => "Ανακτήθηκε εγγραφή: {}",
+-        "Recording not recovered yet: {}" => "Η εγγραφή δεν ανακτήθηκε ακόμη: {}",
+-        "Instant Replay enabled" => "Το άμεσο replay ενεργοποιήθηκε",
+-        "Instant Replay paused" => "Το άμεσο replay σε παύση",
+-        "Instant Replay turned On (hotkey)" => "Το άμεσο replay ενεργοποιήθηκε (πλήκτρο)",
+-        "Instant Replay turned Off (hotkey)" => "Το άμεσο replay απενεργοποιήθηκε (πλήκτρο)",
+-        "Auto-Clip enabled" => "Το αυτόματο κλιπ ενεργοποιήθηκε",
+-        "Auto-Clip disabled" => "Το αυτόματο κλιπ απενεργοποιήθηκε",
+-        "Microphone muted" => "Το μικρόφωνο σε σίγαση",
+-        "Microphone unmuted" => "Το μικρόφωνο ενεργοποιήθηκε",
+-        "Audio device disconnected — switched to default" => "Η συσκευή ήχου αποσυνδέθηκε — χρήση της προεπιλεγμένης",
+-        "Game audio: per-app capture unavailable, using system audio for this session" => "Ήχος παιχνιδιού: δεν γίνεται εγγραφή ανά εφαρμογή, χρησιμοποιείται ο ήχος συστήματος",
+-        "No hardware video encoder available for this codec" => "Δεν υπάρχει κωδικοποιητής υλικού για αυτόν τον codec",
+-        "HDR display detected — GPU HDR-to-SDR tone mapping active." => "Εντοπίστηκε οθόνη HDR — τα χρώματα μετατρέπονται σε SDR.",
+-        "Recording at {}x{}: the video encoder is too slow for {}x{} at {} fps" => "Εγγραφή σε {}x{}: ο κωδικοποιητής είναι πολύ αργός για {}x{} στα {} fps",
+-        "Recording at {}x{} — the capture source is smaller than {}" => "Εγγραφή σε {}x{} — η πηγή είναι μικρότερη από {}",
+-        "Using {} — your GPU encoder tops out at ~{} Mpix/s" => "Χρήση {} — ο κωδικοποιητής GPU φτάνει έως ~{} Mpix/s",
+-        "Encoder capacity: ~{} Mpix/s — switched to {}" => "Δυνατότητα κωδικοποιητή: ~{} Mpix/s — αλλαγή σε {}",
+-        "Encoder capacity: ~{} Mpix/s" => "Δυνατότητα κωδικοποιητή: ~{} Mpix/s",
+-        "Downloading neural speech model (~40 MB)..." => "Λήψη μοντέλου φωνής (~40 MB)...",
+-        "Voice model verification failed" => "Ο έλεγχος του μοντέλου φωνής απέτυχε",
+-        "Microphone busy or unavailable — retrying" => "Το μικρόφωνο είναι απασχολημένο ή μη διαθέσιμο — νέα προσπάθεια",
+-        "Microphone busy or unavailable" => "Το μικρόφωνο είναι απασχολημένο ή μη διαθέσιμο",
+-        "Select Rewind Clips Folder" => "Επιλογή φακέλου κλιπ του Rewind",
+-        "Export Selected Clips To Folder" => "Εξαγωγή επιλεγμένων κλιπ σε φάκελο",
+-        "Select Background Image (PNG / JPG)" => "Επιλογή εικόνας φόντου (PNG / JPG)",
+-        "Select Game Executable (.exe)" => "Επιλογή αρχείου παιχνιδιού (.exe)",
+-        "Select Custom Keybind Sound" => "Επιλογή ήχου πλήκτρου",
+-        "Executable Files (*.exe)" => "Εκτελέσιμα αρχεία (*.exe)",
+-        "Audio Files (*.wav;*.mp3;*.ogg;*.flac)" => "Αρχεία ήχου (*.wav;*.mp3;*.ogg;*.flac)",
+-        "All Files (*.*)" => "Όλα τα αρχεία (*.*)",
 -        _ => return None,
 -    })
-+pub fn tr_dyn(_lang: AppLanguage, en: &str) -> &str {
-+    en
+-}
+-
+-pub fn translate_auto_clip_status(lang: AppLanguage, status: &str) -> String {
+-    if lang == AppLanguage::English {
+-        return status.to_owned();
+-    }
+-    if let Some(rest) = status.strip_prefix("Marking kills (") {
+-        if let Some((game, note)) = rest.split_once(") - ") {
+-            let note = tr_dyn(lang, note);
+-            return match lang {
+-                AppLanguage::Deutsch => format!("Markiert Kills ({game}) - {note}"),
+-                AppLanguage::Greek => format!("Σήμανση kills ({game}) - {note}"),
+-                AppLanguage::ArabicEgypt | AppLanguage::Russian => tr_dyn(lang, "Marking kills ({game}) - {note}")
+-                    .replace("{game}", game)
+-                    .replace("{note}", note),
+-                AppLanguage::English => status.to_owned(),
+-            };
+-        }
+-        if let Some(game) = rest.strip_suffix(')') {
+-            return match lang {
+-                AppLanguage::Deutsch => format!("Markiert Kills ({game})"),
+-                AppLanguage::Greek => format!("Σήμανση kills ({game})"),
+-                AppLanguage::ArabicEgypt | AppLanguage::Russian => tr_dyn(lang, "Marking kills ({game})").replace("{game}", game),
+-                AppLanguage::English => status.to_owned(),
+-            };
+-        }
+-    }
+-    if let Some(game) = status.strip_prefix("No kill marks for ") {
+-        return match lang {
+-            AppLanguage::Deutsch => format!("Keine Kill-Markierungen für {game}"),
+-            AppLanguage::Greek => format!("Χωρίς σημάδια kill για {game}"),
+-            AppLanguage::ArabicEgypt | AppLanguage::Russian => tr_dyn(lang, "No kill marks for {game}").replace("{game}", game),
+-            AppLanguage::English => status.to_owned(),
+-        };
+-    }
+-    if let Some(game) = status.strip_prefix("Paused for ") {
+-        return match lang {
+-            AppLanguage::Deutsch => format!("Pausiert für {game}"),
+-            AppLanguage::Greek => format!("Σε παύση για {game}"),
+-            AppLanguage::ArabicEgypt | AppLanguage::Russian => tr_dyn(lang, "Paused for {game}").replace("{game}", game),
+-            AppLanguage::English => status.to_owned(),
+-        };
+-    }
+-    if let Some(game) = status.strip_prefix("Coming soon for ") {
+-        return match lang {
+-            AppLanguage::Deutsch => format!("Bald verfügbar für {game}"),
+-            AppLanguage::Greek => format!("Σύντομα για {game}"),
+-            AppLanguage::ArabicEgypt | AppLanguage::Russian => tr_dyn(lang, "Coming soon for {game}").replace("{game}", game),
+-            AppLanguage::English => status.to_owned(),
+-        };
+-    }
+-    tr_dyn(lang, status).to_owned()
++pub fn translate_auto_clip_status(_lang: AppLanguage, status: &str) -> String {
++    status.to_owned()
+ }
+ 
+ pub fn format_steady_fps_banner(
+-    lang: AppLanguage,
++    _lang: AppLanguage,
+     configured_fps: u32,
+     drops_count: u32,
+     steady_fps: u32,
+ ) -> String {
+-    match lang {
+-        AppLanguage::English => format!(
+-            "{configured_fps} fps overloaded your encoder {drops_count} times. Recording at a steady {steady_fps} fps."
+-        ),
+-        AppLanguage::Deutsch => format!(
+-            "{configured_fps} fps hat deinen Encoder {drops_count}-mal überlastet. Aufnahme läuft stabil mit {steady_fps} fps."
+-        ),
+-        AppLanguage::Greek => format!(
+-            "Τα {configured_fps} fps υπερφόρτωσαν τον κωδικοποιητή {drops_count} φορές. Η εγγραφή συνεχίζει σταθερά στα {steady_fps} fps."
+-        ),
+-        AppLanguage::ArabicEgypt | AppLanguage::Russian => tr_dyn(
+-            lang,
+-            "{configured_fps} fps overloaded your encoder {drops_count} times. Recording at a steady {steady_fps} fps.",
+-        )
+-        .replace("{configured_fps}", &configured_fps.to_string())
+-        .replace("{drops_count}", &drops_count.to_string())
+-        .replace("{steady_fps}", &steady_fps.to_string()),
+-    }
+-}
+-
+-#[cfg(test)]
+-mod tests {
+-    use super::*;
+-
+-    #[test]
+-    fn auto_clip_mark_only_statuses_and_fps_banner_translate_in_every_language() {
+-        for lang in AppLanguage::ALL.into_iter().skip(1) {
+-            for sample in [
+-                "Waiting for game",
+-                "Marking kills (Valorant)",
+-                "Marking kills (League of Legends) - LoL Live Client API not reachable",
+-                "No kill marks for Minecraft",
+-                "Paused for Counter-Strike 2",
+-                "Coming soon for Fortnite",
+-                "Auto-Clip only marks kills",
+-            ] {
+-                let translated = translate_auto_clip_status(lang, sample);
+-                assert_ne!(translated, sample, "{lang:?} did not translate {sample:?}");
+-            }
+-            let banner = format_steady_fps_banner(lang, 120, 3, 60);
+-            assert!(banner.contains("120") && banner.contains("60") && banner.contains('3'));
+-            assert_ne!(banner, format_steady_fps_banner(AppLanguage::English, 120, 3, 60));
+-        }
+-    }
+-
+-    #[test]
+-    fn filled_texts_keep_every_value_in_every_language() {
+-        for lang in AppLanguage::ALL {
+-            for (en, values) in [
+-                ("Import ({})", &["7"][..]),
+-                ("Showing {} of {}", &["3", "9"]),
+-                ("Exporting {}... {}%", &["{}", "42"]),
+-                ("Exporting under {} MB at {}p{} — longer clip, quality reduced", &["20", "720", "30"]),
+-            ] {
+-                let text = tr_fill(lang, en, values);
+-                assert!(values.iter().all(|v| text.contains(v)), "{lang:?}: {text}");
+-                assert_eq!(text.matches("{}").count(), values.iter().filter(|v| **v == "{}").count());
+-            }
+-        }
+-    }
+-
+-    #[test]
+-    fn daemon_messages_are_translated_and_keep_their_values() {
+-        for en in REASON_MESSAGES.iter().chain(NAME_MESSAGES) {
+-            let values: Vec<String> =
+-                (1..=en.matches("{}").count()).map(|i| format!("{i}7.mp4")).collect();
+-            let values: Vec<&str> = values.iter().map(String::as_str).collect();
+-            let msg = fill(en, &values);
+-            assert_eq!(tr_message(AppLanguage::English, &msg), msg);
+-            for lang in [AppLanguage::Deutsch, AppLanguage::Greek] {
+-                assert_eq!(tr_message(lang, &msg), tr_fill(lang, en, &values), "{msg:?}");
+-                assert_ne!(tr_message(lang, &msg), msg);
+-            }
+-        }
+-        for (msg, text) in [
+-            ("Recording stopped: The disk is almost full", "Aufnahme gestoppt: Der Datenträger ist fast voll"),
+-            ("Recording stopped: VALORANT was closed", "Aufnahme gestoppt: VALORANT wurde geschlossen"),
+-            ("Renamed clip to Settings", "Clip umbenannt in Settings"),
+-            ("Some new message", "Some new message"),
+-        ] {
+-            assert_eq!(tr_message(AppLanguage::Deutsch, msg), text);
+-        }
+-    }
+-
+-    #[test]
+-    fn arabic_file_loads_joined_for_the_screen_and_plain_for_search() {
+-        let lang = AppLanguage::ArabicEgypt;
+-        assert!(ARABIC.len() > 800);
+-        assert_eq!(tr_search(lang, "Home"), "الرئيسية");
+-        assert_eq!(tr_dyn(lang, "Home"), shape_arabic_forms("الرئيسية"));
+-        assert_eq!(tr_dyn(lang, "Discord"), "Discord");
+-        for (en, text) in ARABIC.iter() {
+-            assert!(!crate::arabic::is_unshaped(&text.joined), "{en:?} is not joined");
+-        }
+-    }
+-
+-    #[test]
+-    fn translation_files_keep_every_placeholder() {
+-        assert!(RUSSIAN.len() > 800);
+-        assert_eq!(tr_dyn(AppLanguage::Russian, "Home"), "Главная");
+-        let arabic = ARABIC.iter().map(|(en, text)| (*en, &text.plain));
+-        for (en, text) in arabic.chain(RUSSIAN.iter().map(|(en, text)| (*en, text))) {
+-            for part in ["{}", "{game}", "{note}", "{configured_fps}", "{drops_count}", "{steady_fps}", "\n"] {
+-                assert_eq!(en.matches(part).count(), text.matches(part).count(), "{en:?}");
+-            }
+-        }
+-    }
++    format!(
++        "{configured_fps} fps overloaded your encoder {drops_count} times. Recording at a steady {steady_fps} fps."
++    )
  }
 diff --git a/src/ipc.rs b/src/ipc.rs
-index 1a3b9b9..ff96503 100644
+index 31e16a1..c10e3fe 100644
 --- a/src/ipc.rs
 +++ b/src/ipc.rs
-@@ -90,6 +90,7 @@ pub struct DaemonSnapshot {
+@@ -103,6 +103,7 @@ pub struct DaemonSnapshot {
  #[serde(tag = "cmd", content = "payload")]
  pub enum IpcRequest {
      GetSnapshot,
@@ -2620,19 +3401,19 @@ index 1a3b9b9..ff96503 100644
      SetReplay(bool),
      SetMicEnabled(bool),
      SetAutoClipEnabled(bool),
-@@ -142,6 +143,8 @@ pub struct IpcResponse {
-     pub restarting: bool,
-     #[serde(default)]
+@@ -158,6 +159,8 @@ pub struct IpcResponse {
      pub external_sources: Option<Vec<ExternalClipSource>>,
+     #[serde(default)]
+     pub problem_report: Option<String>,
 +    #[serde(default)]
 +    pub mic_level: Option<f32>,
  }
  
  impl IpcResponse {
-@@ -153,6 +156,19 @@ impl IpcResponse {
-             snapshot: Some(snapshot),
+@@ -170,6 +173,20 @@ impl IpcResponse {
              restarting: false,
              external_sources: None,
+             problem_report: None,
 +            mic_level: None,
 +        }
 +    }
@@ -2645,23 +3426,24 @@ index 1a3b9b9..ff96503 100644
 +            snapshot: None,
 +            restarting: false,
 +            external_sources: None,
++            problem_report: None,
 +            mic_level: Some(mic_level),
          }
      }
  
-@@ -164,6 +180,7 @@ impl IpcResponse {
-             snapshot: None,
+@@ -191,6 +208,7 @@ impl IpcResponse {
              restarting: false,
              external_sources: None,
+             problem_report: None,
 +            mic_level: None,
          }
      }
  }
 diff --git a/src/lib.rs b/src/lib.rs
-index d5e127e..587a027 100644
+index eff01db..bc98191 100644
 --- a/src/lib.rs
 +++ b/src/lib.rs
-@@ -7,7 +7,6 @@ pub mod auto_clip;
+@@ -8,7 +8,6 @@ pub mod auto_clip;
  pub mod capture;
  pub mod config;
  #[cfg(feature = "media")]
@@ -2670,18 +3452,26 @@ index d5e127e..587a027 100644
  pub mod enhance;
  pub mod game_detector;
 diff --git a/src/state.rs b/src/state.rs
-index e4ad57f..36368dd 100644
+index 2464d93..c9bca44 100644
 --- a/src/state.rs
 +++ b/src/state.rs
-@@ -141,7 +141,6 @@ pub enum ActivePopup {
-     SettingsMusicApp,
+@@ -142,7 +142,6 @@ pub enum ActivePopup {
+     SettingsCustomAudioApp(usize),
      SettingsCustomGameApp,
      SettingsIgnoredGameApp,
 -    SettingsLanguage,
      SettingsOverlayMode,
      SettingsOverlayPosition,
      SettingsKeystrokeCorner,
-@@ -434,6 +433,9 @@ pub struct RewindUiState {
+@@ -173,7 +172,6 @@ impl ActivePopup {
+             Self::SettingsMusicApp => 19,
+             Self::SettingsCustomGameApp => 20,
+             Self::SettingsIgnoredGameApp => 21,
+-            Self::SettingsLanguage => 22,
+             Self::SettingsOverlayMode => 23,
+             Self::SettingsOverlayPosition => 24,
+             Self::SettingsKeystrokeCorner => 25,
+@@ -470,6 +468,9 @@ pub struct RewindUiState {
      pub snapshot_loaded: bool,
      pub daemon_connecting_since: Option<f64>,
      pub last_poll_secs: f64,
@@ -2691,7 +3481,7 @@ index e4ad57f..36368dd 100644
  
      pub active_tab: NavTab,
      pub history: Vec<NavTab>,
-@@ -654,13 +656,17 @@ impl RewindUiState {
+@@ -707,13 +708,17 @@ impl RewindUiState {
          let (avatar_tx, avatar_rx) = mpsc::channel::<(String, Option<ColorImage>)>();
          let (reveal_tx, reveal_rx) = mpsc::channel::<bool>();
          let snapshot_inflight = Arc::new(AtomicBool::new(false));
@@ -2709,7 +3499,7 @@ index e4ad57f..36368dd 100644
                  mutations: Arc<AtomicU32>,
                  armed: bool,
              }
-@@ -669,6 +675,8 @@ impl RewindUiState {
+@@ -722,6 +727,8 @@ impl RewindUiState {
                      if self.armed {
                          if self.is_snap {
                              self.inflight.store(false, Ordering::Release);
@@ -2718,7 +3508,7 @@ index e4ad57f..36368dd 100644
                          } else {
                              self.mutations.fetch_sub(1, Ordering::AcqRel);
                          }
-@@ -678,9 +686,12 @@ impl RewindUiState {
+@@ -731,9 +738,12 @@ impl RewindUiState {
              thread::spawn(move || {
                  while let Ok(req) = req_rx.recv() {
                      let is_snap = matches!(req, IpcRequest::GetSnapshot);
@@ -2731,7 +3521,7 @@ index e4ad57f..36368dd 100644
                          mutations: Arc::clone(&mutations_bg),
                          armed: true,
                      };
-@@ -698,6 +709,8 @@ impl RewindUiState {
+@@ -752,6 +762,8 @@ impl RewindUiState {
                      guard.armed = false;
                      if is_snap {
                          inflight_bg.store(false, Ordering::Release);
@@ -2740,7 +3530,7 @@ index e4ad57f..36368dd 100644
                      } else {
                          mutations_bg.fetch_sub(1, Ordering::AcqRel);
                      }
-@@ -714,6 +727,9 @@ impl RewindUiState {
+@@ -768,6 +780,9 @@ impl RewindUiState {
              daemon_connected: connected,
              snapshot_loaded: false,
              last_poll_secs: 0.0,
@@ -2750,7 +3540,7 @@ index e4ad57f..36368dd 100644
              snapshot_inflight,
              ipc_mutations_inflight,
  
-@@ -922,7 +938,7 @@ impl RewindUiState {
+@@ -984,7 +999,7 @@ impl RewindUiState {
      }
  
      pub fn send_async(&self, req: IpcRequest) {
@@ -2759,7 +3549,7 @@ index e4ad57f..36368dd 100644
          if is_mutation {
              self.ipc_mutations_inflight.fetch_add(1, Ordering::AcqRel);
          }
-@@ -1167,6 +1183,9 @@ impl RewindUiState {
+@@ -1253,6 +1268,9 @@ impl RewindUiState {
                              self.apply_snapshot(snap, now_secs);
                          }
                      }
@@ -2769,7 +3559,7 @@ index e4ad57f..36368dd 100644
                      if let Some(sources) = resp.external_sources {
                          self.external_selected = vec![true; sources.len()];
                          self.external_sources = sources;
-@@ -1354,6 +1373,17 @@ impl RewindUiState {
+@@ -1457,6 +1475,17 @@ impl RewindUiState {
              self.last_poll_secs = now_secs;
              self.send_async(IpcRequest::GetSnapshot);
          }
@@ -2788,10 +3578,10 @@ index e4ad57f..36368dd 100644
              120
          } else if minimized || !focused {
 diff --git a/src/ui.rs b/src/ui.rs
-index 4de3b0c..51b7b1d 100644
+index 06b9fbb..e553bcf 100644
 --- a/src/ui.rs
 +++ b/src/ui.rs
-@@ -3945,77 +3945,11 @@ fn render_medal_card(
+@@ -4077,77 +4077,11 @@ fn render_medal_card(
          ui.ctx()
              .data_mut(|d| d.insert_temp(Id::new("medal_card_hover_seen"), true));
      }
@@ -2871,7 +3661,7 @@ index 4de3b0c..51b7b1d 100644
      let thumb_fade = ui.ctx().animate_bool_with_time(
          Id::new(("medal_thumb_fade", clip.id)),
          thumb_tex.is_some(),
-@@ -4162,68 +4096,6 @@ fn render_medal_card(
+@@ -4294,68 +4228,6 @@ fn render_medal_card(
          );
      }
  
@@ -2940,7 +3730,7 @@ index 4de3b0c..51b7b1d 100644
      let footer_top = thumb_rect.bottom() + 10.0;
      let tile = Rect::from_min_size(
          Pos2::new(card_rect.left(), footer_top),
-@@ -4289,9 +4161,6 @@ fn render_medal_card(
+@@ -4421,9 +4293,6 @@ fn render_medal_card(
          state.dispatch_ipc(IpcRequest::ToggleFavorite { id: clip.id }, grid.now_secs);
          return true;
      }
@@ -2950,8 +3740,8 @@ index 4de3b0c..51b7b1d 100644
      if card_resp.secondary_clicked() {
          if let Some(pos) = ui.ctx().pointer_interact_pos() {
              state.clip_context_menu = Some((clip.id, pos));
-@@ -7776,6 +7645,45 @@ fn render_settings(
-                                 cfg_changed = true;
+@@ -8052,6 +7921,45 @@ fn render_settings(
+                                 );
                              }
                          });
 +                        ui.add_space(6.0);
@@ -2996,20 +3786,7 @@ index 4de3b0c..51b7b1d 100644
                      });
                      ui.add_space(20.0);
                  }
-@@ -8200,11 +8108,7 @@ fn render_settings(
-                             rewind::i18n::tr(lang, "Voice Clip Trigger (\"Rewind, clip that\")"),
-                             &format!(
-                                 "{} · {voice_status}",
--                                match lang {
--                                    rewind::config::AppLanguage::Deutsch => "Sag \"Rewind, clip das\" oder \"Rewind, clip that\"",
--                                    rewind::config::AppLanguage::Greek => "Πείτε \"Rewind, κόψε το\" ή \"Rewind, clip that\"",
--                                    rewind::config::AppLanguage::English => "Say \"Rewind, clip that\" or \"Rewind, clip it\"",
--                                }
-+                                "Say \"Rewind, clip that\" or \"Rewind, clip it\""
-                             ),
-                             |ui| {
-                                 if toggle_switch(
-@@ -10217,25 +10121,6 @@ fn render_settings(
+@@ -10975,25 +10883,6 @@ fn render_settings(
                              });
                          });
  
@@ -3035,7 +3812,7 @@ index 4de3b0c..51b7b1d 100644
                      });
                      ui.add_space(20.0);
                  }
-@@ -10612,33 +10497,6 @@ fn render_settings(
+@@ -11369,33 +11258,6 @@ fn render_settings(
                      let lang = state.snapshot.config.language;
                      settings_section_header(ui, "Startup & language", None);
                      settings_card(ui, |ui| {
@@ -3069,22 +3846,22 @@ index 4de3b0c..51b7b1d 100644
                          settings_row(
                              ui,
                              UiIcon::Gear,
-@@ -10919,7 +10777,6 @@ fn render_active_popover(
-         | ActivePopup::SettingsVoiceApp
-         | ActivePopup::SettingsMusicApp => (240.0, true),
+@@ -11696,7 +11558,6 @@ fn render_active_popover(
+         | ActivePopup::SettingsMusicApp
+         | ActivePopup::SettingsCustomAudioApp(_) => (240.0, true),
          ActivePopup::SettingsCustomGameApp | ActivePopup::SettingsIgnoredGameApp => (284.0, true),
 -        ActivePopup::SettingsLanguage => (184.0, true),
          ActivePopup::SettingsOverlayMode => (196.0, true),
          ActivePopup::SettingsOverlayPosition
          | ActivePopup::SettingsKeystrokeCorner => (154.0, true),
-@@ -12271,16 +12128,6 @@ fn render_active_popover(
+@@ -13107,16 +12968,6 @@ fn render_active_popover(
                                      });
                              }
                          }
 -                        ActivePopup::SettingsLanguage => {
 -                            for lang in rewind::config::AppLanguage::ALL {
 -                                let sel = state.snapshot.config.language == lang;
--                                if popover_check_item(ui, lang.label(), None, sel, accent) {
+-                                if popover_check_item(ui, &rtl::language_label(lang), None, sel, accent) {
 -                                    state.snapshot.config.language = lang;
 -                                    state.push_config_update(now_secs);
 -                                    state.active_popup = ActivePopup::None;
@@ -3094,15 +3871,15 @@ index 4de3b0c..51b7b1d 100644
                          ActivePopup::None => {}
                      }
                  });
-@@ -14217,7 +14064,6 @@ fn render_clip_modal(ctx: &egui::Context, state: &mut RewindUiState, now_secs: f
+@@ -15096,7 +14947,6 @@ fn render_clip_modal(ctx: &egui::Context, state: &mut RewindUiState, now_secs: f
                                  );
                              }
                          });
 -
                      ui.add_space(18.0);
-                     ui.label(RichText::new("GAME").font(ui_semibold(10.5)).color(Color32::from_rgb(142, 142, 147)));
+                     ui.label(RichText::new(tr_ui("GAME")).font(ui_semibold(10.5)).color(Color32::from_rgb(142, 142, 147)));
                      ui.add_space(6.0);
-@@ -16575,6 +16421,83 @@ fn custom_sound_row(
+@@ -17641,6 +17491,83 @@ fn custom_sound_row(
      changed
  }
  
@@ -3186,7 +3963,7 @@ index 4de3b0c..51b7b1d 100644
  fn volume_row(ui: &mut Ui, id_salt: &str, vol: &mut u32, accent: Color32) -> bool {
      let mut changed = false;
      ui.horizontal(|ui| {
-@@ -19902,31 +19825,6 @@ fn render_onboarding_and_tour(ctx: &egui::Context, state: &mut RewindUiState, no
+@@ -20980,33 +20907,6 @@ fn render_onboarding_and_tour(ctx: &egui::Context, state: &mut RewindUiState, no
                                      state.snapshot.config.onboarding_completed = true;
                                      state.push_config_update(now_secs);
                                  }
@@ -3195,6 +3972,8 @@ index 4de3b0c..51b7b1d 100644
 -                                    rewind::config::AppLanguage::English => "EN",
 -                                    rewind::config::AppLanguage::Deutsch => "DE",
 -                                    rewind::config::AppLanguage::Greek => "EL",
+-                                    rewind::config::AppLanguage::ArabicEgypt => "AR",
+-                                    rewind::config::AppLanguage::Russian => "RU",
 -                                };
 -                                let lang_resp = ui.add(
 -                                    egui::Label::new(
@@ -3317,19 +4096,19 @@ index e7ded11..7b2b683 100644
          card_text(ui, state, clip, &title, rect, picture, list);
      } else {
 diff --git a/src/ui/v1/settings.rs b/src/ui/v1/settings.rs
-index a92c257..df0fd6f 100644
+index 831fd7d..c5cba8a 100644
 --- a/src/ui/v1/settings.rs
 +++ b/src/ui/v1/settings.rs
 @@ -2,7 +2,7 @@ use super::*;
- use rewind::audio::SoundCueKind;
+ use rewind::audio::{exe_matches_entry, SoundCueKind};
  use rewind::ipc::DaemonSnapshot;
  use rewind::config::{
--    AppLanguage, AutoClipGameSpec, AutoClipSensitivity, ColorAdjust, EcoMode, KeystrokeConfig,
-+    AutoClipGameSpec, AutoClipSensitivity, ColorAdjust, EcoMode, KeystrokeConfig,
-     OverlayMode, OverlayPosition, SharpenLevel,
+-    AppLanguage, AutoClipGameSpec, AutoClipSensitivity, ColorAdjust, CustomAudioTrack, EcoMode,
++    AutoClipGameSpec, AutoClipSensitivity, ColorAdjust, CustomAudioTrack, EcoMode,
+     KeystrokeConfig, MicInputMode, OverlayMode, OverlayPosition, SharpenLevel,
+     MAX_CUSTOM_AUDIO_TRACKS,
  };
- 
-@@ -169,7 +169,6 @@ pub static PAGES: [Page; 8] = [
+@@ -176,7 +176,6 @@ pub static PAGES: [Page; 8] = [
              "Profile",
              "Profile Picture",
              "Display Name",
@@ -3337,7 +4116,7 @@ index a92c257..df0fd6f 100644
              "Background",
              "Background Image / Video",
              "Background Blur",
-@@ -187,8 +186,7 @@ pub static PAGES: [Page; 8] = [
+@@ -194,8 +193,7 @@ pub static PAGES: [Page; 8] = [
          title: "System",
          text: "How Rewind starts and behaves on your PC.",
          rows: &[
@@ -3347,16 +4126,16 @@ index a92c257..df0fd6f 100644
              "Start with Windows",
              "Auto-Start Screen Capture on Launch",
              "Close UI on Game Launch",
-@@ -1381,6 +1379,8 @@ fn audio(ui: &mut Ui, state: &mut RewindUiState, now_secs: f64) -> bool {
-     let outputs = state.snapshot.audio_outputs.clone();
+@@ -1536,6 +1534,8 @@ fn audio(ui: &mut Ui, state: &mut RewindUiState, now_secs: f64) -> bool {
      let inputs = state.snapshot.audio_inputs.clone();
-     let apps = app_choices(state);
+     let active_apps = state.snapshot.active_audio_apps.clone();
+     let recording_active = state.snapshot.recording_active;
 +    let mic_level = state.mic_level;
 +    let capture_active = state.snapshot.capture_active;
      let cfg = &mut state.snapshot.config;
      section(ui, "Recording", None);
      card(ui, |ui| {
-@@ -1411,6 +1411,21 @@ fn audio(ui: &mut Ui, state: &mut RewindUiState, now_secs: f64) -> bool {
+@@ -1566,6 +1566,21 @@ fn audio(ui: &mut Ui, state: &mut RewindUiState, now_secs: f64) -> bool {
          }
          changed |= cfg.mic_volume != vol_before || picked.is_some();
          cfg.mic_device = picked.unwrap_or(current);
@@ -3375,10 +4154,10 @@ index a92c257..df0fd6f 100644
 +            }
 +        }
 +        mic_meter_row(ui, mic_level, capture_active);
-     });
-     if let Some(on) = mic_toggled {
-         state.dispatch_ipc(IpcRequest::SetMicEnabled(on), now_secs);
-@@ -1486,6 +1501,48 @@ fn audio(ui: &mut Ui, state: &mut RewindUiState, now_secs: f64) -> bool {
+         let mic_on = cfg.mic_enabled;
+         let mode = cfg.mic_input_mode;
+         row_if(
+@@ -1949,6 +1964,48 @@ fn audio(ui: &mut Ui, state: &mut RewindUiState, now_secs: f64) -> bool {
      changed
  }
  
@@ -3427,7 +4206,7 @@ index a92c257..df0fd6f 100644
  fn put_entry(raw: &str, list: &mut Vec<String>, other: &mut Vec<String>) -> bool {
      let entry = normalize_game_entry(raw);
      if entry.is_empty() {
-@@ -2372,12 +2429,6 @@ fn appearance(ui: &mut Ui, state: &mut RewindUiState, now_secs: f64) -> bool {
+@@ -2899,12 +2956,6 @@ fn appearance(ui: &mut Ui, state: &mut RewindUiState, now_secs: f64) -> bool {
              let hint = tr_ui("Your name");
              changed |= text_field(ui, id, 220.0, &mut cfg.profile_name, hint, false).changed();
          });
@@ -3440,7 +4219,7 @@ index a92c257..df0fd6f 100644
      });
      section(ui, "Background", None);
      card(ui, |ui| {
-@@ -2563,19 +2614,9 @@ fn update_card(ui: &mut Ui, state: &mut RewindUiState) {
+@@ -3102,19 +3153,9 @@ fn update_card(ui: &mut Ui, state: &mut RewindUiState) {
  
  fn system(ui: &mut Ui, state: &mut RewindUiState) -> bool {
      let mut changed = false;
@@ -3450,7 +4229,7 @@ index a92c257..df0fd6f 100644
          let cfg = &mut state.snapshot.config;
 -        row(ui, "Language", "Choose display language for Rewind", |ui| {
 -            let current = cfg.language;
--            let list = || AppLanguage::ALL.iter().map(|l| Opt::from(l.label())).collect();
+-            let list = || AppLanguage::ALL.map(|l| Opt::from(rtl::language_label(l))).into();
 -            if let Some(i) = select(ui, "language", current.label(), None, list, |i| {
 -                AppLanguage::ALL[i] == current
 -            }) {
@@ -3462,81 +4241,10 @@ index a92c257..df0fd6f 100644
              ui,
              "Start with Windows",
 diff --git a/src/voice_trigger.rs b/src/voice_trigger.rs
-index 559c40c..84bfc3e 100644
+index 381f183..49c81e0 100644
 --- a/src/voice_trigger.rs
 +++ b/src/voice_trigger.rs
-@@ -74,17 +74,7 @@ fn build_phrase_aliases(lang: AppLanguage) -> Vec<String> {
-         "rewind clip det".to_owned(),
-         "rewind clipped that".to_owned(),
-     ];
--    match lang {
--        AppLanguage::Deutsch => {
--            out.push("rewind clip das".to_owned());
--            out.push("rewind clip es".to_owned());
--        }
--        AppLanguage::Greek => {
--            out.push("rewind kopse to".to_owned());
--            out.push("rewind kopse afto".to_owned());
--        }
--        AppLanguage::English => {}
--    }
-+    let _ = lang;
-     out
- }
- 
-@@ -141,30 +131,7 @@ pub fn build_kws_keywords_buf_for_lang(lang: AppLanguage) -> String {
-         "R IH0 W AY1 N D K L IH1 P DH AE1 @rewind_clip_that",
-         "R IY1 W AY0 N K L IH1 P DH AE1 @rewind_clip_that",
-     ];
--    match lang {
--        AppLanguage::Deutsch => {
--            lines.extend_from_slice(&[
--                "R IY1 W AY0 N D K L IH1 P D AH0 S @rewind_clip_that",
--                "R IY1 W AY0 N D K L IH1 P D AE1 S @rewind_clip_that",
--                "R IY1 W AY0 N D K L IH1 P D AA1 S @rewind_clip_that",
--                "R IY1 W AY0 N K L IH1 P D AH0 S @rewind_clip_that",
--                "R IY1 W AY0 N K L IH1 P D AE1 S @rewind_clip_that",
--                "R IY1 W AY0 N D K L IH1 P EH1 S @rewind_clip_that",
--                "R IY1 W AY0 N K L IH1 P EH1 S @rewind_clip_that",
--            ]);
--        }
--        AppLanguage::Greek => {
--            lines.extend_from_slice(&[
--                "R IY1 W AY0 N D K AO1 P S EH0 T OW1 @rewind_clip_that",
--                "R IY1 W AY0 N D K OW1 P S EH0 T OW1 @rewind_clip_that",
--                "R IY1 W AY0 N K AO1 P S EH0 T OW1 @rewind_clip_that",
--                "R IY1 W AY0 N D K AO1 P S EH0 AA0 F T AO1 @rewind_clip_that",
--                "R IY1 W AY0 N K AO1 P S EH0 AA0 F T AO1 @rewind_clip_that",
--                "R IY1 W AY0 N D S AO1 S EH0 T OW1 @rewind_clip_that",
--            ]);
--        }
--        AppLanguage::English => {}
--    }
-+    let _ = lang;
-     lines.join("\n")
- }
- 
-@@ -813,17 +780,8 @@ impl VoiceFrontEnd {
- }
- 
- fn listening_status_msg(language: AppLanguage) -> &'static str {
--    match language {
--        AppLanguage::Deutsch => {
--            "Bereit für \"Rewind, clip das\" / \"Rewind, clip that\" (Neural KWS)"
--        }
--        AppLanguage::Greek => {
--            "Έτοιμο για \"Rewind, κόψε το\" / \"Rewind, clip that\" (Neural KWS)"
--        }
--        AppLanguage::English => {
--            "Listening for \"Rewind, clip that\" / \"Rewind, clip it\" (Neural KWS)"
--        }
--    }
-+    let _ = language;
-+    "Listening for \"Rewind, clip that\" / \"Rewind, clip it\" (Neural KWS)"
- }
- 
- #[allow(clippy::too_many_arguments)]
-@@ -997,7 +955,8 @@ fn run_sherpa_kws_loop(
+@@ -997,7 +997,8 @@ fn run_sherpa_kws_loop(
              set_status(status, "Microphone busy or unavailable — retrying");
              continue;
          }
