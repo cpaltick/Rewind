@@ -4,13 +4,13 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (for example v2.0.2-agc18)"
+        description: "Release tag (for example v2.0.4-agc19)"
         required: true
-        default: "v2.0.2-agc18"
+        default: "v2.0.4-agc19"
       base:
         description: "Upstream Rewind version to build"
         required: true
-        default: "v2.0.2"
+        default: "v2.0.4"
 
 permissions:
   contents: write
