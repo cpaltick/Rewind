@@ -66,6 +66,11 @@ jobs:
         shell: bash
         run: git apply -C1 ../stage1.patch
 
+      - name: Apply the English-only test update
+        working-directory: source
+        shell: bash
+        run: git apply -C1 ../patchrepo/stage1-i18n-tests.patch
+
       - name: Check all targets
         working-directory: source
         shell: pwsh
@@ -105,7 +110,7 @@ jobs:
           rm -rf /tmp/applied /tmp/extras
           mkdir -p /tmp/applied /tmp/extras/.github/workflows
           (cd source && tar --exclude=.git --exclude=target -cf - .) | (cd /tmp/applied && tar -xf -)
-          cp patchrepo/mic-autogain.patch /tmp/extras/
+          cp patchrepo/mic-autogain.patch patchrepo/stage1-i18n-tests.patch /tmp/extras/
           cp patchrepo/stage1.part*.b64 /tmp/extras/
           cp patchrepo/.github/workflows/build-agc.yml /tmp/extras/.github/workflows/
           cp patchrepo/.github/workflows/build-agc-stage1.yml /tmp/extras/.github/workflows/

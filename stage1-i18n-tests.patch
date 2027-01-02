@@ -1,0 +1,61 @@
+diff --git a/src/i18n.rs b/src/i18n.rs
+index 607bdde..4bfe7c2 100644
+--- a/src/i18n.rs
++++ b/src/i18n.rs
+@@ -2781,7 +2781,7 @@ mod tests {
+     }
+ 
+     #[test]
+-    fn daemon_messages_are_translated_and_keep_their_values() {
++    fn daemon_messages_stay_in_english_in_english_only_build() {
+         for en in REASON_MESSAGES.iter().chain(NAME_MESSAGES) {
+             let values: Vec<String> =
+                 (1..=en.matches("{}").count()).map(|i| format!("{i}7.mp4")).collect();
+@@ -2789,26 +2789,25 @@ mod tests {
+             let msg = fill(en, &values);
+             assert_eq!(tr_message(AppLanguage::English, &msg), msg);
+             for lang in [AppLanguage::Deutsch, AppLanguage::Greek] {
+-                assert_eq!(tr_message(lang, &msg), tr_fill(lang, en, &values), "{msg:?}");
+-                assert_ne!(tr_message(lang, &msg), msg);
++                assert_eq!(tr_message(lang, &msg), msg, "English only build: {msg:?}");
+             }
+         }
+-        for (msg, text) in [
+-            ("Recording stopped: The disk is almost full", "Aufnahme gestoppt: Der Datenträger ist fast voll"),
+-            ("Recording stopped: VALORANT was closed", "Aufnahme gestoppt: VALORANT wurde geschlossen"),
+-            ("Renamed clip to Settings", "Clip umbenannt in Settings"),
+-            ("Some new message", "Some new message"),
++        for msg in [
++            "Recording stopped: The disk is almost full",
++            "Recording stopped: VALORANT was closed",
++            "Renamed clip to Settings",
++            "Some new message",
+         ] {
+-            assert_eq!(tr_message(AppLanguage::Deutsch, msg), text);
++            assert_eq!(tr_message(AppLanguage::Deutsch, msg), msg);
+         }
+     }
+ 
+     #[test]
+-    fn arabic_file_loads_joined_for_the_screen_and_plain_for_search() {
++    fn english_only_build_keeps_ui_text_in_english() {
+         let lang = AppLanguage::ArabicEgypt;
+         assert!(ARABIC.len() > 800);
+-        assert_eq!(tr_search(lang, "Home"), "الرئيسية");
+-        assert_eq!(tr_dyn(lang, "Home"), shape_arabic_forms("الرئيسية"));
++        assert_eq!(tr_search(lang, "Home"), "Home");
++        assert_eq!(tr_dyn(lang, "Home"), "Home");
+         assert_eq!(tr_dyn(lang, "Discord"), "Discord");
+         for (en, text) in ARABIC.iter() {
+             assert!(!crate::arabic::is_unshaped(&text.joined), "{en:?} is not joined");
+@@ -2837,8 +2836,8 @@ mod tests {
+     fn translation_files_keep_every_placeholder() {
+         assert!(RUSSIAN.len() > 800);
+         assert!(FRENCH.len() > 800);
+-        assert_eq!(tr_dyn(AppLanguage::Russian, "Home"), "Главная");
+-        assert_eq!(tr_dyn(AppLanguage::French, "Home"), "Accueil");
++        assert_eq!(tr_dyn(AppLanguage::Russian, "Home"), "Home");
++        assert_eq!(tr_dyn(AppLanguage::French, "Home"), "Home");
+         let arabic = ARABIC.iter().map(|(en, text)| (*en, &text.plain));
+         let russian = RUSSIAN.iter().map(|(en, text)| (*en, text));
+         let french = FRENCH.iter().map(|(en, text)| (*en, text));
