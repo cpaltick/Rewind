@@ -1,0 +1,157 @@
+name: Build Rewind Stage 1 (low memory, native 60)
+
+on:
+  push:
+    branches:
+      - low-memory/native-60-stage1
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (for example v2.1.0-agc21-stage1)"
+        required: true
+        default: "v2.1.0-agc21-stage1"
+      base:
+        description: "Upstream Rewind version to build"
+        required: true
+        default: "v2.1.0"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    env:
+      TARGET_BRANCH: low-memory/native-60-stage1
+      RELEASE_TAG: ${{ inputs.tag || 'v2.1.0-agc21-stage1' }}
+      BASE_TAG: ${{ inputs.base || 'v2.1.0' }}
+    steps:
+      - name: Check out the upstream release
+        uses: actions/checkout@v4
+        with:
+          repository: BioBuch/Rewind
+          ref: ${{ env.BASE_TAG }}
+          path: source
+
+      - name: Check out the fork branch
+        uses: actions/checkout@v4
+        with:
+          path: patchrepo
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Apply the mic auto gain patch
+        working-directory: source
+        shell: bash
+        run: git apply -C1 ../patchrepo/mic-autogain.patch
+
+      - name: Decode the Stage 1 patch
+        shell: bash
+        run: base64 -d patchrepo/stage1.patch.gz.b64 | gzip -dc > stage1.patch
+
+      - name: Apply the Stage 1 patch
+        working-directory: source
+        shell: bash
+        run: git apply -C1 ../stage1.patch
+
+      - name: Check all targets
+        working-directory: source
+        shell: pwsh
+        run: cargo check --workspace --all-targets --locked
+
+      - name: Run tests
+        working-directory: source
+        shell: pwsh
+        run: cargo test --workspace --locked
+
+      - name: Build
+        working-directory: source
+        shell: pwsh
+        run: cargo build --release --locked --bin rewind --bin rewind-daemon
+
+      - name: Make the zip
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path dist | Out-Null
+          Copy-Item source/target/release/rewind.exe dist/
+          Copy-Item source/target/release/rewind-daemon.exe dist/
+          Compress-Archive -Path dist/rewind.exe, dist/rewind-daemon.exe -DestinationPath rewind-mic-agc-windows-x64.zip -Force
+
+      - name: Upload the program
+        uses: actions/upload-artifact@v4
+        with:
+          name: rewind-mic-agc-windows-x64-stage1
+          path: |
+            source/target/release/rewind.exe
+            source/target/release/rewind-daemon.exe
+          if-no-files-found: error
+
+      - name: Put the applied Stage 1 source on the branch
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf /tmp/applied /tmp/extras
+          mkdir -p /tmp/applied /tmp/extras/.github/workflows
+          (cd source && tar --exclude=.git --exclude=target -cf - .) | (cd /tmp/applied && tar -xf -)
+          cp patchrepo/mic-autogain.patch patchrepo/stage1.patch.gz.b64 /tmp/extras/
+          cp patchrepo/.github/workflows/build-agc.yml /tmp/extras/.github/workflows/
+          cp patchrepo/.github/workflows/build-agc-stage1.yml /tmp/extras/.github/workflows/
+          cd patchrepo
+          find . -mindepth 1 -maxdepth 1 ! -name .git -exec rm -rf {} +
+          cp -r /tmp/applied/. .
+          cp -r /tmp/extras/. .
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          if git diff --cached --quiet; then
+            echo "The branch already has the applied Stage 1 source."
+          else
+            git commit -m "Apply Stage 1 source for low-memory/native-60-stage1 [skip ci]"
+            git push origin "HEAD:refs/heads/${TARGET_BRANCH}"
+          fi
+
+      - name: Make the release notes
+        shell: pwsh
+        run: |
+          $tag = "${{ env.RELEASE_TAG }}"
+          $notes = @"
+          Rewind $tag (Stage 1: low memory, native 60).
+
+          ## Changelog
+
+          ### New in this Stage 1 build
+          - New Memory Diagnostics panel in Settings -> Info. It shows system RAM (working set, private bytes, peak), ring buffer memory (actual payload and metadata allocation), GPU NV12 surface pool, encoder queue depth and high-water mark, dropped frames, encoded frames, capture FPS, output FPS, and capture and encoder resolution.
+          - New Save Memory Report button. It saves a text file in the Rewind app data folder.
+          - New Strict Native 60 FPS switch in Settings -> Video. It keeps the native monitor resolution and the requested 60 FPS. When the encoder cannot keep up, Rewind logs and reports overload, queue pressure and dropped frames. It does not lower resolution or FPS.
+          - New [INFO][memory] log line every 5 seconds while capture is running.
+          - The capture pipeline, audio tracks, custom audio tracks, Auto Clip and 30 second replay retention are unchanged.
+
+          ### Kept in this build
+          - Mic auto gain is kept. It boosts quiet microphones to your target level, limits loud peaks, cuts low rumble, learns your room noise and holds the boost through short pauses.
+          - The Target Loudness slider and the live mic level meter are kept in Settings -> Audio.
+          - Rewind is English only. The language button in onboarding and the language row in Settings are removed.
+          - Discord Rich Presence is removed.
+          - Clip cards in the library have no hover preview. Thumbnails always show.
+          - The tray hotkey fix is kept. The clip hotkey works in the tray. If no game is found, it captures the desktop.
+          - The RTX laptop fix is kept. Rewind picks the GPU with the most dedicated VRAM, skips the basic render adapter, and uses NVENC for NVIDIA GPUs when the encoder is set to Auto.
+
+          ## How to use
+          1. Download rewind-mic-agc-windows-x64.zip and unzip it.
+          2. Run rewind.exe.
+          3. Open Settings -> Info -> Memory Diagnostics to read the numbers or press Save Memory Report.
+          4. To test strict mode, open Settings -> Video and turn on Strict Native 60 FPS.
+
+          The program is not signed. Windows may show a warning. Choose More info -> Run anyway.
+          "@
+          $notes | Out-File -FilePath release-body.md -Encoding utf8
+
+      - name: Publish the release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.RELEASE_TAG }}
+          target_commitish: ${{ env.TARGET_BRANCH }}
+          name: Rewind ${{ env.RELEASE_TAG }} (mic auto gain, Stage 1 low memory)
+          body_path: release-body.md
+          files: rewind-mic-agc-windows-x64.zip
+          fail_on_unmatched_files: true
