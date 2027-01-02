@@ -4,13 +4,13 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (for example v2.0.4-agc19)"
+        description: "Release tag (for example v2.1.0-agc20)"
         required: true
-        default: "v2.0.4-agc19"
+        default: "v2.1.0-agc20"
       base:
         description: "Upstream Rewind version to build"
         required: true
-        default: "v2.0.4"
+        default: "v2.1.0"
 
 permissions:
   contents: write
@@ -75,19 +75,19 @@ jobs:
           $notes = @"
           Rewind $up with the mic auto gain patch.
 
-          ## Changes in Rewind $up (from BioBuch/Rewind)
+          ## Changelog
+
+          ### New in Rewind $up (from BioBuch/Rewind)
           $changes
 
-          ## Changes in this build (mic auto gain patch)
-          - Mic auto gain boosts quiet microphones to your target level.
-          - It limits loud peaks and holds the boost through short pauses.
-          - It learns your room noise and cuts low rumble.
-          - It keeps your voice clear when other players talk in game voice chat.
-          - Settings -> Audio has a Target Loudness slider and a live mic level meter.
+          ### Kept in this build
+          - Mic auto gain is kept. It boosts quiet microphones to your target level, limits loud peaks, cuts low rumble, learns your room noise and holds the boost through short pauses.
+          - The Target Loudness slider and the live mic level meter are kept in Settings -> Audio.
+          - Rewind is English only. The language button in onboarding and the language row in Settings are removed.
+          - Discord Rich Presence is removed.
           - Clip cards in the library have no hover preview. Thumbnails always show.
-          - Rewind is English only. Discord Rich Presence is removed.
-          - The clip hotkey works in the tray. If no game is found, it captures the desktop.
-          - Laptop performance: Rewind now picks the strongest GPU in the laptop and uses its hardware encoder. On NVIDIA laptops like the Lenovo Legion Pro 5, it uses NVENC for the RTX card and does not fall back to the weaker built-in graphics.
+          - The tray hotkey fix is kept. The clip hotkey works in the tray. If no game is found, it captures the desktop.
+          - The RTX laptop fix is kept. Rewind picks the GPU with the most dedicated VRAM, skips the basic render adapter, and uses NVENC for NVIDIA GPUs when the encoder is set to Auto.
 
           ## How to use
           1. Download rewind-mic-agc-windows-x64.zip and unzip it.
