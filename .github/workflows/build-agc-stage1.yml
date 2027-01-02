@@ -48,7 +48,7 @@ jobs:
 
       - name: Decode the Stage 1 patch
         shell: bash
-        run: base64 -d patchrepo/stage1.patch.gz.b64 | gzip -dc > stage1.patch
+        run: cat patchrepo/stage1.part*.b64 | base64 -d | gzip -dc > stage1.patch
 
       - name: Apply the Stage 1 patch
         working-directory: source
@@ -94,7 +94,8 @@ jobs:
           rm -rf /tmp/applied /tmp/extras
           mkdir -p /tmp/applied /tmp/extras/.github/workflows
           (cd source && tar --exclude=.git --exclude=target -cf - .) | (cd /tmp/applied && tar -xf -)
-          cp patchrepo/mic-autogain.patch patchrepo/stage1.patch.gz.b64 /tmp/extras/
+          cp patchrepo/mic-autogain.patch /tmp/extras/
+          cp patchrepo/stage1.part*.b64 /tmp/extras/
           cp patchrepo/.github/workflows/build-agc.yml /tmp/extras/.github/workflows/
           cp patchrepo/.github/workflows/build-agc-stage1.yml /tmp/extras/.github/workflows/
           cd patchrepo
