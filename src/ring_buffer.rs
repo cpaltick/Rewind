@@ -10,6 +10,7 @@ pub enum PacketTrack {
     VoiceAudio,
     MusicAudio,
     MicAudio,
+    CustomAudio(u8),
 }
 
 static SILENCE: [u8; 16 * 1024] = [0; 16 * 1024];
@@ -181,6 +182,12 @@ impl CompressedRingBuffer {
 
     pub fn capacity(&self) -> usize {
         self.packets.capacity()
+    }
+
+    /// Actual bytes allocated for the VecDeque packet metadata ring.
+    /// This is the real metadata allocation, not the configured byte budget.
+    pub fn metadata_allocated_bytes(&self) -> usize {
+        self.packets.capacity() * std::mem::size_of::<EncodedPacket>()
     }
 
     pub fn len(&self) -> usize {
@@ -422,6 +429,87 @@ mod tests {
         assert_eq!(rb.len(), 0);
         assert_eq!(rb.total_bytes(), 0);
         assert!(rb.capacity() <= 64);
+    }
+
+    #[test]
+    fn packet_clones_share_the_same_underlying_bytes() {
+        let packet = EncodedPacket {
+            track: PacketTrack::Video,
+            pts_100ns: 0,
+            dts_100ns: 0,
+            duration_100ns: 100_000,
+            is_idr_keyframe: true,
+            data: vec![7_u8; 4096].into(),
+        };
+        let copy = packet.clone();
+        match (&packet.data.0, &copy.data.0) {
+            (PacketBytes::Owned(a), PacketBytes::Owned(b)) => assert!(Arc::ptr_eq(a, b)),
+            _ => panic!("expected owned packet data"),
+        }
+        assert_eq!(packet.data.stored_bytes(), 4096);
+    }
+
+    #[test]
+    fn high_packet_rate_keeps_thirty_seconds_without_truncation() {
+        const SEC: i64 = 10_000_000;
+        let mut rb = CompressedRingBuffer::new(30, 64 * 1024 * 1024);
+        rb.preallocate();
+        for sec in 0..40_i64 {
+            for n in 0..60_i64 {
+                rb.push(EncodedPacket {
+                    track: PacketTrack::Video,
+                    pts_100ns: sec * SEC + n * (SEC / 60),
+                    dts_100ns: sec * SEC + n * (SEC / 60),
+                    duration_100ns: SEC / 60,
+                    is_idr_keyframe: n == 0 && sec % 2 == 0,
+                    data: vec![1_u8; 64].into(),
+                });
+            }
+            for n in 0..100_i64 {
+                rb.push(EncodedPacket {
+                    track: PacketTrack::GameAudio,
+                    pts_100ns: sec * SEC + n * (SEC / 100),
+                    dts_100ns: sec * SEC + n * (SEC / 100),
+                    duration_100ns: SEC / 100,
+                    is_idr_keyframe: false,
+                    data: vec![2_u8; 32].into(),
+                });
+            }
+        }
+        let latest = rb.packets.back().unwrap().pts_100ns;
+        let oldest = rb.packets.front().unwrap().pts_100ns;
+        assert!(latest - oldest >= 29 * SEC, "only kept {} s", (latest - oldest) / SEC);
+        assert!(latest - oldest <= 30 * SEC + SEC / 60);
+        let snap = rb.snapshot_from_nearest_idr(30, 15);
+        assert!(snap.len() > 4000, "snapshot had {} packets", snap.len());
+        let videos = snap.iter().filter(|p| p.track == PacketTrack::Video).count();
+        let audio = snap.iter().filter(|p| p.track == PacketTrack::GameAudio).count();
+        assert!(videos >= 1800, "only {videos} video packets kept");
+        assert!(audio >= 3000, "only {audio} audio packets kept");
+    }
+
+    #[test]
+    fn metadata_allocation_reports_actual_vec_capacity() {
+        let mut rb = CompressedRingBuffer::new(30, 64 * 1024 * 1024);
+        rb.preallocate();
+        assert_eq!(
+            rb.metadata_allocated_bytes(),
+            rb.capacity() * std::mem::size_of::<EncodedPacket>()
+        );
+        assert!(rb.metadata_allocated_bytes() <= 512 * 1024);
+        for i in 0..10_i64 {
+            rb.push(EncodedPacket {
+                track: PacketTrack::Video,
+                pts_100ns: i * 100_000,
+                dts_100ns: i * 100_000,
+                duration_100ns: 100_000,
+                is_idr_keyframe: false,
+                data: vec![1_u8; 128].into(),
+            });
+        }
+        assert_eq!(rb.total_bytes(), 10 * 128);
+        rb.clear();
+        assert_eq!(rb.metadata_allocated_bytes(), rb.capacity() * std::mem::size_of::<EncodedPacket>());
     }
 
     #[test]

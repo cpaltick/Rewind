@@ -4,7 +4,7 @@ const CARDS_H: f32 = 260.0;
 const CARD_H: f32 = 120.0;
 
 pub fn render(ui: &mut Ui, state: &mut RewindUiState, now_secs: f64) {
-    page(ui, "v1_home", |ui| {
+    page(ui, library_scroll(state), |ui| {
         page_title(ui, tr_ui("Clips & Highlights"));
         ui.add_space(24.0);
         section_title(ui, tr_ui("Your games"));
@@ -52,7 +52,7 @@ pub fn render(ui: &mut Ui, state: &mut RewindUiState, now_secs: f64) {
 }
 
 pub fn render_refresh(ui: &mut Ui, state: &mut RewindUiState, now_secs: f64) {
-    page(ui, "v1_home", |ui| {
+    page(ui, library_scroll(state), |ui| {
         section_title(ui, tr_ui("Your games"));
         ui.add_space(12.0);
         let cols = library::columns(ui.available_width());
@@ -191,6 +191,10 @@ pub fn no_clips(ui: &Ui, state: &RewindUiState, rect: Rect) {
         ),
     };
     library::empty(ui, rect, Icon::Scissors, &title, &text.replace("{}", length));
+    if let Some(k)=crate::ui::pad::hint(ui,"Save Clip") {
+        k.paint(ui,rect.center()+Vec2::new(0.0,54.0));
+        return;
+    }
     let w = keycaps_w(ui, &keys, true);
     keycaps(ui, rect.center().x - w * 0.5, rect.center().y + 54.0, &keys, true);
 }

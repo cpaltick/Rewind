@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
@@ -13,7 +13,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use crate::config::{auto_clip_game_spec, AutoClipConfig, AutoClipSensitivity};
 
 const CS2_GSI_DEFAULT_PORT: u16 = 43821;
-const MAX_BURST_WINDOW_SECS: f64 = 45.0;
+const MAX_BURST_WINDOW_SECS: f64 = 90.0;
 const MIN_POST_BUFFER_SECS: u32 = 3;
 const AUDIO_CORROBORATION_BOOST: f32 = 0.35;
 const STANDALONE_CONFIDENCE_THRESHOLD: f32 = 0.7;
@@ -45,6 +45,8 @@ pub struct BurstSession {
     pub first_event_at: f64,
     pub last_event_at: f64,
     pub kill_count: u32,
+    #[serde(default)]
+    pub has_non_kill: bool,
     pub best_label: String,
     pub max_confidence: f32,
     pub tail_deadline: f64,
@@ -128,6 +130,7 @@ impl AutoClipBurstEngine {
                     }
                 }
                 AutoClipEventKind::ClutchOrAce | AutoClipEventKind::Victory => {
+                    session.has_non_kill = true;
                     session.max_confidence = session.max_confidence.max(confidence);
                     if session.kill_count < 5 && !ev.label.is_empty() {
                         session.best_label = ev.label;
@@ -169,11 +172,19 @@ impl AutoClipBurstEngine {
             default_label(&ev.kind).to_string()
         };
 
+        let has_non_kill = matches!(
+            ev.kind,
+            AutoClipEventKind::ClutchOrAce
+                | AutoClipEventKind::Victory
+                | AutoClipEventKind::AudioExcitement
+        );
+
         let session = BurstSession {
             game: ev.game,
             first_event_at: now_secs,
             last_event_at: now_secs,
             kill_count,
+            has_non_kill,
             best_label: best_label.clone(),
             max_confidence: confidence,
             tail_deadline: (now_secs + tail_extend).min(now_secs + MAX_BURST_WINDOW_SECS),
@@ -182,21 +193,35 @@ impl AutoClipBurstEngine {
         Some(best_label)
     }
 
-    pub fn poll_ready(&mut self, _now_secs: f64) -> Option<BurstResult> {
-        let ready = self
-            .active_session
-            .as_ref()
-            .is_some_and(|s| _now_secs >= s.tail_deadline);
-        if !ready {
-            return None;
-        }
+    pub fn poll_ready(&mut self, now_secs: f64) -> Option<BurstResult> {
+        self.poll_ready_with_min_kills(now_secs, 1, 0)
+    }
 
-        let session = self.active_session.take()?;
-        Some(BurstResult {
-            game: session.game,
-            label: session.best_label,
-            kill_count: session.kill_count,
-        })
+    pub fn poll_ready_with_min_kills(
+        &mut self,
+        now_secs: f64,
+        min_kills: u8,
+        merge_window_secs: u32,
+    ) -> Option<BurstResult> {
+        let min_k = u32::from(min_kills.clamp(1, 5));
+        let session = self.active_session.as_ref()?;
+        let qualified = session.has_non_kill || session.kill_count >= min_k;
+        if qualified {
+            if now_secs < session.tail_deadline {
+                return None;
+            }
+            let session = self.active_session.take()?;
+            return Some(BurstResult {
+                game: session.game,
+                label: session.best_label,
+                kill_count: session.kill_count,
+            });
+        }
+        let expire_after = (merge_window_secs as f64).max(session.tail_deadline - session.last_event_at);
+        if now_secs - session.last_event_at >= expire_after {
+            self.active_session = None;
+        }
+        None
     }
 
     pub fn mark_saved(&mut self, now_secs: f64) {
@@ -388,6 +413,14 @@ pub fn auto_clip_sources(ac_cfg: &AutoClipConfig, active_game: Option<&str>) -> 
     sources
 }
 
+pub fn kill_marks_possible(ac_cfg: &AutoClipConfig, game_name: &str) -> bool {
+    AutoClipConfig::match_game_id(game_name).is_some_and(|id| match id {
+        "cs2" | "dota2" => ac_cfg.cs2_gsi_enabled && ac_cfg.rule_for_game(id).enabled,
+        "lol" => ac_cfg.lol_live_enabled && ac_cfg.rule_for_game(id).enabled,
+        _ => ac_cfg.screen_kills_on(id),
+    })
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct Cs2GsiState {
     pub initialized: bool,
@@ -395,6 +428,7 @@ pub struct Cs2GsiState {
     pub last_round_kills: u32,
     pub last_round_killhs: u32,
     pub last_round_phase: Option<String>,
+    pub last_player_team: Option<String>,
     pub round_win_emitted: bool,
 }
 
@@ -417,6 +451,39 @@ fn parse_cs2_gsi_value(
     let mut events = Vec::new();
 
     let round_phase = val.pointer("/round/phase").and_then(|v| v.as_str());
+    let map_phase = val.pointer("/map/phase").and_then(|v| v.as_str());
+    let is_warmup = map_phase.is_some_and(|p| p.eq_ignore_ascii_case("warmup"));
+    let spectating = matches!(
+        (
+            val.pointer("/provider/steamid").and_then(|v| v.as_str()),
+            val.pointer("/player/steamid").and_then(|v| v.as_str()),
+        ),
+        (Some(provider_id), Some(player_id))
+            if !provider_id.is_empty() && !player_id.is_empty() && provider_id != player_id
+    );
+
+    if spectating {
+        if let Some(phase) = round_phase {
+            let was_over = state.last_round_phase.as_deref() == Some("over");
+            if phase != "over" && was_over {
+                state.last_round_kills = 0;
+                state.last_round_killhs = 0;
+                state.round_win_emitted = false;
+            }
+            if state.last_round_phase.as_deref() != Some(phase) {
+                state.last_round_phase = Some(phase.to_string());
+            }
+        }
+        return events;
+    }
+
+    if let Some(pt) = val
+        .pointer("/player/team")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+    {
+        state.last_player_team = Some(pt.to_string());
+    }
 
     if !state.initialized {
         state.initialized = true;
@@ -483,32 +550,34 @@ fn parse_cs2_gsi_value(
             state.round_win_emitted = false;
         }
         if rk > state.last_round_kills {
-            let delta_kills = rk - state.last_round_kills;
-            let delta_hs = round_killhs.saturating_sub(state.last_round_killhs);
-            for i in 0..delta_kills {
-                let is_hs = i < delta_hs;
-                events.push(AutoClipEvent {
-                    game: "Counter-Strike 2".to_string(),
-                    kind: if is_hs {
-                        AutoClipEventKind::HeadshotKill
-                    } else {
-                        AutoClipEventKind::Kill
-                    },
-                    label: if is_hs {
-                        "Headshot Kill".to_string()
-                    } else {
-                        "Kill".to_string()
-                    },
-                    confidence: if is_hs { 0.95 } else { 0.90 },
-                    timestamp_secs: now_secs,
-                });
+            if !is_warmup {
+                let delta_kills = rk - state.last_round_kills;
+                let delta_hs = round_killhs.saturating_sub(state.last_round_killhs);
+                for i in 0..delta_kills {
+                    let is_hs = i < delta_hs;
+                    events.push(AutoClipEvent {
+                        game: "Counter-Strike 2".to_string(),
+                        kind: if is_hs {
+                            AutoClipEventKind::HeadshotKill
+                        } else {
+                            AutoClipEventKind::Kill
+                        },
+                        label: if is_hs {
+                            "Headshot Kill".to_string()
+                        } else {
+                            "Kill".to_string()
+                        },
+                        confidence: if is_hs { 0.95 } else { 0.90 },
+                        timestamp_secs: now_secs,
+                    });
+                }
             }
             state.last_round_kills = rk;
             state.last_round_killhs = round_killhs;
         }
     } else if let Some(mk) = match_kills {
         if let Some(prev) = state.last_match_kills {
-            if mk > prev {
+            if mk > prev && !is_warmup {
                 for _ in 0..(mk - prev) {
                     events.push(AutoClipEvent {
                         game: "Counter-Strike 2".to_string(),
@@ -526,7 +595,16 @@ fn parse_cs2_gsi_value(
         state.last_match_kills = Some(mk);
     }
 
-    if round_phase == Some("over") && !state.round_win_emitted {
+    let alive = val
+        .pointer("/player/state/health")
+        .and_then(|v| v.as_u64())
+        .is_none_or(|hp| hp > 0);
+    if !is_warmup
+        && round_phase == Some("over")
+        && !state.round_win_emitted
+        && alive
+        && state.last_round_kills > 0
+    {
         let win_team = val.pointer("/round/win_team").and_then(|v| v.as_str());
         let player_team = val.pointer("/player/team").and_then(|v| v.as_str());
         if let (Some(wt), Some(pt)) = (win_team, player_team) {
@@ -546,9 +624,65 @@ fn parse_cs2_gsi_value(
     events
 }
 
+#[derive(Debug, Default)]
+pub struct GsiPackets {
+    cs2: AtomicU32,
+    dota2: AtomicU32,
+}
+
+impl GsiPackets {
+    pub fn count(&self, game_id: &str) -> u32 {
+        if game_id == "dota2" { &self.dota2 } else { &self.cs2 }.load(Ordering::Relaxed)
+    }
+
+    fn note(&self, body: &str) {
+        let Ok(val) = serde_json::from_str::<Value>(body) else {
+            return;
+        };
+        if is_dota2_packet(&val) { &self.dota2 } else { &self.cs2 }.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct GsiWatch {
+    game: Option<(&'static str, f64, u32)>,
+    state: GsiHealth,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum GsiHealth {
+    #[default]
+    Unknown,
+    Silent,
+    Working,
+}
+
+impl GsiWatch {
+    const PATIENCE_SECS: f64 = 90.0;
+
+    pub fn update(&mut self, game: Option<&'static str>, file_is_new: bool, packets: &GsiPackets, now_secs: f64) -> Option<GsiHealth> {
+        if self.game.map(|g| g.0) != game {
+            self.game = game.map(|id| (id, now_secs, packets.count(id)));
+            self.state = GsiHealth::Unknown;
+        }
+        let (id, since, before) = self.game?;
+        let next = if packets.count(id) != before {
+            GsiHealth::Working
+        } else if file_is_new || now_secs - since >= Self::PATIENCE_SECS {
+            GsiHealth::Silent
+        } else {
+            self.state
+        };
+        let changed = next != self.state;
+        self.state = next;
+        changed.then_some(next)
+    }
+}
+
 pub fn start_cs2_gsi_listener(
     port: u16,
     tx: Sender<AutoClipEvent>,
+    packets: Arc<GsiPackets>,
     cancel: Arc<AtomicBool>,
 ) -> std::io::Result<JoinHandle<()>> {
     let bind_port = if port == 0 { CS2_GSI_DEFAULT_PORT } else { port };
@@ -563,6 +697,7 @@ pub fn start_cs2_gsi_listener(
                 Ok((mut stream, _)) => {
                     if let Some(body) = read_http_post_body(&mut stream) {
                         let now = epoch_secs();
+                        packets.note(&body);
                         for ev in parse_cs2_or_dota2_gsi_json(
                             &body,
                             &mut cs2_state,
@@ -589,6 +724,10 @@ pub struct Dota2GsiState {
     pub last_match_win: bool,
 }
 
+fn is_dota2_packet(val: &Value) -> bool {
+    val.get("hero").is_some() || val.pointer("/provider/appid").and_then(|v| v.as_u64()) == Some(570)
+}
+
 pub fn parse_cs2_or_dota2_gsi_json(
     json: &str,
     cs2_state: &mut Cs2GsiState,
@@ -598,9 +737,7 @@ pub fn parse_cs2_or_dota2_gsi_json(
     let Ok(val) = serde_json::from_str::<Value>(json) else {
         return Vec::new();
     };
-    let is_dota2 = val.get("hero").is_some()
-        || val.pointer("/provider/appid").and_then(|v| v.as_u64()) == Some(570);
-    if is_dota2 {
+    if is_dota2_packet(&val) {
         parse_dota2_gsi_value(&val, dota2_state, now_secs)
     } else {
         parse_cs2_gsi_value(&val, cs2_state, now_secs)
@@ -730,7 +867,7 @@ fn read_http_post_body(stream: &mut TcpStream) -> Option<String> {
         }
 
         if let Some(end) = header_end {
-            if buf.len() >= end + content_length {
+            if buf.len() >= end.saturating_add(content_length) {
                 break;
             }
         }
@@ -765,12 +902,66 @@ pub struct GsiCfgStatus {
     pub error: Option<String>,
 }
 
-fn steam_library_roots() -> Vec<PathBuf> {
+fn steam_folder_from_registry() -> Option<PathBuf> {
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn RegGetValueW(
+            key: isize,
+            sub_key: *const u16,
+            value: *const u16,
+            flags: u32,
+            kind: *mut u32,
+            data: *mut core::ffi::c_void,
+            size: *mut u32,
+        ) -> i32;
+    }
+    const HKEY_CURRENT_USER: isize = 0x8000_0001_u32 as i32 as isize;
+    const RRF_RT_REG_SZ: u32 = 2;
+    let key = crate::win_ffi::to_wide_null(r"Software\Valve\Steam");
+    let name = crate::win_ffi::to_wide_null("SteamPath");
+    let mut buf = [0_u16; 520];
+    let mut size = std::mem::size_of_val(&buf) as u32;
+    let code = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            key.as_ptr(),
+            name.as_ptr(),
+            RRF_RT_REG_SZ,
+            std::ptr::null_mut(),
+            buf.as_mut_ptr().cast(),
+            &mut size,
+        )
+    };
+    let len = buf.iter().position(|&c| c == 0).unwrap_or(0);
+    (code == 0 && len > 0).then(|| PathBuf::from(String::from_utf16_lossy(&buf[..len]).replace('/', "\\")))
+}
+
+pub(crate) fn vdf_value(line: &str, key: &str) -> Option<String> {
+    let rest = line.trim().strip_prefix('"')?.strip_prefix(key)?.strip_prefix('"')?;
+    let mut chars = rest.trim_start().strip_prefix('"')?.chars();
+    let mut value = String::new();
+    loop {
+        match chars.next()? {
+            '"' => return Some(value),
+            '\\' => value.push(chars.next()?),
+            c => value.push(c),
+        }
+    }
+}
+
+pub(crate) fn read_capped_text(path: &Path, max_bytes: u64) -> Option<String> {
+    let mut bytes = Vec::new();
+    std::fs::File::open(path).ok()?.take(max_bytes).read_to_end(&mut bytes).ok()?;
+    Some(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+pub(crate) fn steam_library_roots() -> Vec<PathBuf> {
     let mut roots: Vec<PathBuf> = Vec::new();
-    let mut base_candidates: Vec<PathBuf> = vec![
+    let mut base_candidates: Vec<PathBuf> = steam_folder_from_registry().into_iter().collect();
+    base_candidates.extend([
         PathBuf::from(r"C:\Program Files (x86)\Steam"),
         PathBuf::from(r"C:\Program Files\Steam"),
-    ];
+    ]);
     for drive in ['C', 'D', 'E', 'F', 'G', 'H'] {
         base_candidates.push(PathBuf::from(format!(r"{drive}:\Steam")));
         base_candidates.push(PathBuf::from(format!(r"{drive}:\SteamLibrary")));
@@ -795,22 +986,11 @@ fn steam_library_roots() -> Vec<PathBuf> {
         }
     }
     for vdf in vdf_paths {
-        let Ok(content) = std::fs::read_to_string(&vdf) else {
+        let Some(content) = read_capped_text(&vdf, 1024 * 1024) else {
             continue;
         };
-        for line in content.lines() {
-            let trimmed = line.trim();
-            if !trimmed.starts_with("\"path\"") {
-                continue;
-            }
-            let parts: Vec<&str> = trimmed
-                .split('"')
-                .filter(|p| !p.trim().is_empty())
-                .collect();
-            if parts.len() < 2 {
-                continue;
-            }
-            let path = PathBuf::from(parts[1].replace("\\\\", "\\"));
+        for path in content.lines().filter_map(|line| vdf_value(line, "path")) {
+            let path = PathBuf::from(path);
             if path.is_dir()
                 && !roots
                     .iter()
@@ -850,14 +1030,14 @@ fn gsi_cfg_contents(game_id: &str) -> String {
     )
 }
 
-fn write_gsi_cfg_for(game_id: &str, relative: &[&str]) -> GsiCfgStatus {
-    let label = match game_id {
-        "cs2" => "CS2",
-        "dota2" => "Dota 2",
-        other => other,
+const GSI_CFG_NAME: &str = "gamestate_integration_rewind.cfg";
+
+fn write_gsi_cfg_for(roots: &[PathBuf], game_id: &str) -> GsiCfgStatus {
+    let (label, relative): (&str, &[&str]) = match game_id {
+        "dota2" => ("Dota 2", &["steamapps", "common", "dota 2 beta", "game", "dota", "cfg"]),
+        _ => ("CS2", &["steamapps", "common", "Counter-Strike Global Offensive", "game", "csgo", "cfg"]),
     };
-    let roots = steam_library_roots();
-    let Some(cfg_dir) = find_gsi_cfg_dir(&roots, relative) else {
+    let Some(mut cfg_dir) = find_gsi_cfg_dir(roots, relative) else {
         return GsiCfgStatus {
             path: None,
             ok: false,
@@ -865,7 +1045,15 @@ fn write_gsi_cfg_for(game_id: &str, relative: &[&str]) -> GsiCfgStatus {
             error: Some(format!("{label} GSI cfg directory not found")),
         };
     };
-    let cfg_path = cfg_dir.join("gamestate_integration_rewind.cfg");
+    if game_id == "dota2" {
+        let misplaced = cfg_dir.join(GSI_CFG_NAME);
+        if std::fs::read_to_string(&misplaced).is_ok_and(|old| old.starts_with("\"Rewind Auto Clip Integration\"")) {
+            let _ = std::fs::remove_file(&misplaced);
+        }
+        cfg_dir.push("gamestate_integration");
+        let _ = std::fs::create_dir(&cfg_dir);
+    }
+    let cfg_path = cfg_dir.join(GSI_CFG_NAME);
     let contents = gsi_cfg_contents(game_id);
     let existing = std::fs::read_to_string(&cfg_path).ok();
     let changed = existing.as_deref() != Some(contents.as_str());
@@ -878,6 +1066,7 @@ fn write_gsi_cfg_for(game_id: &str, relative: &[&str]) -> GsiCfgStatus {
                 error: Some(format!("Failed to write {}: {e}", cfg_path.display())),
             };
         }
+        crate::log::info("auto_clip", &format!("{label} game events file written"));
     }
     GsiCfgStatus {
         path: Some(cfg_path),
@@ -888,22 +1077,8 @@ fn write_gsi_cfg_for(game_id: &str, relative: &[&str]) -> GsiCfgStatus {
 }
 
 pub fn ensure_gsi_cfgs() -> (GsiCfgStatus, GsiCfgStatus) {
-    let cs2 = write_gsi_cfg_for(
-        "cs2",
-        &[
-            "steamapps",
-            "common",
-            "Counter-Strike Global Offensive",
-            "game",
-            "csgo",
-            "cfg",
-        ],
-    );
-    let dota2 = write_gsi_cfg_for(
-        "dota2",
-        &["steamapps", "common", "dota 2 beta", "game", "dota", "cfg"],
-    );
-    (cs2, dota2)
+    let roots = steam_library_roots();
+    (write_gsi_cfg_for(&roots, "cs2"), write_gsi_cfg_for(&roots, "dota2"))
 }
 
 pub fn ensure_cs2_gsi_cfg() -> Result<PathBuf, String> {
@@ -982,10 +1157,7 @@ pub fn parse_lol_eventdata_json(
             }
             "Ace" => {
                 let acer = item.get("Acer").and_then(|v| v.as_str());
-                let Some(me) = local_player else {
-                    continue;
-                };
-                if !acer.is_some_and(|ac| ac.eq_ignore_ascii_case(me)) {
+                if !matches_local_player(acer, local_player) {
                     continue;
                 }
                 out.push(AutoClipEvent {
@@ -1019,8 +1191,26 @@ pub fn parse_lol_eventdata_json(
 }
 
 fn matches_local_player(actor: Option<&str>, local_player: Option<&str>) -> bool {
-    match (actor, local_player) {
-        (Some(actor), Some(me)) => actor.eq_ignore_ascii_case(me),
+    let (Some(actor), Some(me)) = (actor, local_player) else {
+        return false;
+    };
+    let actor = actor.trim();
+    let me = me.trim();
+    if actor.is_empty() || me.is_empty() {
+        return false;
+    }
+    if actor.eq_ignore_ascii_case(me) {
+        return true;
+    }
+    match (actor.split_once('#'), me.split_once('#')) {
+        (Some((a_name, _)), None) => {
+            let a_name = a_name.trim();
+            !a_name.is_empty() && a_name.eq_ignore_ascii_case(me)
+        }
+        (None, Some((m_name, _))) => {
+            let m_name = m_name.trim();
+            !m_name.is_empty() && actor.eq_ignore_ascii_case(m_name)
+        }
         _ => false,
     }
 }
@@ -1208,7 +1398,7 @@ fn file_created_key(meta: &std::fs::Metadata) -> u64 {
 }
 
 #[cfg(windows)]
-fn file_identity(path: &Path) -> Option<u64> {
+pub(crate) fn file_identity(path: &Path) -> Option<u64> {
     use std::os::windows::io::AsRawHandle;
     #[repr(C)]
     struct FileTime {
@@ -1249,14 +1439,14 @@ fn file_identity(path: &Path) -> Option<u64> {
 }
 
 #[cfg(not(windows))]
-fn file_identity(_path: &Path) -> Option<u64> {
+pub(crate) fn file_identity(_path: &Path) -> Option<u64> {
     None
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct LogTailState {
     pub offsets: HashMap<PathBuf, LogCursor>,
-    line_buf: String,
+    line_buf: Vec<u8>,
 }
 
 impl LogTailState {
@@ -1332,12 +1522,18 @@ impl LogTailState {
         }
 
         let mut reader = BufReader::new(file);
+        let mut consumed = offset;
         loop {
             self.line_buf.clear();
-            match reader.read_line(&mut self.line_buf) {
+            match reader.read_until(b'\n', &mut self.line_buf) {
                 Ok(0) => break,
-                Ok(_) => {
-                    let trimmed = self.line_buf.trim_end_matches(&['\r', '\n'][..]);
+                Ok(n) => {
+                    if !self.line_buf.ends_with(b"\n") {
+                        break;
+                    }
+                    consumed = consumed.saturating_add(n as u64);
+                    let line = decode_log_line(&self.line_buf);
+                    let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
                     if !trimmed.is_empty() {
                         on_line(trimmed);
                     }
@@ -1346,11 +1542,10 @@ impl LogTailState {
             }
         }
 
-        let pos = reader.stream_position().unwrap_or(file_len);
         self.offsets.insert(
             path.to_path_buf(),
             LogCursor {
-                offset: pos,
+                offset: consumed,
                 created,
             },
         );
@@ -1361,196 +1556,19 @@ impl LogTailState {
     }
 }
 
-#[inline]
-fn contains_ascii_ignore_case(haystack: &str, needle: &str) -> bool {
-    let h = haystack.as_bytes();
-    let n = needle.as_bytes();
-    if n.is_empty() {
-        return true;
+pub(crate) fn decode_log_line(raw: &[u8]) -> std::borrow::Cow<'_, str> {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn MultiByteToWideChar(page: u32, flags: u32, text: *const u8, len: i32, wide: *mut u16, room: i32) -> i32;
     }
-    if n.len() > h.len() {
-        return false;
+    if std::str::from_utf8(raw).is_ok() || raw.len() > 65_536 {
+        return String::from_utf8_lossy(raw);
     }
-    let first_lo = n[0].to_ascii_lowercase();
-    let first_hi = n[0].to_ascii_uppercase();
-    let limit = h.len() - n.len();
-    let mut i = 0;
-    while i <= limit {
-        let b = h[i];
-        if (b == first_lo || b == first_hi) && h[i..i + n.len()].eq_ignore_ascii_case(n) {
-            return true;
-        }
-        i += 1;
-    }
-    false
-}
-
-pub fn parse_minecraft_log_line(line: &str, now_secs: f64) -> Option<AutoClipEvent> {
-    if contains_ascii_ignore_case(line, "ender dragon")
-        && (contains_ascii_ignore_case(line, "slain")
-            || contains_ascii_ignore_case(line, "killed")
-            || contains_ascii_ignore_case(line, "defeated"))
-        || (contains_ascii_ignore_case(line, "wither")
-            && (contains_ascii_ignore_case(line, "slain")
-                || contains_ascii_ignore_case(line, "killed")
-                || contains_ascii_ignore_case(line, "defeated")))
-    {
-        return Some(AutoClipEvent {
-            game: "Minecraft".to_string(),
-            kind: AutoClipEventKind::Victory,
-            label: "Boss Defeated".to_string(),
-            confidence: 0.95,
-            timestamp_secs: now_secs,
-        });
-    }
-
-    if contains_ascii_ignore_case(line, "has made the advancement")
-        || contains_ascii_ignore_case(line, "has completed the challenge")
-        || contains_ascii_ignore_case(line, "has reached the goal")
-    {
-        return Some(AutoClipEvent {
-            game: "Minecraft".to_string(),
-            kind: AutoClipEventKind::ClutchOrAce,
-            label: "Advancement".to_string(),
-            confidence: 0.85,
-            timestamp_secs: now_secs,
-        });
-    }
-
-    const DEATH_MARKERS: &[&str] = &[
-        "was slain by",
-        "was shot by",
-        "fell from a high place",
-        "hit the ground too hard",
-        "tried to swim in lava",
-        "burned to death",
-        "blew up",
-        "was blown up by",
-        "drowned",
-        "suffocated in a wall",
-        "withered away",
-        "starved to death",
-    ];
-    if DEATH_MARKERS
-        .iter()
-        .any(|m| contains_ascii_ignore_case(line, m))
-    {
-        return Some(AutoClipEvent {
-            game: "Minecraft".to_string(),
-            kind: AutoClipEventKind::Kill,
-            label: "Death".to_string(),
-            confidence: 0.75,
-            timestamp_secs: now_secs,
-        });
-    }
-
-    None
-}
-
-pub fn parse_rocket_league_log_line(line: &str, now_secs: f64) -> Option<AutoClipEvent> {
-    if contains_ascii_ignore_case(line, "goalscored")
-        || contains_ascii_ignore_case(line, "scored a goal")
-        || (contains_ascii_ignore_case(line, "statevent")
-            && contains_ascii_ignore_case(line, "goal"))
-    {
-        return Some(AutoClipEvent {
-            game: "Rocket League".to_string(),
-            kind: AutoClipEventKind::Kill,
-            label: "Goal".to_string(),
-            confidence: 0.90,
-            timestamp_secs: now_secs,
-        });
-    }
-
-    let says_win = contains_ascii_ignore_case(line, "match victory")
-        || contains_ascii_ignore_case(line, "victory")
-        || (contains_ascii_ignore_case(line, "gameover")
-            && contains_ascii_ignore_case(line, "win"));
-    let says_loss = contains_ascii_ignore_case(line, "defeat")
-        || contains_ascii_ignore_case(line, "lost")
-        || contains_ascii_ignore_case(line, "loser");
-    if says_win && !says_loss {
-        return Some(AutoClipEvent {
-            game: "Rocket League".to_string(),
-            kind: AutoClipEventKind::Victory,
-            label: "Victory".to_string(),
-            confidence: 0.92,
-            timestamp_secs: now_secs,
-        });
-    }
-
-    None
-}
-
-fn minecraft_log_path() -> Option<&'static PathBuf> {
-    static PATH: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
-    PATH.get_or_init(|| {
-        std::env::var_os("APPDATA").map(|appdata| {
-            PathBuf::from(appdata)
-                .join(".minecraft")
-                .join("logs")
-                .join("latest.log")
-        })
-    })
-    .as_ref()
-}
-
-fn rocket_league_log_path() -> Option<&'static PathBuf> {
-    static PATH: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
-    PATH.get_or_init(|| {
-        std::env::var_os("USERPROFILE").map(|userprofile| {
-            PathBuf::from(userprofile)
-                .join("Documents")
-                .join("My Games")
-                .join("Rocket League")
-                .join("TAGame")
-                .join("Logs")
-                .join("Launch.log")
-        })
-    })
-    .as_ref()
-}
-
-pub fn game_log_path_for(game_id: &str) -> Option<&'static PathBuf> {
-    match game_id {
-        "minecraft" => minecraft_log_path(),
-        "rocket_league" => rocket_league_log_path(),
-        _ => None,
-    }
-}
-
-pub fn poll_game_logs_for_game(
-    state: &mut LogTailState,
-    game_id: Option<&str>,
-    now_secs: f64,
-) -> Vec<AutoClipEvent> {
-    let mut events = Vec::new();
-
-    if matches!(game_id, None | Some("minecraft")) {
-        if let Some(mc_log) = minecraft_log_path() {
-            state.for_each_new_line(mc_log, |line| {
-                if let Some(ev) = parse_minecraft_log_line(line, now_secs) {
-                    events.push(ev);
-                }
-            });
-        }
-    }
-
-    if matches!(game_id, None | Some("rocket_league")) {
-        if let Some(rl_log) = rocket_league_log_path() {
-            state.for_each_new_line(rl_log, |line| {
-                if let Some(ev) = parse_rocket_league_log_line(line, now_secs) {
-                    events.push(ev);
-                }
-            });
-        }
-    }
-
-    events
-}
-
-pub fn poll_game_logs(state: &mut LogTailState, now_secs: f64) -> Vec<AutoClipEvent> {
-    poll_game_logs_for_game(state, None, now_secs)
+    let mut wide = vec![0_u16; raw.len()];
+    let len = unsafe {
+        MultiByteToWideChar(0, 0, raw.as_ptr(), raw.len() as i32, wide.as_mut_ptr(), wide.len() as i32)
+    };
+    String::from_utf16_lossy(&wide[..len.max(0) as usize]).into()
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -2229,32 +2247,47 @@ mod tests {
     }
 
     #[test]
-    fn minecraft_log_line_parsing() {
-        let adv = parse_minecraft_log_line(
-            "[12:00:01] [Render thread/INFO]: [System] [CHAT] Steve has made the advancement [Cover Me in Diamonds]",
-            50.0,
-        )
-        .expect("advancement should trigger");
-        assert_eq!(adv.game, "Minecraft");
-        assert_eq!(adv.kind, AutoClipEventKind::ClutchOrAce);
-        assert_eq!(adv.label, "Advancement");
+    fn game_event_files_go_where_each_game_reads_them() {
+        let root = std::env::temp_dir().join(format!("rewind_gsi_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let common = root.join("steamapps").join("common");
+        let cs2 = common.join("Counter-Strike Global Offensive/game/csgo/cfg");
+        let dota = common.join("dota 2 beta/game/dota/cfg");
+        let roots = [root.clone()];
+        assert!(!write_gsi_cfg_for(&roots, "cs2").ok);
+        std::fs::create_dir_all(&cs2).unwrap();
+        std::fs::create_dir_all(&dota).unwrap();
+        std::fs::write(dota.join(GSI_CFG_NAME), gsi_cfg_contents("dota2")).unwrap();
+        for (game, dir) in [("cs2", cs2), ("dota2", dota.join("gamestate_integration"))] {
+            let first = write_gsi_cfg_for(&roots, game);
+            assert!(first.ok && first.changed, "{game}");
+            assert_eq!(std::fs::read_to_string(dir.join(GSI_CFG_NAME)).unwrap(), gsi_cfg_contents(game));
+            assert!(!write_gsi_cfg_for(&roots, game).changed, "{game}");
+        }
+        assert!(!dota.join(GSI_CFG_NAME).exists());
+        std::fs::write(dota.join(GSI_CFG_NAME), "someone else").unwrap();
+        write_gsi_cfg_for(&roots, "dota2");
+        assert!(dota.join(GSI_CFG_NAME).exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
-        let boss = parse_minecraft_log_line(
-            "[12:10:00] [Server thread/INFO]: Ender Dragon was slain by Steve",
-            60.0,
-        )
-        .expect("boss kill should trigger");
-        assert_eq!(boss.kind, AutoClipEventKind::Victory);
-
-        let death = parse_minecraft_log_line(
-            "[12:12:00] [Render thread/INFO]: [System] [CHAT] Steve fell from a high place",
-            70.0,
-        )
-        .expect("death should trigger");
-        assert_eq!(death.kind, AutoClipEventKind::Kill);
-        assert_eq!(death.label, "Death");
-
-        assert!(parse_minecraft_log_line("[12:13:00] [Render thread/INFO]: Loaded 12 chunks", 80.0).is_none());
+    #[test]
+    fn a_game_without_events_is_reported_once_until_they_arrive() {
+        let packets = GsiPackets::default();
+        let mut watch = GsiWatch::default();
+        assert_eq!(watch.update(None, false, &packets, 0.0), None);
+        assert_eq!(watch.update(Some("cs2"), false, &packets, 10.0), None);
+        assert_eq!(watch.update(Some("cs2"), false, &packets, 99.0), None);
+        assert_eq!(watch.update(Some("cs2"), false, &packets, 100.0), Some(GsiHealth::Silent));
+        assert_eq!(watch.update(Some("cs2"), false, &packets, 200.0), None);
+        packets.note(r#"{"provider":{"appid":570}}"#);
+        assert_eq!(watch.update(Some("cs2"), false, &packets, 201.0), None);
+        packets.note(r#"{"provider":{"appid":730}}"#);
+        assert_eq!(watch.update(Some("cs2"), false, &packets, 202.0), Some(GsiHealth::Working));
+        assert_eq!(watch.update(Some("cs2"), false, &packets, 999.0), None);
+        assert_eq!(watch.update(Some("dota2"), true, &packets, 1000.0), Some(GsiHealth::Silent));
+        packets.note("not json");
+        assert_eq!((packets.count("cs2"), packets.count("dota2")), (1, 1));
     }
 
     fn audio_trigger_count(
@@ -2402,22 +2435,6 @@ mod tests {
         }
         let lol_us_per_call = t2.elapsed().as_nanos() as f64 / 5_000.0 / 1000.0;
 
-        // 4. Log line parsing (Minecraft + Rocket League): 50,000 noise + event lines
-        let mc_noise = "[12:13:00] [Render thread/INFO]: Loaded 12 chunks in 4.2ms";
-        let rl_noise = "[0042.10] Log: Tick Delta=0.01667 FPS=60.0 NetMode=Standalone";
-        let t3 = Instant::now();
-        for i in 0..50_000_u64 {
-            let _ = std::hint::black_box(parse_minecraft_log_line(
-                std::hint::black_box(mc_noise),
-                i as f64,
-            ));
-            let _ = std::hint::black_box(parse_rocket_league_log_line(
-                std::hint::black_box(rl_noise),
-                i as f64,
-            ));
-        }
-        let log_ns_per_pair = t3.elapsed().as_nanos() as f64 / 50_000.0;
-
         // 5. LogTailState idle check (unchanged file): 2,000 polls
         let tmp_log = std::env::temp_dir().join(format!("rewind_bench_log_{}.log", std::process::id()));
         std::fs::write(&tmp_log, b"initial line\n").unwrap();
@@ -2449,7 +2466,7 @@ mod tests {
         let lol_offline_ms = t6.elapsed().as_secs_f64() * 1000.0;
 
         let report = format!(
-            "audio={audio_ns_per_frame:.1}ns/frame cs2_gsi={cs2_us_per_call:.2}us/call lol_json={lol_us_per_call:.2}us/call log_parse={log_ns_per_pair:.1}ns/pair log_idle={log_idle_us_per_poll:.2}us/poll burst={burst_ns_per_tick:.1}ns/tick lol_offline={lol_offline_ms:.2}ms"
+            "audio={audio_ns_per_frame:.1}ns/frame cs2_gsi={cs2_us_per_call:.2}us/call lol_json={lol_us_per_call:.2}us/call log_idle={log_idle_us_per_poll:.2}us/poll burst={burst_ns_per_tick:.1}ns/tick lol_offline={lol_offline_ms:.2}ms"
         );
         if std::env::var_os("REWIND_WRITE_BENCH").is_some() {
             let _ = std::fs::write("target/bench_result.txt", &report);
@@ -2467,7 +2484,7 @@ mod tests {
                 created: 0,
             },
         );
-        state.line_buf.push_str(&"x".repeat(20_000));
+        state.line_buf.resize(20_000, b'x');
         state.clear();
         assert!(state.offsets.is_empty());
         assert_eq!(state.offsets.capacity(), 0);
@@ -2594,6 +2611,10 @@ mod tests {
             &cfg
         ));
         assert!(auto_clip_event_allowed(
+            &event("Minecraft", AutoClipEventKind::Kill),
+            &cfg
+        ));
+        assert!(!auto_clip_event_allowed(
             &event("Rocket League", AutoClipEventKind::Kill),
             &cfg
         ));
@@ -2638,9 +2659,10 @@ mod tests {
             vec!["LoL Events"]
         );
         assert_eq!(
-            auto_clip_sources(&cfg, Some("Rocket League")),
+            auto_clip_sources(&cfg, Some("Minecraft")),
             vec!["Game Logs"]
         );
+        assert!(auto_clip_sources(&cfg, Some("Rocket League")).is_empty());
         assert!(auto_clip_sources(&cfg, Some("Unknown Game")).is_empty());
         assert!(auto_clip_sources(&cfg, None).is_empty());
 
@@ -2834,20 +2856,6 @@ mod tests {
     }
 
     #[test]
-    fn rocket_league_only_clips_confirmed_wins() {
-        assert!(parse_rocket_league_log_line("[0100.00] GameEvent: MatchEnded", 1.0).is_none());
-        let win = parse_rocket_league_log_line("[0100.00] GameEvent: MatchEnded Victory", 2.0)
-            .expect("win should trigger");
-        assert_eq!(win.kind, AutoClipEventKind::Victory);
-        assert!(
-            parse_rocket_league_log_line("[0100.00] MatchEnded Defeat", 3.0).is_none()
-        );
-        let goal = parse_rocket_league_log_line("[0050.00] GameEvent: GoalScored", 4.0)
-            .expect("goal should trigger");
-        assert_eq!(goal.kind, AutoClipEventKind::Kill);
-    }
-
-    #[test]
     fn log_tail_handles_truncated_and_replaced_files() {
         let dir = std::env::temp_dir().join(format!("rewind_log_tail_test_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -2998,5 +3006,197 @@ mod tests {
         };
         assert_eq!(send("User-Agent: Valve/Steam HTTP Client\r\n").as_deref(), Some("{}"));
         assert_eq!(send("Origin: https://example.com\r\n"), None);
+    }
+
+    #[test]
+    fn game_event_listener_handles_huge_content_length_without_overflow() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let writer = thread::spawn(move || {
+            let mut client = TcpStream::connect(addr).unwrap();
+            let _ = client.write_all(
+                format!(
+                    "POST / HTTP/1.1\r\nContent-Length: {}\r\n\r\n{{}}",
+                    usize::MAX
+                )
+                .as_bytes(),
+            );
+            let _ = client.shutdown(std::net::Shutdown::Write);
+        });
+        let (mut server, _) = listener.accept().unwrap();
+        assert_eq!(read_http_post_body(&mut server).as_deref(), Some("{}"));
+        writer.join().unwrap();
+    }
+
+    #[test]
+    fn cs2_gsi_ignores_spectated_teammate_kills() {
+        let mut state = Cs2GsiState::default();
+        let init = r#"{
+            "provider": { "steamid": "76561198000000001" },
+            "player": {
+                "steamid": "76561198000000001",
+                "team": "CT",
+                "state": { "round_kills": 0, "round_killhs": 0 },
+                "match_stats": { "kills": 3 }
+            },
+            "round": { "phase": "live" }
+        }"#;
+        assert!(parse_cs2_gsi_json(init, &mut state, 1.0).is_empty());
+
+        let spectating_teammate = r#"{
+            "provider": { "steamid": "76561198000000001" },
+            "player": {
+                "steamid": "76561198000000002",
+                "team": "CT",
+                "state": { "round_kills": 3, "round_killhs": 2 },
+                "match_stats": { "kills": 12 }
+            },
+            "round": { "phase": "live" }
+        }"#;
+        assert!(parse_cs2_gsi_json(spectating_teammate, &mut state, 2.0).is_empty());
+        assert_eq!(state.last_round_kills, 0);
+        assert_eq!(state.last_match_kills, Some(3));
+
+        let spectating_round_over = r#"{
+            "provider": { "steamid": "76561198000000001" },
+            "player": {
+                "steamid": "76561198000000002",
+                "team": "CT",
+                "state": { "round_kills": 3, "round_killhs": 2 },
+                "match_stats": { "kills": 12 }
+            },
+            "round": { "phase": "over", "win_team": "CT" }
+        }"#;
+        let round_end_events = parse_cs2_gsi_json(spectating_round_over, &mut state, 3.0);
+        assert!(round_end_events.is_empty());
+
+        let mut burst = AutoClipBurstEngine::new();
+        burst.push_event(kill_event("Counter-Strike 2", 10.0), 10.0, 25, 15, 5);
+        assert!(burst.poll_ready_with_min_kills(16.0, 3, 25).is_none());
+        burst.push_event(kill_event("Counter-Strike 2", 24.0), 24.0, 25, 15, 5);
+        assert!(burst.poll_ready_with_min_kills(30.0, 3, 25).is_none());
+        burst.push_event(kill_event("Counter-Strike 2", 38.0), 38.0, 25, 15, 5);
+        let res = burst.poll_ready_with_min_kills(44.0, 3, 25).expect("3k must save once");
+        assert_eq!(res.kill_count, 3);
+        assert!(res.label.contains("Triple"));
+
+        let mut dropped = AutoClipBurstEngine::new();
+        dropped.push_event(kill_event("Counter-Strike 2", 10.0), 10.0, 20, 15, 5);
+        assert!(dropped.poll_ready_with_min_kills(35.0, 3, 20).is_none());
+        assert!(dropped.active_session.is_none());
+
+        let warmup_kill = r#"{
+            "provider": { "steamid": "76561198000000001" },
+            "map": { "phase": "warmup" },
+            "player": {
+                "steamid": "76561198000000001",
+                "team": "CT",
+                "state": { "health": 100, "round_kills": 1, "round_killhs": 1 },
+                "match_stats": { "kills": 4 }
+            },
+            "round": { "phase": "live" }
+        }"#;
+        assert!(parse_cs2_gsi_json(warmup_kill, &mut state, 3.5).is_empty());
+
+        let zero_kill_round_win = r#"{
+            "provider": { "steamid": "76561198000000001" },
+            "map": { "phase": "live" },
+            "player": {
+                "steamid": "76561198000000001",
+                "team": "CT",
+                "state": { "health": 100, "round_kills": 0, "round_killhs": 0 },
+                "match_stats": { "kills": 4 }
+            },
+            "round": { "phase": "over", "win_team": "CT" }
+        }"#;
+        assert!(parse_cs2_gsi_json(zero_kill_round_win, &mut state, 3.8).is_empty());
+
+        let own_kill_next_round = r#"{
+            "provider": { "steamid": "76561198000000001" },
+            "player": {
+                "steamid": "76561198000000001",
+                "team": "CT",
+                "state": { "round_kills": 1, "round_killhs": 1 },
+                "match_stats": { "kills": 4 }
+            },
+            "round": { "phase": "live" }
+        }"#;
+        let events = parse_cs2_gsi_json(own_kill_next_round, &mut state, 4.0);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].kind, AutoClipEventKind::HeadshotKill);
+
+        let spectating_enemy_win = r#"{
+            "provider": { "steamid": "76561198000000001" },
+            "player": {
+                "steamid": "76561198000000009",
+                "team": "T",
+                "state": { "round_kills": 2, "round_killhs": 1 },
+                "match_stats": { "kills": 8 }
+            },
+            "round": { "phase": "over", "win_team": "T" }
+        }"#;
+        assert!(parse_cs2_gsi_json(spectating_enemy_win, &mut state, 5.0).is_empty());
+    }
+
+    #[test]
+    fn lol_matches_riot_id_with_or_without_tag() {
+        let mut seen = HashSet::new();
+        let json = r#"{
+            "Events": [
+                { "EventID": 1, "EventName": "ChampionKill", "EventTime": 10.0, "KillerName": "Faker" },
+                { "EventID": 2, "EventName": "Ace", "EventTime": 20.0, "Acer": "Faker" },
+                { "EventID": 3, "EventName": "ChampionKill", "EventTime": 30.0, "KillerName": "Faker#NA1" }
+            ]
+        }"#;
+        let events = parse_lol_eventdata_json(json, Some("Faker#KR1"), &mut seen);
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].kind, AutoClipEventKind::Kill);
+        assert_eq!(events[1].kind, AutoClipEventKind::ClutchOrAce);
+    }
+
+    #[test]
+    fn log_tail_waits_for_complete_line_before_advancing() {
+        let dir = std::env::temp_dir().join(format!(
+            "rewind_log_tail_partial_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("partial.log");
+        std::fs::write(&path, "boot\n").unwrap();
+        let mut state = LogTailState::new();
+        assert!(state.read_new_lines(&path).is_empty());
+
+        std::fs::write(&path, "boot\n[0050.00] GameEvent: Goal").unwrap();
+        assert!(state.read_new_lines(&path).is_empty());
+
+        std::fs::write(&path, "boot\n[0050.00] GameEvent: GoalScored\n").unwrap();
+        assert_eq!(
+            state.read_new_lines(&path),
+            vec!["[0050.00] GameEvent: GoalScored".to_string()]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn log_tail_skips_non_utf8_line_and_reads_following_events() {
+        let dir = std::env::temp_dir().join(format!(
+            "rewind_log_tail_utf8_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("utf8.log");
+        std::fs::write(&path, b"boot\n").unwrap();
+        let mut state = LogTailState::new();
+        assert!(state.read_new_lines(&path).is_empty());
+
+        let mut payload = b"boot\n".to_vec();
+        payload.extend_from_slice(b"chat \xff\xfe bad\n[0050.00] GameEvent: GoalScored\n");
+        std::fs::write(&path, &payload).unwrap();
+        let lines = state.read_new_lines(&path);
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[1], "[0050.00] GameEvent: GoalScored");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

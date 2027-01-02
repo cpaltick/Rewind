@@ -1,4 +1,5 @@
 use std::fs;
+use std::ops::{Deref, Range};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -21,17 +22,18 @@ use windows::Win32::Media::MediaFoundation::{
     MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MINIMUM_DISPLAY_APERTURE,
     MF_MT_MPEG2_PROFILE, MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE, MF_MT_TRANSFER_FUNCTION,
     MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_VIDEO_PRIMARIES, MF_MT_YUV_MATRIX, MF_PD_DURATION,
-    MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, MF_SOURCE_READER_ALL_STREAMS,
+    MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED,
+    MF_SOURCE_READERF_NATIVEMEDIATYPECHANGED, MF_SOURCE_READER_ALL_STREAMS,
     MF_SOURCE_READER_ANY_STREAM,
     MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, MF_SOURCE_READER_MEDIASOURCE,
     MF_TRANSCODE_CONTAINERTYPE, MF_VERSION,
 };
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
 
-use crate::config::{AppConfig, ContainerFormat, VideoCodec};
+use crate::config::{store_exports_dir, AppConfig, ContainerFormat, VideoCodec};
 use crate::library::sanitize_filename;
 use crate::remuxer::build_kept_intervals;
-use crate::win_ffi::to_wide_null;
+use crate::win_ffi::{is_packaged, to_wide_null};
 
 pub const DISCORD_LIMIT_BYTES: u64 = 20_000_000;
 
@@ -76,6 +78,13 @@ impl ExportPreset {
     /// long-standing 19.65 MB Discord target).
     pub fn planning_target_bytes(self) -> Option<u64> {
         self.target_bytes.map(|b| b.saturating_mul(9825) / 10_000)
+    }
+
+    fn playable_with(mut self, hevc_decoder: bool) -> Self {
+        if !hevc_decoder {
+            self.codec_preference = [VideoCodec::H264; 2];
+        }
+        self
     }
 
     fn prefer_hevc(self, video_bps: u32) -> bool {
@@ -332,6 +341,7 @@ pub fn preview_export_plan(
     duration_secs: f32,
     has_audio: bool,
 ) -> ExportPreview {
+    let preset = preset.playable_with(crate::capture::has_hevc_decoder());
     if !preset.requires_encode() {
         return ExportPreview {
             width: (src_w & !1).clamp(16, 16384),
@@ -381,13 +391,23 @@ pub fn preview_discord_export(
 /// Keep this path out of the clips tree: if `clips_folder` were an ancestor,
 /// the quota scan would count files it can never delete.
 pub fn exports_dir() -> PathBuf {
-    AppConfig::app_data_dir().join("exports")
+    exports_dir_for(is_packaged())
+}
+
+fn exports_dir_for(packaged: bool) -> PathBuf {
+    if packaged {
+        store_exports_dir()
+    } else {
+        AppConfig::app_data_dir().join("exports")
+    }
 }
 
 pub fn export_path(title: &str, clip_id: i64, preset: ExportPreset) -> PathBuf {
     let dir = exports_dir();
     let _ = fs::create_dir_all(&dir);
-    prune_old_exports(&dir, 8);
+    if !is_packaged() {
+        prune_old_exports(&dir, 8);
+    }
     let safe = sanitize_filename(title);
     let stem = if safe.is_empty() {
         format!("clip_{clip_id}")
@@ -405,6 +425,59 @@ pub fn export_path(title: &str, clip_id: i64, preset: ExportPreset) -> PathBuf {
         ExportPresetKind::OriginalQuality => "original".to_owned(),
     };
     dir.join(format!("{stem}_{suffix}.mp4"))
+}
+
+pub fn export_work_path(out_path: &Path) -> PathBuf {
+    if is_packaged() {
+        unique_work_path(out_path)
+    } else {
+        out_path.to_path_buf()
+    }
+}
+
+fn unique_work_path(out_path: &Path) -> PathBuf {
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    out_path.with_extension(format!("{}-{seq}.part.mp4", std::process::id()))
+}
+
+pub fn finish_export(work_path: &Path, out_path: &Path) -> Result<PathBuf, String> {
+    if work_path == out_path {
+        return Ok(out_path.to_path_buf());
+    }
+    move_without_replacing(work_path, out_path).map_err(|e| {
+        let _ = fs::remove_file(work_path);
+        format!("finalize export file: {e}")
+    })
+}
+
+fn move_without_replacing(from: &Path, wanted: &Path) -> windows::core::Result<PathBuf> {
+    use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS};
+    use windows::Win32::Storage::FileSystem::{MoveFileExW, MOVE_FILE_FLAGS};
+    let stem = wanted.file_stem().unwrap_or_default().to_string_lossy();
+    let source = to_wide_null(&from.to_string_lossy());
+    let mut copy = 1_u32;
+    loop {
+        let target = if copy == 1 {
+            wanted.to_path_buf()
+        } else {
+            wanted.with_file_name(format!("{stem} ({copy}).mp4"))
+        };
+        let target_wide = to_wide_null(&target.to_string_lossy());
+        let moved = unsafe {
+            MoveFileExW(PCWSTR(source.as_ptr()), PCWSTR(target_wide.as_ptr()), MOVE_FILE_FLAGS(0))
+        };
+        match moved {
+            Ok(()) => return Ok(target),
+            Err(e)
+                if e.code() == ERROR_ALREADY_EXISTS.to_hresult()
+                    || e.code() == ERROR_FILE_EXISTS.to_hresult() =>
+            {
+                copy += 1;
+            }
+            Err(e) => return Err(e),
+        }
+    }
 }
 
 pub fn discord_export_path(title: &str, clip_id: i64) -> PathBuf {
@@ -518,6 +591,7 @@ fn encode_for_preset_inner(
     cancel: &AtomicBool,
     edits: ExportEdits<'_>,
 ) -> Result<(PathBuf, u64), String> {
+    let preset = preset.playable_with(crate::capture::has_hevc_decoder());
     if !src_path.exists() {
         return Err("Source clip file does not exist".to_owned());
     }
@@ -803,13 +877,20 @@ fn keep_intervals_pcm(pcm: Vec<u8>, kept: &[(f32, f32)]) -> Vec<u8> {
     out
 }
 
-fn mute_pcm_ranges(pcm: &mut [u8], track: usize, start_secs: f32, mutes: &[(usize, f32, f32)]) {
+fn muted_bytes(track: usize, start_secs: f32, mutes: &[(usize, f32, f32)]) -> Vec<Range<usize>> {
     let origin = pcm_byte_at(start_secs);
-    for &(_, a, b) in mutes.iter().filter(|m| m.0 == track) {
-        let from = pcm_byte_at(a.min(b)).saturating_sub(origin).min(pcm.len());
-        let to = pcm_byte_at(a.max(b)).saturating_sub(origin).min(pcm.len());
-        pcm[from..to].fill(0);
-    }
+    let at = |secs: f32| pcm_byte_at(secs).saturating_sub(origin);
+    mutes
+        .iter()
+        .filter(|m| m.0 == track)
+        .map(|&(_, a, b)| at(a.min(b))..at(a.max(b)))
+        .collect()
+}
+
+struct ExportTrack<P> {
+    pcm: P,
+    gain: f32,
+    muted: Vec<Range<usize>>,
 }
 
 fn secs_to_100ns(secs: f32) -> i64 {
@@ -824,12 +905,12 @@ fn decode_mixed_audio(
     kept: &[(f32, f32)],
     cancel: &AtomicBool,
     edits: ExportEdits<'_>,
-) -> Vec<u8> {
+) -> Result<Vec<u8>, String> {
     let (Some(&(start_secs, _)), Some(&(_, end_secs))) = (kept.first(), kept.last()) else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
     if indices.is_empty() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     let track_names = crate::remuxer::probe_mp4_audio_track_names(src_path);
     let has_master = indices.len() >= 2
@@ -860,9 +941,10 @@ fn decode_mixed_audio(
             if com_ok {
                 CoUninitialize();
             }
-            return Vec::new();
+            return Ok(Vec::new());
         }
-        let mut tracks: Vec<(Vec<u8>, f32)> = Vec::with_capacity(selected.len());
+        let mut tracks = Vec::with_capacity(selected.len());
+        let mut complete = true;
         for (stem_idx, idx) in selected {
             if cancel.load(Ordering::Acquire) {
                 break;
@@ -877,35 +959,45 @@ fn decode_mixed_audio(
             if gain <= 0.001 {
                 continue;
             }
-            if let Some(mut pcm) = crate::player::decode_single_audio_stream_window(
+            let Some(pcm) = crate::player::decode_single_audio_stream_window(
                 src_path,
                 idx,
                 start_secs,
                 end_secs,
                 true,
                 cancel,
-            ) {
-                if !pcm.is_empty() {
-                    mute_pcm_ranges(&mut pcm, stem_idx, start_secs, edits.audio_mute_ranges);
-                    tracks.push((pcm, gain));
-                }
+            ) else {
+                complete = cancel.load(Ordering::Acquire);
+                break;
+            };
+            complete &= pcm.complete;
+            if !pcm.is_empty() {
+                let muted = muted_bytes(stem_idx, start_secs, edits.audio_mute_ranges);
+                tracks.push(ExportTrack { pcm, gain, muted });
             }
         }
         let _ = MFShutdown();
         if com_ok {
             CoUninitialize();
         }
+        if !complete {
+            return Err("Could not read all the sound of this clip".to_owned());
+        }
         let mixed = mix_segment_weighted(&tracks, 0.0, (end_secs - start_secs).max(0.05));
         let mixed = keep_intervals_pcm(mixed, kept);
-        if crate::stretch::clip_speed(edits.speed) == 1.0 {
+        Ok(if crate::stretch::clip_speed(edits.speed) == 1.0 {
             mixed
         } else {
             crate::stretch::stretch_pcm(&mixed, edits.speed)
-        }
+        })
     }
 }
 
-fn mix_segment_weighted(tracks: &[(Vec<u8>, f32)], start_secs: f32, end_secs: f32) -> Vec<u8> {
+fn mix_segment_weighted<P: Deref<Target = [u8]>>(
+    tracks: &[ExportTrack<P>],
+    start_secs: f32,
+    end_secs: f32,
+) -> Vec<u8> {
     if tracks.is_empty() {
         return Vec::new();
     }
@@ -922,7 +1014,7 @@ fn mix_segment_weighted(tracks: &[(Vec<u8>, f32)], start_secs: f32, end_secs: f3
         let n = (frames - done).min(48_000);
         let acc = &mut acc_buf[..n * 2];
         acc.fill(0);
-        for (tr, tr_gain) in tracks {
+        for ExportTrack { pcm: tr, gain: tr_gain, muted } in tracks {
             let base = start_byte + done * 4;
             if base >= tr.len() {
                 continue;
@@ -930,6 +1022,9 @@ fn mix_segment_weighted(tracks: &[(Vec<u8>, f32)], start_secs: f32, end_secs: f3
             let m = ((tr.len() - base) / 4).min(n);
             for i in 0..m {
                 let o = base + i * 4;
+                if muted.iter().any(|m| m.contains(&o)) {
+                    continue;
+                }
                 acc[i * 2] += (i16::from_le_bytes([tr[o], tr[o + 1]]) as f32 * *tr_gain) as i32;
                 acc[i * 2 + 1] += (i16::from_le_bytes([tr[o + 2], tr[o + 3]]) as f32 * *tr_gain) as i32;
             }
@@ -1192,7 +1287,7 @@ fn transcode_pass(
                 .max(src_coded_w);
 
             let mixed_audio = if want_audio {
-                decode_mixed_audio(src_path, &aud_indices, kept, cancel, edits)
+                decode_mixed_audio(src_path, &aud_indices, kept, cancel, edits)?
             } else {
                 Vec::new()
             };
@@ -1401,7 +1496,10 @@ fn transcode_pass(
                     )
                     .map_err(|e| format!("ReadSample: {e}"))?;
 
-                if (flags & 0x10) != 0 && actual_stream == vid_idx {
+                let fmt_changed = (MF_SOURCE_READERF_NATIVEMEDIATYPECHANGED.0
+                    | MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0)
+                    as u32;
+                if (flags & fmt_changed) != 0 && actual_stream == vid_idx {
                     if let Ok(mt) = reader.GetCurrentMediaType(vid_idx) {
                         if let Ok(sub) = mt.GetGUID(&MF_MT_SUBTYPE) {
                             active_subtype = sub;
@@ -1446,7 +1544,7 @@ fn transcode_pass(
                 };
                 let rel_ts = (rel_ts as f64 / speed) as i64;
 
-                if actual_stream == vid_idx && !vid_done {
+                if actual_stream == vid_idx && !vid_done && !crate::player::is_hidden_frame(&sample) {
                     if rel_ts + (frame_dur_100ns / 4) < next_vid_pts {
                         continue;
                     }
@@ -1914,6 +2012,44 @@ mod tests {
     use super::*;
 
     #[test]
+    fn store_exports_go_to_videos_but_not_into_the_clips_folder() {
+        let store = exports_dir_for(true);
+        let clips = crate::config::default_clips_folder();
+        assert_eq!(store.parent(), clips.parent());
+        assert!(!store.starts_with(&clips) && !clips.starts_with(&store));
+        assert_eq!(exports_dir_for(false), AppConfig::app_data_dir().join("exports"));
+    }
+
+    #[test]
+    fn store_exports_with_the_same_name_never_replace_each_other() {
+        let dir = std::env::temp_dir().join(format!("rewind_export_names_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let wanted = dir.join("Ace v1.2_discord.mp4");
+        fs::write(&wanted, "the user's own file").unwrap();
+        let saved: Vec<PathBuf> = std::thread::scope(|scope| {
+            let threads: Vec<_> = (0..8)
+                .map(|i| {
+                    let wanted = &wanted;
+                    scope.spawn(move || {
+                        let work = unique_work_path(wanted);
+                        fs::write(&work, format!("export {i}")).unwrap();
+                        finish_export(&work, wanted).unwrap()
+                    })
+                })
+                .collect();
+            threads.into_iter().map(|t| t.join().unwrap()).collect()
+        });
+        assert_eq!(fs::read(&wanted).unwrap(), b"the user's own file");
+        for (i, path) in saved.iter().enumerate() {
+            assert_eq!(fs::read(path).unwrap(), format!("export {i}").as_bytes());
+        }
+        assert!(saved.contains(&dir.join("Ace v1.2_discord (2).mp4")));
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 9);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn export_30s_clip_under_20mb() {
         let src = PathBuf::from(r"C:\Users\Administrator\Videos\Rewind\Fortnite\Replay 2026-11-17 15-14-51.mp4");
         if !src.is_file() {
@@ -1940,51 +2076,83 @@ mod tests {
     }
 
     #[test]
+    fn an_export_stops_when_a_track_cannot_be_opened() {
+        let src = std::env::temp_dir().join(format!("rewind_no_sound_{}.mp4", std::process::id()));
+        fs::write(&src, b"not a video").unwrap();
+        let mixed = |cancelled| {
+            decode_mixed_audio(
+                &src,
+                &[1],
+                &[(0.0, 2.0)],
+                &AtomicBool::new(cancelled),
+                ExportEdits::default(),
+            )
+        };
+        let (unreadable, cancelled) = (mixed(false), mixed(true));
+        let _ = fs::remove_file(&src);
+        assert!(unreadable.is_err());
+        assert!(cancelled.is_ok());
+    }
+
+    #[test]
     fn preview_60s_export_prefers_hevc_at_1080p60() {
-        let plan = preview_discord_export(1920, 1080, 60, 60.0, true);
+        let plan = compute_encode_plan(1920, 1080, 60, 60.0, true, discord_preset());
         assert!(plan.prefer_hevc, "60s clips should prefer HEVC");
-        assert_eq!(plan.height, 1080);
-        assert_eq!(plan.fps, 60);
+        assert_eq!(plan.out_h, 1080);
+        assert_eq!(plan.target_fps, 60);
         assert!(plan.video_bps < DISCORD_HEVC_MAX_VIDEO_BPS);
     }
 
     #[test]
-    fn preview_longer_export_drops_resolution_instead_of_being_blocked() {
-        let plan_2m = preview_discord_export(1920, 1080, 60, 120.0, true);
-        assert_eq!(plan_2m.height, 720);
-        assert_eq!(plan_2m.fps, 60);
-        assert!(plan_2m.video_bps >= 900_000);
+    fn without_an_hevc_decoder_exports_are_planned_for_h264() {
+        for kind in ExportPresetKind::ALL {
+            let preset = preset_for_kind(kind, 20);
+            assert_eq!(preset.playable_with(true), preset);
+            let plan = compute_encode_plan(1920, 1080, 60, 60.0, true, preset.playable_with(false));
+            assert!(!plan.prefer_hevc, "{kind:?}");
+        }
+        let plan = compute_encode_plan(1920, 1080, 60, 60.0, true, discord_preset().playable_with(false));
+        assert_eq!((plan.out_h, plan.target_fps), (720, 60));
+    }
 
-        let plan_4m = preview_discord_export(1920, 1080, 60, 240.0, true);
-        assert_eq!(plan_4m.height, 720);
-        assert_eq!(plan_4m.fps, 30);
-        assert!(plan_4m.video_bps > 100_000);
+    #[test]
+    fn preview_longer_export_drops_resolution_instead_of_being_blocked() {
+        let plan = |secs, hevc| {
+            compute_encode_plan(1920, 1080, 60, secs, true, discord_preset().playable_with(hevc))
+        };
+        for (secs, hevc, fps, least_bps) in [
+            (120.0, true, 60, 900_000),
+            (120.0, false, 30, 900_000),
+            (240.0, true, 30, 100_000),
+            (240.0, false, 30, 100_000),
+        ] {
+            let plan = plan(secs, hevc);
+            assert_eq!((plan.out_h, plan.target_fps), (720, fps), "{secs} s, HEVC {hevc}");
+            assert_eq!(plan.prefer_hevc, hevc);
+            assert!(plan.video_bps >= least_bps, "{secs} s, HEVC {hevc}: {}", plan.video_bps);
+        }
+        for secs in [120.0, 240.0] {
+            let shown = preview_discord_export(1920, 1080, 60, secs, true);
+            let wanted = plan(secs, crate::capture::has_hevc_decoder());
+            assert_eq!(
+                (shown.height, shown.fps, shown.prefer_hevc, shown.video_bps),
+                (wanted.out_h, wanted.target_fps, wanted.prefer_hevc, wanted.video_bps)
+            );
+        }
     }
 
     #[test]
     fn custom_cap_trades_bitrate_for_size() {
-        let p10 = preview_export_plan(
-            preset_for_kind(ExportPresetKind::CustomSizeCap, 10),
-            1920,
-            1080,
-            60,
-            60.0,
-            true,
-        );
-        let p20 = preview_discord_export(1920, 1080, 60, 60.0, true);
-        let p50 = preview_export_plan(
-            preset_for_kind(ExportPresetKind::CustomSizeCap, 50),
-            1920,
-            1080,
-            60,
-            60.0,
-            true,
-        );
+        let plan = |mb| {
+            let preset = preset_for_kind(ExportPresetKind::CustomSizeCap, mb);
+            compute_encode_plan(1920, 1080, 60, 60.0, true, preset)
+        };
+        let (p10, p20, p50) = (plan(10), plan(20), plan(50));
         assert!(p10.video_bps < p20.video_bps, "10 MB must plan below 20 MB");
         assert!(p20.video_bps < p50.video_bps, "50 MB must plan above 20 MB");
-        assert_eq!(p20.height, 1080);
-        assert_eq!(p50.height, 1080);
-        assert_eq!(p10.fps, 60);
+        assert_eq!(p20.out_h, 1080);
+        assert_eq!(p50.out_h, 1080);
+        assert_eq!(p10.target_fps, 60);
     }
 
     #[test]
@@ -2023,7 +2191,8 @@ mod tests {
             if !preset.requires_encode() {
                 continue;
             }
-            let plan = compute_encode_plan(1920, 1080, 60, 45.0, true, preset);
+            let here = preset.playable_with(crate::capture::has_hevc_decoder());
+            let plan = compute_encode_plan(1920, 1080, 60, 45.0, true, here);
             let preview = preview_export_plan(preset, 1920, 1080, 60, 45.0, true);
             assert_eq!(preview.width, plan.out_w, "{kind:?}");
             assert_eq!(preview.height, plan.out_h, "{kind:?}");
@@ -2084,8 +2253,9 @@ mod tests {
 
     #[test]
     fn muted_parts_are_silent_in_an_export() {
-        let mut pcm = vec![7_u8; 48_000 * 4 * 4];
-        mute_pcm_ranges(&mut pcm, 1, 2.0, &[(1, 3.0, 4.0), (0, 2.0, 6.0)]);
+        let pcm = vec![7_u8; 48_000 * 4 * 4];
+        let muted = muted_bytes(1, 2.0, &[(1, 3.0, 4.0), (0, 2.0, 6.0)]);
+        let pcm = mix_segment_weighted(&[ExportTrack { pcm, gain: 1.0, muted }], 0.0, 4.0);
         let sec = 48_000 * 4;
         assert!(pcm[..sec].iter().all(|&b| b == 7));
         assert!(pcm[sec..2 * sec].iter().all(|&b| b == 0));
@@ -2139,5 +2309,176 @@ mod tests {
         assert_eq!(MAX_ENCODE_DURATION_SECS, 600.0);
         assert!(preset_for_kind(ExportPresetKind::Discord, 10).requires_encode());
         assert!(!preset_for_kind(ExportPresetKind::OriginalQuality, 10).requires_encode());
+    }
+
+    #[test]
+    fn non_16_aligned_h264_transcode_preserves_vertical_bars() {
+        use windows::Win32::Media::MediaFoundation::{
+            MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED, MF_SOURCE_READERF_NATIVEMEDIATYPECHANGED,
+            MF_SOURCE_READER_FIRST_VIDEO_STREAM,
+        };
+        let base = std::env::temp_dir().join(format!("rewind_stride_t_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let src = base.join("src_1366x768.mp4");
+        let dst = base.join("dst_1366x768.mp4");
+        let (w, h) = (1366_u32, 768_u32);
+        let ok = unsafe {
+            let com_ok = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
+            let mf_ok = MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET).is_ok();
+            let mut attrs: Option<IMFAttributes> = None;
+            let _ = MFCreateAttributes(&mut attrs, 1);
+            let attrs = attrs.unwrap();
+            let _ = attrs.SetGUID(&MF_TRANSCODE_CONTAINERTYPE, &MFTranscodeContainerType_MPEG4);
+            let wide = to_wide_null(&src.to_string_lossy());
+            let res = MFCreateSinkWriterFromURL(PCWSTR(wide.as_ptr()), None, &attrs).map(|writer| {
+                let out_mt = MFCreateMediaType().unwrap();
+                let _ = out_mt.SetGUID(&MF_MT_MAJOR_TYPE, &MF_MEDIATYPE_VIDEO);
+                let _ = out_mt.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_H264);
+                let _ = out_mt.SetUINT32(&MF_MT_AVG_BITRATE, 4_000_000);
+                let _ = out_mt.SetUINT32(&MF_MT_INTERLACE_MODE, 2);
+                let _ = out_mt.SetUINT64(&MF_MT_FRAME_SIZE, pack_u32_pair(w, h));
+                let _ = out_mt.SetUINT64(&MF_MT_FRAME_RATE, pack_u32_pair(30, 1));
+                let _ = out_mt.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack_u32_pair(1, 1));
+                let stream = writer.AddStream(&out_mt).unwrap();
+                let in_mt = MFCreateMediaType().unwrap();
+                let _ = in_mt.SetGUID(&MF_MT_MAJOR_TYPE, &MF_MEDIATYPE_VIDEO);
+                let _ = in_mt.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_NV12);
+                let _ = in_mt.SetUINT32(&MF_MT_INTERLACE_MODE, 2);
+                let _ = in_mt.SetUINT64(&MF_MT_FRAME_SIZE, pack_u32_pair(w, h));
+                let _ = in_mt.SetUINT64(&MF_MT_FRAME_RATE, pack_u32_pair(30, 1));
+                let _ = in_mt.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack_u32_pair(1, 1));
+                let _ = in_mt.SetUINT32(&MF_MT_DEFAULT_STRIDE, w);
+                writer.SetInputMediaType(stream, &in_mt, None).unwrap();
+                writer.BeginWriting().unwrap();
+                let nbytes = (w as usize) * (h as usize) * 3 / 2;
+                let mut nv12 = vec![128_u8; nbytes];
+                for y in 0..h as usize {
+                    for x in 0..w as usize {
+                        nv12[y * w as usize + x] = if (x * 4 / w as usize).is_multiple_of(2) { 220 } else { 30 };
+                    }
+                }
+                let dur = 10_000_000_i64 / 30;
+                for i in 0..8_i64 {
+                    let buf = MFCreateMemoryBuffer(nbytes as u32).unwrap();
+                    let mut p = std::ptr::null_mut();
+                    buf.Lock(&mut p, None, None).unwrap();
+                    std::ptr::copy_nonoverlapping(nv12.as_ptr(), p, nbytes);
+                    let _ = buf.Unlock();
+                    let _ = buf.SetCurrentLength(nbytes as u32);
+                    let sample = MFCreateSample().unwrap();
+                    let _ = sample.AddBuffer(&buf);
+                    let _ = sample.SetSampleTime(i * dur);
+                    let _ = sample.SetSampleDuration(dur);
+                    writer.WriteSample(stream, &sample).unwrap();
+                }
+                writer.Finalize().is_ok()
+            });
+            if mf_ok {
+                let _ = MFShutdown();
+            }
+            if com_ok {
+                CoUninitialize();
+            }
+            res.unwrap_or(false)
+        };
+        assert!(ok, "failed to create 1366x768 source");
+
+        let progress = Arc::new(AtomicU32::new(0));
+        let cancel = AtomicBool::new(false);
+        let preset = preset_for_kind(ExportPresetKind::H264Compatibility, 20);
+        let (out_path, _) = encode_for_preset_with_mix(
+            &src,
+            &dst,
+            preset,
+            None,
+            0.3,
+            &progress,
+            &cancel,
+            ExportEdits::default(),
+        )
+        .expect("transcode 1366x768");
+
+        let delta = unsafe {
+            let com_ok = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
+            let mf_ok = MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET).is_ok();
+            let wide = to_wide_null(&out_path.to_string_lossy());
+            let reader = MFCreateSourceReaderFromURL(PCWSTR(wide.as_ptr()), None).unwrap();
+            let stream = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
+            let _ = reader.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false);
+            reader.SetStreamSelection(stream, true).unwrap();
+            let mt = MFCreateMediaType().unwrap();
+            let _ = mt.SetGUID(&MF_MT_MAJOR_TYPE, &MF_MEDIATYPE_VIDEO);
+            let _ = mt.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_NV12);
+            reader.SetCurrentMediaType(stream, None, &mt).unwrap();
+            let mut cur = reader.GetCurrentMediaType(stream).unwrap();
+            let mut flags = 0_u32;
+            let mut sample = None;
+            reader.ReadSample(stream, 0, None, Some(&mut flags), None, Some(&mut sample)).unwrap();
+            let chg = (MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0
+                | MF_SOURCE_READERF_NATIVEMEDIATYPECHANGED.0) as u32;
+            if (flags & chg) != 0 {
+                cur = reader.GetCurrentMediaType(stream).unwrap();
+            }
+            let (cw, ch) = unpack_u32_pair(cur.GetUINT64(&MF_MT_FRAME_SIZE).unwrap());
+            let stride = (cur.GetUINT32(&MF_MT_DEFAULT_STRIDE).unwrap_or(cw) as i32)
+                .unsigned_abs()
+                .max(cw) as usize;
+            let (vw, vh, cx, cy) = read_display_aperture(&cur).unwrap_or((cw, ch, 0, 0));
+            let s = sample.unwrap();
+            let buf = s.ConvertToContiguousBuffer().unwrap();
+            let (mut ptr, mut len) = (std::ptr::null_mut(), 0_u32);
+            buf.Lock(&mut ptr, None, Some(&mut len)).unwrap();
+            let raw = std::slice::from_raw_parts(ptr, len as usize);
+            let mut sum = 0_u64;
+            let mut rows = 0_u64;
+            for y in (vh as usize / 8)..(vh as usize * 7 / 8) {
+                let mut d = 0_u64;
+                for x in 0..vw as usize {
+                    let a = raw[(y + cy as usize) * stride + x + cx as usize];
+                    let b = raw[(y + 1 + cy as usize) * stride + x + cx as usize];
+                    d += a.abs_diff(b) as u64;
+                }
+                sum += d / vw.max(1) as u64;
+                rows += 1;
+            }
+            let _ = buf.Unlock();
+            drop(reader);
+            if mf_ok {
+                let _ = MFShutdown();
+            }
+            if com_ok {
+                CoUninitialize();
+            }
+            sum as f64 / rows.max(1) as f64
+        };
+        let _ = fs::remove_dir_all(&base);
+        assert!(delta < 2.0, "transcoded 1366x768 frame is sheared: delta={delta:.2}");
+    }
+
+    #[test]
+    fn an_export_mixes_custom_tracks_with_their_own_volume() {
+        use crate::remuxer::tests::{all_stems_clip, assert_levels};
+        let src = std::env::temp_dir().join(format!("rewind_custom_export_{}.mp4", std::process::id()));
+        let _ = fs::remove_file(&src);
+        all_stems_clip(&src, crate::config::ContainerFormat::Mp4, true);
+        let indices = unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET).unwrap();
+            let reader = MFCreateSourceReaderFromURL(PCWSTR(to_wide_null(&src.to_string_lossy()).as_ptr()), None).unwrap();
+            find_stream_indices(&reader).1
+        };
+        assert_eq!(indices.len(), 9);
+        let mixed = |track_volumes: &[(usize, f32)]| {
+            let edits = ExportEdits { track_volumes, ..Default::default() };
+            decode_mixed_audio(&src, &indices, &[(0.0, 4.0)], &AtomicBool::new(false), edits).unwrap()
+        };
+        assert_levels(&mixed(&[]), 48_000, [1.0; 8], "untouched");
+        let volumes = [(0, 0.0), (5, 0.5), (7, 1.5)];
+        assert_levels(&mixed(&volumes), 48_000, [0.0, 1.0, 1.0, 1.0, 1.0, 0.5, 1.0, 1.5], "edited");
+        unsafe {
+            let _ = MFShutdown();
+        }
+        let _ = fs::remove_file(&src);
     }
 }

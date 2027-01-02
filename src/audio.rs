@@ -1,5 +1,6 @@
 use std::collections::VecDeque;
 use std::f32::consts::TAU;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::core::{implement, Interface, GUID, HRESULT, PCWSTR, PROPVARIANT};
@@ -11,7 +12,7 @@ use windows::Win32::Media::Audio::{
     ActivateAudioInterfaceAsync, AudioSessionStateActive, IActivateAudioInterfaceAsyncOperation,
     IActivateAudioInterfaceCompletionHandler, IActivateAudioInterfaceCompletionHandler_Impl,
     IAudioCaptureClient, IAudioClient, IAudioSessionControl2, IAudioSessionManager2, IMMDevice,
-    IMMDeviceEnumerator, MMDeviceEnumerator, PlaySoundW, AUDCLNT_BUFFERFLAGS_SILENT,
+    IMMDeviceEnumerator, MMDeviceEnumerator, EDataFlow, ERole, PlaySoundW, AUDCLNT_BUFFERFLAGS_SILENT,
     AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM, AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
     AUDCLNT_STREAMFLAGS_LOOPBACK, AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
     AUDIOCLIENT_ACTIVATION_PARAMS, AUDIOCLIENT_ACTIVATION_PARAMS_0,
@@ -29,8 +30,9 @@ use windows::Win32::System::Com::{
 };
 use windows::Win32::System::Threading::{CreateEventW, SetEvent, WaitForMultipleObjects, WaitForSingleObject};
 
-use crate::config::AppConfig;
+use crate::config::{AppConfig, CustomAudioTrack, MAX_CUSTOM_AUDIO_TRACKS};
 use crate::game_detector::build_process_tree_roots;
+use crate::push_to_talk::PUSH_TO_TALK;
 
 #[link(name = "winmm")]
 extern "system" {
@@ -101,7 +103,7 @@ pub fn enumerate_input_devices() -> Vec<String> {
     out
 }
 
-fn pcm_48k_format(channels: u16) -> WAVEFORMATEX {
+pub(crate) fn pcm_48k_format(channels: u16) -> WAVEFORMATEX {
     let ch = channels.max(1);
     let block_align = ch * 2;
     WAVEFORMATEX {
@@ -143,6 +145,7 @@ pub struct ActiveAudioSession {
     pub root_pid: u32,
     pub exe_name: String,
     pub active: bool,
+    pub ancestors: Vec<u32>,
 }
 
 pub fn enumerate_active_audio_sessions() -> Vec<ActiveAudioSession> {
@@ -200,11 +203,12 @@ pub fn enumerate_active_audio_sessions() -> Vec<ActiveAudioSession> {
         let resolved = build_process_tree_roots(&pids);
         let mut out = Vec::with_capacity(raw.len());
         for (pid, active) in raw {
-            if let Some((_, exe_name, root_pid)) = resolved.iter().find(|(p, _, _)| *p == pid) {
+            if let Some((_, exe_name, root_pid, ancestors)) = resolved.iter().find(|r| r.0 == pid) {
                 out.push(ActiveAudioSession {
                     root_pid: *root_pid,
                     exe_name: exe_name.clone(),
                     active,
+                    ancestors: ancestors.clone(),
                 });
             }
         }
@@ -466,6 +470,194 @@ struct StreamResampler {
     lp_state: [f32; 2],
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum MicMirrorMode {
+    #[default]
+    Stereo,
+    LeftToRight,
+    RightToLeft,
+}
+
+#[derive(Default)]
+struct MicChannelMirror {
+    mode: MicMirrorMode,
+    pending_mode: MicMirrorMode,
+    pending_streak: u8,
+    blend_l_to_r: f32,
+    blend_r_to_l: f32,
+}
+
+impl MicChannelMirror {
+    fn step_toward(cur: f32, target: f32, step: f32) -> f32 {
+        if cur < target {
+            (cur + step).min(target)
+        } else if cur > target {
+            (cur - step).max(target)
+        } else {
+            cur
+        }
+    }
+
+    fn note_candidate(&mut self, want: MicMirrorMode, threshold: u8) {
+        if self.pending_mode == want {
+            self.pending_streak = self.pending_streak.saturating_add(1);
+        } else {
+            self.pending_mode = want;
+            self.pending_streak = 1;
+        }
+        if self.pending_streak >= threshold {
+            self.mode = want;
+            self.pending_streak = 0;
+        }
+    }
+
+    fn update_mode(&mut self, peak_l: i32, peak_r: i32) {
+        const ACTIVE_PEAK: i32 = 320;
+        const ONE_SIDED_RATIO: i32 = 16;
+        const STEREO_RETURN_RATIO: i32 = 8;
+        const ENTER_STREAK: u8 = 3;
+        const EXIT_STREAK: u8 = 5;
+
+        if peak_l < ACTIVE_PEAK && peak_r < ACTIVE_PEAK {
+            self.pending_streak = 0;
+            return;
+        }
+
+        if peak_l >= ACTIVE_PEAK && peak_r.saturating_mul(ONE_SIDED_RATIO) <= peak_l {
+            if self.mode == MicMirrorMode::LeftToRight {
+                self.pending_streak = 0;
+            } else if peak_r == 0 && self.mode == MicMirrorMode::Stereo {
+                self.mode = MicMirrorMode::LeftToRight;
+                self.pending_streak = 0;
+            } else {
+                self.note_candidate(MicMirrorMode::LeftToRight, ENTER_STREAK);
+            }
+            return;
+        }
+
+        if peak_r >= ACTIVE_PEAK && peak_l.saturating_mul(ONE_SIDED_RATIO) <= peak_r {
+            if self.mode == MicMirrorMode::RightToLeft {
+                self.pending_streak = 0;
+            } else if peak_l == 0 && self.mode == MicMirrorMode::Stereo {
+                self.mode = MicMirrorMode::RightToLeft;
+                self.pending_streak = 0;
+            } else {
+                self.note_candidate(MicMirrorMode::RightToLeft, ENTER_STREAK);
+            }
+            return;
+        }
+
+        match self.mode {
+            MicMirrorMode::Stereo => {
+                self.pending_streak = 0;
+            }
+            MicMirrorMode::LeftToRight => {
+                if peak_r >= ACTIVE_PEAK && peak_r.saturating_mul(STEREO_RETURN_RATIO) > peak_l {
+                    self.note_candidate(MicMirrorMode::Stereo, EXIT_STREAK);
+                } else {
+                    self.pending_streak = 0;
+                }
+            }
+            MicMirrorMode::RightToLeft => {
+                if peak_l >= ACTIVE_PEAK && peak_l.saturating_mul(STEREO_RETURN_RATIO) > peak_r {
+                    self.note_candidate(MicMirrorMode::Stereo, EXIT_STREAK);
+                } else {
+                    self.pending_streak = 0;
+                }
+            }
+        }
+    }
+
+    fn process(&mut self, out: &mut [u8]) {
+        const WINDOW_BYTES: usize = 480 * 4;
+        const RAMP_STEP: f32 = 1.0 / 1920.0;
+
+        for chunk in out.chunks_mut(WINDOW_BYTES) {
+            let mut peak_l = 0_i32;
+            let mut peak_r = 0_i32;
+            for stereo in chunk.as_chunks::<4>().0 {
+                peak_l = peak_l.max(i32::from(i16::from_le_bytes([stereo[0], stereo[1]])).abs());
+                peak_r = peak_r.max(i32::from(i16::from_le_bytes([stereo[2], stereo[3]])).abs());
+            }
+            self.update_mode(peak_l, peak_r);
+
+            let target_lr = if self.mode == MicMirrorMode::LeftToRight { 1.0 } else { 0.0 };
+            let target_rl = if self.mode == MicMirrorMode::RightToLeft { 1.0 } else { 0.0 };
+
+            if self.blend_l_to_r == 0.0
+                && target_lr == 0.0
+                && self.blend_r_to_l == 0.0
+                && target_rl == 0.0
+            {
+                continue;
+            }
+            if self.blend_l_to_r == 1.0 && target_lr == 1.0 && self.blend_r_to_l == 0.0 {
+                for stereo in chunk.as_chunks_mut::<4>().0 {
+                    stereo[2] = stereo[0];
+                    stereo[3] = stereo[1];
+                }
+                continue;
+            }
+            if self.blend_r_to_l == 1.0 && target_rl == 1.0 && self.blend_l_to_r == 0.0 {
+                for stereo in chunk.as_chunks_mut::<4>().0 {
+                    stereo[0] = stereo[2];
+                    stereo[1] = stereo[3];
+                }
+                continue;
+            }
+
+            for stereo in chunk.as_chunks_mut::<4>().0 {
+                self.blend_l_to_r = Self::step_toward(self.blend_l_to_r, target_lr, RAMP_STEP);
+                self.blend_r_to_l = Self::step_toward(self.blend_r_to_l, target_rl, RAMP_STEP);
+                let l = f32::from(i16::from_le_bytes([stereo[0], stereo[1]]));
+                let r = f32::from(i16::from_le_bytes([stereo[2], stereo[3]]));
+                let out_l = (l * (1.0 - self.blend_r_to_l) + r * self.blend_r_to_l)
+                    .round()
+                    .clamp(-32768.0, 32767.0) as i16;
+                let out_r = (r * (1.0 - self.blend_l_to_r) + l * self.blend_l_to_r)
+                    .round()
+                    .clamp(-32768.0, 32767.0) as i16;
+                let lb = out_l.to_le_bytes();
+                let rb = out_r.to_le_bytes();
+                stereo[0] = lb[0];
+                stereo[1] = lb[1];
+                stereo[2] = rb[0];
+                stereo[3] = rb[1];
+            }
+        }
+    }
+}
+
+unsafe fn endpoint_id(dev: &IMMDevice) -> Option<String> {
+    let id = dev.GetId().ok()?;
+    if id.is_null() {
+        return None;
+    }
+    let text = id.to_string().ok();
+    CoTaskMemFree(Some(id.0.cast()));
+    text
+}
+
+fn default_endpoint_id(flow: EDataFlow, role: ERole) -> Option<String> {
+    unsafe {
+        let _com = ComInitGuard(CoInitializeEx(None, COINIT_MULTITHREADED).is_ok());
+        let enumerator: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
+        endpoint_id(&enumerator.GetDefaultAudioEndpoint(flow, role).ok()?)
+    }
+}
+
+fn default_switched(opened_with: Option<&str>, current: impl FnOnce() -> Option<String>) -> bool {
+    opened_with.is_some_and(|old| current().is_some_and(|now| now != old))
+}
+
+fn sound_state(frames: u64, peak: i32) -> &'static str {
+    match (frames, peak) {
+        (0, _) => "no packets",
+        (_, 0) => "silent",
+        _ => "sound",
+    }
+}
+
 pub struct WasapiTrackStream {
     audio_client: std::mem::ManuallyDrop<IAudioClient>,
     capture_client: std::mem::ManuallyDrop<IAudioCaptureClient>,
@@ -478,10 +670,14 @@ pub struct WasapiTrackStream {
     scratch_pcm: Vec<u8>,
     pending_pcm: Vec<u8>,
     resampler: StreamResampler,
+    mic_agc: MicAgc,
+    mic_mirror: MicChannelMirror,
     diag_frames_total: u64,
     diag_frames_silent: u64,
     diag_peak_pcm: i32,
     diag_last_log: std::time::Instant,
+    diag_state: &'static str,
+    default_at_open: Option<String>,
 }
 
 impl WasapiTrackStream {
@@ -614,28 +810,20 @@ impl WasapiTrackStream {
                 scratch_pcm: Vec::with_capacity(65_536),
                 pending_pcm: Vec::with_capacity(65_536),
                 resampler: StreamResampler::default(),
+                mic_agc: MicAgc::default(),
+                mic_mirror: MicChannelMirror::default(),
                 diag_frames_total: 0,
                 diag_frames_silent: 0,
                 diag_peak_pcm: 0,
                 diag_last_log: std::time::Instant::now(),
+                diag_state: "",
+                default_at_open: None,
             })
         }
     }
 
     unsafe fn try_init_loopback_device(dev: &IMMDevice, role_label: &str) -> Option<Self> {
-        let dev_id = dev
-            .GetId()
-            .ok()
-            .map(|pw| {
-                let mut len = 0;
-                while *pw.0.add(len) != 0 {
-                    len += 1;
-                }
-                let s = String::from_utf16_lossy(std::slice::from_raw_parts(pw.0, len));
-                CoTaskMemFree(Some(pw.0.cast()));
-                s
-            })
-            .unwrap_or_else(|| "<unknown>".to_owned());
+        let dev_id = endpoint_id(dev).unwrap_or_else(|| "<unknown>".to_owned());
 
         if let Ok(client) = dev.Activate::<IAudioClient>(CLSCTX_ALL, None) {
             if let Ok(mix_fmt) = client.GetMixFormat() {
@@ -668,10 +856,14 @@ impl WasapiTrackStream {
                                     scratch_pcm: Vec::with_capacity(65_536),
                                     pending_pcm: Vec::with_capacity(65_536),
                 resampler: StreamResampler::default(),
+                                    mic_agc: MicAgc::default(),
+                                    mic_mirror: MicChannelMirror::default(),
                                     diag_frames_total: 0,
                                     diag_frames_silent: 0,
                                     diag_peak_pcm: 0,
                                     diag_last_log: std::time::Instant::now(),
+                                    diag_state: "",
+                                    default_at_open: None,
                                 });
                             }
                         }
@@ -705,10 +897,14 @@ impl WasapiTrackStream {
             scratch_pcm: Vec::with_capacity(65_536),
             pending_pcm: Vec::with_capacity(65_536),
             resampler: StreamResampler::default(),
+            mic_agc: MicAgc::default(),
+            mic_mirror: MicChannelMirror::default(),
             diag_frames_total: 0,
             diag_frames_silent: 0,
             diag_peak_pcm: 0,
             diag_last_log: std::time::Instant::now(),
+            diag_state: "",
+            default_at_open: None,
         })
     }
 
@@ -735,6 +931,7 @@ impl WasapiTrackStream {
                     log_audio_diag(&format!("open_loopback hint \"{trimmed}\" failed waveOut resolution"));
                 }
             }
+            let default_id = default_endpoint_id(eRender, eConsole).unwrap_or_default();
             for (role, label) in [
                 (eConsole, "eConsole"),
                 (eMultimedia, "eMultimedia"),
@@ -742,6 +939,7 @@ impl WasapiTrackStream {
             ] {
                 if let Ok(dev) = enumerator.GetDefaultAudioEndpoint(eRender, role) {
                     if let Some(mut stream) = Self::try_init_loopback_device(&dev, label) {
+                        stream.default_at_open = Some(default_id);
                         stream.com_initialized = com_guard.0;
                         com_guard.0 = false;
                         return Some(stream);
@@ -764,6 +962,8 @@ impl WasapiTrackStream {
             } else {
                 None
             };
+            let default_id = default_endpoint_id(eCapture, eMultimedia).unwrap_or_default();
+            let mut uses_default = dev.is_none();
             let dev = dev
                 .or_else(|| enumerator.GetDefaultAudioEndpoint(eCapture, eMultimedia).ok())
                 .or_else(|| enumerator.GetDefaultAudioEndpoint(eCapture, eCommunications).ok())
@@ -778,6 +978,7 @@ impl WasapiTrackStream {
                     .and_then(|id| enumerator.GetDevice(PCWSTR(id.as_ptr())).ok())?;
                 let c = fallback.Activate(CLSCTX_ALL, None).ok()?;
                 active_dev = fallback;
+                uses_default = true;
                 Some(c)
             })?;
 
@@ -838,15 +1039,27 @@ impl WasapiTrackStream {
                 scratch_pcm: Vec::with_capacity(65_536),
                 pending_pcm: Vec::with_capacity(65_536),
                 resampler: StreamResampler::default(),
+                mic_agc: MicAgc::default(),
+                mic_mirror: MicChannelMirror::default(),
                 diag_frames_total: 0,
                 diag_frames_silent: 0,
                 diag_peak_pcm: 0,
                 diag_last_log: std::time::Instant::now(),
+                diag_state: "",
+                default_at_open: uses_default.then_some(default_id),
             })
         }
     }
 
-    pub fn drain_packets(&mut self, volume_pct: u32, muted: bool) -> Vec<EncodedPacket> {
+    pub fn drain_packets(
+        &mut self,
+        volume_pct: u32,
+        muted: bool,
+        agc_level: Option<u32>,
+    ) -> Vec<EncodedPacket> {
+        if self.device_lost {
+            self.mic_agc.reset();
+        }
         unsafe {
             match self.capture_client.GetNextPacketSize() {
                 Ok(0) => {
@@ -897,7 +1110,7 @@ impl WasapiTrackStream {
 
                 let frames = num_frames as usize;
                 let silent = (flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32) != 0 || data_ptr.is_null();
-                let (pcm, out_frames) = if frames == 0 {
+                let (mut pcm, out_frames) = if frames == 0 {
                     (Vec::new(), 0)
                 } else if silent {
                     let out_f = if fmt.sample_rate == 48_000 {
@@ -923,20 +1136,16 @@ impl WasapiTrackStream {
                     } else {
                         let src_bytes = std::slice::from_raw_parts(data_ptr, frames * 4);
                         let mut out = Vec::with_capacity(frames * 4);
-                        let mut peak_l = 0_i32;
-                        let mut peak_r = 0_i32;
                         for frame in src_bytes.as_chunks::<4>().0 {
                             let l_raw = i16::from_le_bytes([frame[0], frame[1]]);
                             let r_raw = i16::from_le_bytes([frame[2], frame[3]]);
                             let l = ((l_raw as f32) * gain).clamp(-32768.0, 32767.0) as i16;
                             let r = ((r_raw as f32) * gain).clamp(-32768.0, 32767.0) as i16;
-                            peak_l = peak_l.max((l as i32).abs());
-                            peak_r = peak_r.max((r as i32).abs());
                             out.extend_from_slice(&l.to_le_bytes());
                             out.extend_from_slice(&r.to_le_bytes());
                         }
                         if self.track == PacketTrack::MicAudio {
-                            mirror_silent_mic_channel(&mut out, peak_l, peak_r);
+                            self.mic_mirror.process(&mut out);
                         }
                         out
                     };
@@ -949,21 +1158,18 @@ impl WasapiTrackStream {
                     let src_bytes =
                         std::slice::from_raw_parts(data_ptr, frames * 4 * ch);
                     let mut out = convert_48k_float_stereo_i16(src_bytes, ch, gain);
-                    if self.track == PacketTrack::MicAudio {
-                        let mut peak_l = 0_i32;
-                        let mut peak_r = 0_i32;
-                        for stereo in out.as_chunks::<4>().0 {
-                            peak_l = peak_l.max((i16::from_le_bytes([stereo[0], stereo[1]]) as i32).abs());
-                            peak_r = peak_r.max((i16::from_le_bytes([stereo[2], stereo[3]]) as i32).abs());
-                        }
-                        mirror_silent_mic_channel(&mut out, peak_l, peak_r);
+                    if self.track == PacketTrack::MicAudio && ch == 2 {
+                        self.mic_mirror.process(&mut out);
                     }
                     (out, frames)
                 } else {
                     let bytes_per_sample = (fmt.bits_per_sample as usize / 8).max(1);
                     let frame_bytes = ch * bytes_per_sample;
                     let src_bytes = std::slice::from_raw_parts(data_ptr, frames * frame_bytes);
-                    let out = convert_raw_to_48k_stereo_i16(src_bytes, fmt, gain, &mut self.resampler);
+                    let mut out = convert_raw_to_48k_stereo_i16(src_bytes, fmt, gain, &mut self.resampler);
+                    if self.track == PacketTrack::MicAudio && ch >= 2 {
+                        self.mic_mirror.process(&mut out);
+                    }
                     let out_f = out.len() / 4;
                     (out, out_f)
                 };
@@ -978,6 +1184,11 @@ impl WasapiTrackStream {
                         for pair in pcm.as_chunks::<2>().0 {
                             let s = i16::from_le_bytes([pair[0], pair[1]]) as i32;
                             self.diag_peak_pcm = self.diag_peak_pcm.max(s.abs());
+                        }
+                    }
+                    if let Some(level) = agc_level {
+                        if self.track == PacketTrack::MicAudio {
+                            self.mic_agc.process_i16_stereo(&mut pcm, gain, level);
                         }
                     }
                     let dur_100ns = (((out_frames as i64) * 10_000_000 + 24_000) / 48_000).max(1);
@@ -1035,7 +1246,34 @@ impl WasapiTrackStream {
         packets
     }
 
-    pub fn drain_pcm_raw(&mut self, volume_pct: u32, muted: bool) -> &[u8] {
+    fn log_sound_state(&mut self) {
+        if self.diag_last_log.elapsed() < std::time::Duration::from_secs(30) {
+            return;
+        }
+        let state = sound_state(self.diag_frames_total, self.diag_peak_pcm);
+        if state != self.diag_state {
+            log_audio_diag(&format!(
+                "stream {:?}: {state} in the last 30 s, frames={} silent_flag={} peak_i16={}",
+                self.track, self.diag_frames_total, self.diag_frames_silent, self.diag_peak_pcm
+            ));
+            self.diag_state = state;
+        }
+        self.diag_frames_total = 0;
+        self.diag_frames_silent = 0;
+        self.diag_peak_pcm = 0;
+        self.diag_last_log = std::time::Instant::now();
+    }
+
+    pub fn drain_pcm_raw(
+        &mut self,
+        volume_pct: u32,
+        muted: bool,
+        agc_level: Option<u32>,
+    ) -> &[u8] {
+        if self.device_lost {
+            self.mic_agc.reset();
+        }
+        self.log_sound_state();
         self.scratch_pcm.clear();
         unsafe {
             match self.capture_client.GetNextPacketSize() {
@@ -1077,7 +1315,9 @@ impl WasapiTrackStream {
                 }
                 let frames = num_frames as usize;
                 let silent = (flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32) != 0 || data_ptr.is_null();
+                self.diag_frames_total += num_frames as u64;
                 if silent {
+                    self.diag_frames_silent += num_frames as u64;
                     let out_f = if fmt.sample_rate == 48_000 {
                         frames
                     } else {
@@ -1104,17 +1344,250 @@ impl WasapiTrackStream {
                 let _ = self.capture_client.ReleaseBuffer(num_frames);
             }
         }
-        if self.track == PacketTrack::MicAudio && self.scratch_pcm.len() > start_len {
-            let slice = &mut self.scratch_pcm[start_len..];
-            let mut peak_l = 0_i32;
-            let mut peak_r = 0_i32;
-            for stereo in slice.as_chunks::<4>().0 {
-                peak_l = peak_l.max((i16::from_le_bytes([stereo[0], stereo[1]]) as i32).abs());
-                peak_r = peak_r.max((i16::from_le_bytes([stereo[2], stereo[3]]) as i32).abs());
+        if self.track == PacketTrack::MicAudio && ch >= 2 && self.scratch_pcm.len() > start_len {
+            if let Some(level) = agc_level {
+                self.mic_agc.process_i16_stereo(&mut self.scratch_pcm[start_len..], gain, level);
             }
-            mirror_silent_mic_channel(slice, peak_l, peak_r);
+            let slice = &mut self.scratch_pcm[start_len..];
+            self.mic_mirror.process(slice);
+            let mut sum_sq = 0.0_f64;
+            let mut n = 0_u64;
+            for stereo in slice.as_chunks::<4>().0 {
+                let lf = i16::from_le_bytes([stereo[0], stereo[1]]) as f64 / 32768.0;
+                let rf = i16::from_le_bytes([stereo[2], stereo[3]]) as f64 / 32768.0;
+                sum_sq += lf * lf + rf * rf;
+                n += 2;
+            }
+            if n > 0 {
+                set_mic_level((sum_sq / n as f64).sqrt() as f32);
+            }
         }
+        let samples = self.scratch_pcm.as_chunks::<2>().0.iter();
+        let peak = samples.map(|v| (i16::from_le_bytes(*v) as i32).abs()).max();
+        self.diag_peak_pcm = self.diag_peak_pcm.max(peak.unwrap_or(0));
         &self.scratch_pcm
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Microphone automatic gain control (AGC)
+// ---------------------------------------------------------------------------
+
+/// Target RMS level (-24 dBFS) when the target level slider is at 0%.
+const AGC_TARGET_MIN: f32 = 0.0625;
+/// Target RMS level (-12 dBFS) when the target level slider is at 100%.
+const AGC_TARGET_MAX: f32 = 0.25;
+/// Lower gain clamp (-12 dB): loud input is only pulled down gently.
+const AGC_MIN_GAIN: f32 = 0.5;
+/// Upper gain clamp (+34 dB): silence is never amplified into a wall of noise.
+const AGC_MAX_GAIN: f32 = 50.0;
+/// Lowest noise floor (-62 dBFS RMS) the AGC uses.
+const AGC_MIN_FLOOR: f32 = 0.0008;
+/// Highest learned noise floor (-44 dBFS RMS).
+const AGC_MAX_FLOOR: f32 = 0.006;
+/// Most added noise RMS (-44 dBFS): caps the gain in a noisy room.
+const AGC_NOISE_CEIL: f32 = 0.006;
+/// Frames the gain is held after sound stops before it eases back to 1.0 (0.15 s).
+const AGC_HOLD_FRAMES: u32 = 14_400; // ~300 ms, pauses in noisy game chat keep the boost
+/// Peak level the limiter holds the signal under (-1 dBFS).
+const AGC_LIMIT_LEVEL: f32 = 0.891;
+
+// One-pole smoothing coefficients for 48 kHz frames.
+const AGC_RMS_SMOOTH: f32 = 0.0014; // ~15 ms, level falls slowly after sound stops
+const AGC_RMS_ATTACK: f32 = 0.006; // ~3.5 ms, level rises fast at the start of a word
+const AGC_GAIN_ATTACK: f32 = 0.0006; // ~35 ms, gain eases down on loud sounds
+const AGC_GAIN_BOOST: f32 = 0.0035; // ~6 ms, boost comes up fast at the start of a word
+const AGC_SILENCE_DECAY: f32 = 0.0004; // ~50 ms, gain settles to 1.0 after a long pause
+const AGC_LIMIT_ATTACK: f32 = 0.005; // ~5 ms, limiter eases into a loud peak
+const AGC_LIMIT_RELEASE: f32 = 0.0002; // ~100 ms, limiter lets go
+const AGC_NOISE_DOWN: f32 = 0.002; // ~10 ms, noise floor follows a quieter room down
+const AGC_NOISE_UP: f32 = 0.000008; // ~2.6 s, noise floor follows a slightly louder room up slowly
+const AGC_HP_COEF: f32 = 0.98958; // one-pole ~80 Hz high-pass on the input
+
+/// Per-stream automatic gain control for the microphone track.
+///
+/// A short RMS window measures the incoming level and a smoothed gain steers it
+/// toward a target level set by the user. A gentle high-pass first removes
+/// rumble and handling noise, so the boost is spent on the voice. The AGC
+/// learns the room noise from quiet moments: the floor follows the room, and
+/// the top gain is capped so the hiss is never amplified past -44 dBFS. The
+/// level and the boost rise fast when a word starts, so the first syllable is
+/// not lost, and the boost eases down slowly on loud sound. In short pauses
+/// the gain is held, then it eases back to 1.0 in a long pause. A
+/// smooth peak limiter with a soft knee keeps the boosted signal under
+/// -1 dBFS. The level is measured before the volume slider is applied, so the
+/// slider still scales the result it says it does. Only
+/// `PacketTrack::MicAudio` feeds this code.
+struct MicAgc {
+    rms: f32,
+    gain: f32,
+    limiter: f32,
+    noise: f32,
+    hp_prev_l: f32,
+    hp_prev_r: f32,
+    hp_out_l: f32,
+    hp_out_r: f32,
+    quiet_frames: u32,
+}
+
+impl Default for MicAgc {
+    fn default() -> Self {
+        Self {
+            rms: 0.0,
+            gain: 1.0,
+            limiter: 1.0,
+            noise: 0.0015,
+            hp_prev_l: 0.0,
+            hp_prev_r: 0.0,
+            hp_out_l: 0.0,
+            hp_out_r: 0.0,
+            quiet_frames: 0,
+        }
+    }
+}
+
+impl MicAgc {
+    /// Back to unity gain, for when the capture device is lost or reopened.
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    /// Process interleaved 48 kHz i16 stereo PCM in place.
+    ///
+    /// `slider_gain` is the volume the samples already carry; it is divided out
+    /// before measuring so the AGC and the slider stay independent.
+    /// `target_percent` is the user's target loudness slider, 0 to 100.
+    fn process_i16_stereo(&mut self, pcm: &mut [u8], slider_gain: f32, target_percent: u32) {
+        if slider_gain <= 0.0 {
+            // Slider fully down: every sample is already zero.
+            return;
+        }
+        let pct = target_percent.min(100) as f32 / 100.0;
+        let target_rms = AGC_TARGET_MIN * (AGC_TARGET_MAX / AGC_TARGET_MIN).powf(pct);
+        for stereo in pcm.as_chunks_mut::<4>().0 {
+            let raw_l = i16::from_le_bytes([stereo[0], stereo[1]]) as f32 / 32768.0;
+            let raw_r = i16::from_le_bytes([stereo[2], stereo[3]]) as f32 / 32768.0;
+            let in_l = raw_l / slider_gain;
+            let in_r = raw_r / slider_gain;
+
+            // One-pole high-pass (~80 Hz): removes DC, rumble and handling noise.
+            let hp_l = AGC_HP_COEF * (self.hp_out_l + in_l - self.hp_prev_l);
+            let hp_r = AGC_HP_COEF * (self.hp_out_r + in_r - self.hp_prev_r);
+            self.hp_prev_l = in_l;
+            self.hp_prev_r = in_r;
+            self.hp_out_l = hp_l;
+            self.hp_out_r = hp_r;
+
+            // Mean-square of the input over a short window. It rises fast so
+            // the first syllable of a sentence is seen at once, and falls
+            // slowly so the boost stays steady between words.
+            let level = (hp_l * hp_l + hp_r * hp_r) * 0.5;
+            let rms_coef = if level > self.rms {
+                AGC_RMS_ATTACK
+            } else {
+                AGC_RMS_SMOOTH
+            };
+            self.rms += (level - self.rms) * rms_coef;
+            let rms = self.rms.sqrt();
+
+            // Learn the room noise: follow quiet moments down fast and only let
+            // the estimate rise while the input is near that noise, so speech
+            // never raises it.
+            if rms < self.noise {
+                self.noise += (rms - self.noise) * AGC_NOISE_DOWN;
+            } else if rms < self.noise * 1.8 {
+                self.noise += (rms - self.noise) * AGC_NOISE_UP;
+            }
+            let floor = (self.noise * 1.6).clamp(AGC_MIN_FLOOR, AGC_MAX_FLOOR);
+            let max_gain = (AGC_NOISE_CEIL / self.noise.max(1e-6)).clamp(4.0, AGC_MAX_GAIN);
+
+            if rms > floor {
+                let target = (target_rms / rms).clamp(AGC_MIN_GAIN, max_gain);
+                let gain_coef = if target < self.gain {
+                    AGC_GAIN_ATTACK
+                } else {
+                    AGC_GAIN_BOOST
+                };
+                self.gain += (target - self.gain) * gain_coef;
+                self.quiet_frames = 0;
+            } else {
+                // A short pause holds the boost. After a longer pause the gain
+                // eases back toward 1.0 so room noise fades out.
+                if self.quiet_frames < AGC_HOLD_FRAMES {
+                    self.quiet_frames += 1;
+                }
+                if self.quiet_frames >= AGC_HOLD_FRAMES {
+                    self.gain += (1.0 - self.gain) * AGC_SILENCE_DECAY;
+                }
+            }
+
+            // Soft peak limiter: pull the frame under the limit, then round the
+            // overshoot off with a knee so transients never clip.
+            let peak = hp_l.abs().max(hp_r.abs()) * self.gain;
+            let need = if peak > AGC_LIMIT_LEVEL {
+                AGC_LIMIT_LEVEL / peak
+            } else {
+                1.0
+            };
+            // The limiter eases down over a few milliseconds and recovers
+            // slowly. `soft_limit` rounds off what is left, so no peak clips.
+            if need < self.limiter {
+                self.limiter += (need - self.limiter) * AGC_LIMIT_ATTACK;
+            } else {
+                self.limiter += (need - self.limiter) * AGC_LIMIT_RELEASE;
+            }
+
+            let total = self.gain * self.limiter * slider_gain;
+            let out_l = soft_limit(hp_l * total);
+            let out_r = soft_limit(hp_r * total);
+            let li = (out_l * 32767.0).clamp(-32768.0, 32767.0) as i16;
+            let ri = (out_r * 32767.0).clamp(-32768.0, 32767.0) as i16;
+            stereo[0..2].copy_from_slice(&li.to_le_bytes());
+            stereo[2..4].copy_from_slice(&ri.to_le_bytes());
+        }
+    }
+}
+
+// Live microphone level for the settings meter.
+static MIC_LEVEL_BITS: AtomicU32 = AtomicU32::new(0);
+static MIC_LEVEL_TICK_MS: AtomicU64 = AtomicU64::new(0);
+static MIC_LEVEL_CLOCK: OnceLock<std::time::Instant> = OnceLock::new();
+
+fn mic_level_now_ms() -> u64 {
+    MIC_LEVEL_CLOCK
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_millis() as u64
+}
+
+fn set_mic_level(rms: f32) {
+    let prev = f32::from_bits(MIC_LEVEL_BITS.load(Ordering::Relaxed));
+    let coef = if rms > prev { 0.6 } else { 0.45 };
+    let smooth = prev + (rms - prev) * coef;
+    MIC_LEVEL_BITS.store(smooth.to_bits(), Ordering::Relaxed);
+    MIC_LEVEL_TICK_MS.store(mic_level_now_ms(), Ordering::Relaxed);
+}
+
+/// Current microphone output level as RMS amplitude, 0.0 to 1.0.
+/// It is measured after the volume slider and automatic gain, so it shows
+/// what gets recorded. It reads 0 when no microphone audio is arriving.
+pub fn mic_level() -> f32 {
+    let tick = MIC_LEVEL_TICK_MS.load(Ordering::Relaxed);
+    if tick == 0 || mic_level_now_ms().saturating_sub(tick) > 300 {
+        return 0.0;
+    }
+    f32::from_bits(MIC_LEVEL_BITS.load(Ordering::Relaxed)).clamp(0.0, 1.0)
+}
+
+/// Round off the top of the waveform between -0.9 and -0 dBFS.
+fn soft_limit(sample: f32) -> f32 {
+    const KNEE: f32 = 0.9;
+    let mag = sample.abs();
+    if mag <= KNEE {
+        sample
+    } else {
+        let over = (mag - KNEE) / (1.0 - KNEE);
+        (KNEE + (1.0 - KNEE) * over.tanh()).copysign(sample)
     }
 }
 
@@ -1131,20 +1604,6 @@ fn read_sample_norm(bytes: &[u8], bits: u16, is_float: bool) -> f32 {
         (i32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as f32) / 2_147_483_648.0
     } else {
         0.0
-    }
-}
-
-fn mirror_silent_mic_channel(out: &mut [u8], peak_l: i32, peak_r: i32) {
-    if peak_l > 64 && peak_r == 0 {
-        for stereo in out.as_chunks_mut::<4>().0 {
-            stereo[2] = stereo[0];
-            stereo[3] = stereo[1];
-        }
-    } else if peak_r > 64 && peak_l == 0 {
-        for stereo in out.as_chunks_mut::<4>().0 {
-            stereo[0] = stereo[2];
-            stereo[1] = stereo[3];
-        }
     }
 }
 
@@ -1194,9 +1653,17 @@ fn convert_raw_to_48k_stereo_i16(
             let fc = read_sample_norm(&frame[bps * 2..bps * 3], fmt.bits_per_sample, fmt.is_float);
             let sl = read_sample_norm(&frame[bps * 4..bps * 5], fmt.bits_per_sample, fmt.is_float);
             let sr = read_sample_norm(&frame[bps * 5..bps * 6], fmt.bits_per_sample, fmt.is_float);
+            let (wl, wr) = if ch >= 8 {
+                (
+                    read_sample_norm(&frame[bps * 6..bps * 7], fmt.bits_per_sample, fmt.is_float),
+                    read_sample_norm(&frame[bps * 7..bps * 8], fmt.bits_per_sample, fmt.is_float),
+                )
+            } else {
+                (0.0, 0.0)
+            };
             (
-                (l + fc * 0.707 + sl * 0.5).clamp(-1.0, 1.0),
-                (r + fc * 0.707 + sr * 0.5).clamp(-1.0, 1.0),
+                (l + fc * 0.707 + (sl + wl) * 0.5).clamp(-1.0, 1.0),
+                (r + fc * 0.707 + (sr + wr) * 0.5).clamp(-1.0, 1.0),
             )
         } else {
             (l, r)
@@ -1281,9 +1748,10 @@ pub struct LoopbackPlan {
     pub game_route: GameAudioRoute,
     pub voice_trees: Vec<u32>,
     pub music_trees: Vec<u32>,
+    pub custom_trees: Vec<Vec<u32>>,
 }
 
-fn exe_matches_entry(exe_name: &str, entry: &str) -> bool {
+pub fn exe_matches_entry(exe_name: &str, entry: &str) -> bool {
     let e = entry.trim();
     if e.is_empty() {
         return false;
@@ -1296,6 +1764,18 @@ fn exe_matches_entry(exe_name: &str, entry: &str) -> bool {
     a.eq_ignore_ascii_case(b)
 }
 
+fn claim_trees(sessions: &[ActiveAudioSession], app: &str, claimed: &mut Vec<u32>) -> Vec<u32> {
+    let mut trees: Vec<u32> = Vec::new();
+    for s in sessions {
+        if exe_matches_entry(&s.exe_name, app) && !claimed.contains(&s.root_pid) {
+            claimed.push(s.root_pid);
+            trees.push(s.root_pid);
+        }
+    }
+    trees.sort_unstable();
+    trees
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn plan_loopback_routing(
     sessions: &[ActiveAudioSession],
@@ -1305,39 +1785,28 @@ pub fn plan_loopback_routing(
     voice_enabled: bool,
     music_app: &str,
     music_enabled: bool,
+    custom_tracks: &[CustomAudioTrack],
 ) -> LoopbackPlan {
-    let mut voice_trees: Vec<u32> = Vec::new();
-    if multi_track && voice_enabled && !voice_comms_app.trim().is_empty() {
-        for s in sessions {
-            if exe_matches_entry(&s.exe_name, voice_comms_app) && !voice_trees.contains(&s.root_pid) {
-                voice_trees.push(s.root_pid);
-            }
+    let mut claimed: Vec<u32> = Vec::new();
+    let mut claim = |app: &str, enabled: bool| {
+        if multi_track && enabled {
+            claim_trees(sessions, app, &mut claimed)
+        } else {
+            Vec::new()
         }
-        voice_trees.sort_unstable();
-    }
-
-    let mut music_trees: Vec<u32> = Vec::new();
-    if multi_track
-        && music_enabled
-        && !music_app.trim().is_empty()
-        && !music_app.trim().eq_ignore_ascii_case("None")
-    {
-        for s in sessions {
-            if exe_matches_entry(&s.exe_name, music_app)
-                && !voice_trees.contains(&s.root_pid)
-                && !music_trees.contains(&s.root_pid)
-            {
-                music_trees.push(s.root_pid);
-            }
-        }
-        music_trees.sort_unstable();
-    }
+    };
+    let voice_trees = claim(voice_comms_app, voice_enabled);
+    let music_trees = claim(music_app, music_enabled && !music_app.trim().eq_ignore_ascii_case("None"));
+    let custom_trees: Vec<Vec<u32>> = custom_tracks
+        .iter()
+        .take(MAX_CUSTOM_AUDIO_TRACKS)
+        .map(|t| claim(t.target_app().unwrap_or_default(), t.enabled))
+        .collect();
 
     let mut excluded_roots: Vec<u32> = Vec::new();
     for s in sessions {
         let is_excluded = excluded_apps.iter().any(|ex| exe_matches_entry(&s.exe_name, ex))
-            || (!voice_trees.is_empty() && voice_trees.contains(&s.root_pid))
-            || (!music_trees.is_empty() && music_trees.contains(&s.root_pid));
+            || claimed.contains(&s.root_pid);
         if is_excluded && !excluded_roots.contains(&s.root_pid) {
             excluded_roots.push(s.root_pid);
         }
@@ -1349,13 +1818,21 @@ pub fn plan_loopback_routing(
     } else if excluded_roots.len() == 1 {
         GameAudioRoute::ExcludeSingleTree(excluded_roots[0])
     } else {
-        let mut include_roots: Vec<u32> = Vec::new();
-        for s in sessions {
-            if !excluded_roots.contains(&s.root_pid) && !include_roots.contains(&s.root_pid) {
-                include_roots.push(s.root_pid);
-            }
-        }
+        let open: Vec<&ActiveAudioSession> = sessions
+            .iter()
+            .filter(|s| {
+                !excluded_roots.contains(&s.root_pid)
+                    && !s.ancestors.iter().any(|a| claimed.contains(a))
+                    && !s.exe_name.eq_ignore_ascii_case("explorer.exe")
+            })
+            .collect();
+        let mut include_roots: Vec<u32> = open
+            .iter()
+            .filter(|s| !open.iter().any(|other| s.ancestors.contains(&other.root_pid)))
+            .map(|s| s.root_pid)
+            .collect();
         include_roots.sort_unstable();
+        include_roots.dedup();
         GameAudioRoute::IncludeTrees(include_roots)
     };
 
@@ -1363,6 +1840,7 @@ pub fn plan_loopback_routing(
         game_route,
         voice_trees,
         music_trees,
+        custom_trees,
     }
 }
 
@@ -1370,6 +1848,7 @@ pub struct AudioCaptureManager {
     game_streams: Vec<WasapiTrackStream>,
     voice_streams: Vec<WasapiTrackStream>,
     music_streams: Vec<WasapiTrackStream>,
+    custom_streams: [Vec<WasapiTrackStream>; MAX_CUSTOM_AUDIO_TRACKS],
     mic_stream: Option<WasapiTrackStream>,
     active_plan: Option<LoopbackPlan>,
     active_game_device: String,
@@ -1377,6 +1856,7 @@ pub struct AudioCaptureManager {
     game_qpc: i64,
     voice_qpc: i64,
     music_qpc: i64,
+    custom_qpcs: [i64; MAX_CUSTOM_AUDIO_TRACKS],
     mic_qpc: i64,
     mix_accum: Vec<i32>,
     mix_out: Vec<u8>,
@@ -1401,6 +1881,7 @@ impl AudioCaptureManager {
             game_streams: Vec::with_capacity(4),
             voice_streams: Vec::with_capacity(2),
             music_streams: Vec::with_capacity(2),
+            custom_streams: Default::default(),
             mic_stream: None,
             active_plan: None,
             active_game_device: String::new(),
@@ -1408,6 +1889,7 @@ impl AudioCaptureManager {
             game_qpc: 0,
             voice_qpc: 0,
             music_qpc: 0,
+            custom_qpcs: [0; MAX_CUSTOM_AUDIO_TRACKS],
             mic_qpc: 0,
             mix_accum: Vec::new(),
             mix_out: Vec::new(),
@@ -1432,6 +1914,7 @@ impl AudioCaptureManager {
         self.voice_streams.shrink_to_fit();
         self.music_streams.clear();
         self.music_streams.shrink_to_fit();
+        self.custom_streams = Default::default();
         self.mic_stream = None;
         self.active_plan = None;
         self.active_game_device.clear();
@@ -1447,6 +1930,7 @@ impl AudioCaptureManager {
         self.game_qpc = 0;
         self.voice_qpc = 0;
         self.music_qpc = 0;
+        self.custom_qpcs = [0; MAX_CUSTOM_AUDIO_TRACKS];
         self.mic_qpc = 0;
         self.last_cfg_sig = 0;
         self.event_handles.clear();
@@ -1465,6 +1949,9 @@ impl AudioCaptureManager {
         cfg.voice_comms_app.hash(&mut h);
         cfg.music_track_enabled.hash(&mut h);
         cfg.music_app.hash(&mut h);
+        for track in &cfg.custom_audio_tracks {
+            (track.enabled, &track.app).hash(&mut h);
+        }
         cfg.excluded_apps.hash(&mut h);
         h.finish()
     }
@@ -1474,6 +1961,7 @@ impl AudioCaptureManager {
         let any_lost = self.game_streams.iter().any(|s| s.device_lost)
             || self.voice_streams.iter().any(|s| s.device_lost)
             || self.music_streams.iter().any(|s| s.device_lost)
+            || self.custom_streams.iter().flatten().any(|s| s.device_lost)
             || self.mic_stream.as_ref().is_some_and(|s| s.device_lost);
         let scan_due = force
             || self.active_plan.is_none()
@@ -1506,6 +1994,7 @@ impl AudioCaptureManager {
             cfg.voice_track_enabled,
             &cfg.music_app,
             cfg.music_track_enabled,
+            &cfg.custom_audio_tracks,
         );
 
         let game_lost = self.game_streams.iter().any(|s| s.device_lost);
@@ -1519,7 +2008,12 @@ impl AudioCaptureManager {
             .as_ref()
             .is_none_or(|p| p.game_route != plan.game_route)
             || self.active_game_device != cfg.game_audio_device;
-        if game_plan_changed || game_lost || (self.game_streams.is_empty() && retry_due) {
+        let game_default = self.game_streams.iter().find_map(|s| s.default_at_open.as_deref());
+        let game_switched = default_switched(game_default, || default_endpoint_id(eRender, eConsole));
+        if game_switched {
+            log_audio_diag("Windows default output changed; reopening system loopback");
+        }
+        if game_plan_changed || game_switched || game_lost || (self.game_streams.is_empty() && retry_due) {
             self.game_streams.clear();
             match &plan.game_route {
                 GameAudioRoute::SystemLoopback => {
@@ -1605,6 +2099,21 @@ impl AudioCaptureManager {
             self.last_rebind = std::time::Instant::now();
         }
 
+        for (slot, streams) in self.custom_streams.iter_mut().enumerate() {
+            let trees = plan.custom_trees.get(slot).map_or(&[][..], Vec::as_slice);
+            let old_plan = self.active_plan.as_ref().and_then(|p| p.custom_trees.get(slot));
+            let changed = old_plan.map_or(&[][..], Vec::as_slice) != trees;
+            let lost = streams.iter().any(|s| s.device_lost);
+            if changed || lost || (!trees.is_empty() && streams.is_empty() && retry_due) {
+                let track = PacketTrack::CustomAudio(slot as u8);
+                streams.clear();
+                streams.extend(
+                    trees.iter().filter_map(|&pid| WasapiTrackStream::open_process_loopback(pid, true, track)),
+                );
+                self.last_rebind = std::time::Instant::now();
+            }
+        }
+
         if !cfg.mic_enabled {
             if self.mic_stream.is_some() {
                 self.mic_stream = None;
@@ -1613,7 +2122,12 @@ impl AudioCaptureManager {
             }
         } else {
             let mic_changed = self.active_mic_device != cfg.mic_device;
-            if mic_changed || mic_lost || (self.mic_stream.is_none() && retry_due) {
+            let mic_default = self.mic_stream.as_ref().and_then(|s| s.default_at_open.as_deref());
+            let mic_switched = default_switched(mic_default, || default_endpoint_id(eCapture, eMultimedia));
+            if mic_switched {
+                log_audio_diag("Windows default input changed; reopening microphone");
+            }
+            if mic_changed || mic_switched || mic_lost || (self.mic_stream.is_none() && retry_due) {
                 self.mic_stream = WasapiTrackStream::open_microphone(&cfg.mic_device);
                 self.active_mic_device = cfg.mic_device.clone();
                 self.last_rebind = std::time::Instant::now();
@@ -1635,6 +2149,7 @@ impl AudioCaptureManager {
                 .iter()
                 .chain(self.voice_streams.iter())
                 .chain(self.music_streams.iter())
+                .chain(self.custom_streams.iter().flatten())
             {
                 if let Some(h) = s.event_handle() {
                     self.event_handles.push(h);
@@ -1683,7 +2198,7 @@ impl AudioCaptureManager {
     ) {
         if muted {
             for s in streams.iter_mut() {
-                let _ = s.drain_pcm_raw(0, true);
+                let _ = s.drain_pcm_raw(0, true, None);
                 s.pending_pcm.clear();
             }
             *qpc_cursor = 0;
@@ -1694,13 +2209,13 @@ impl AudioCaptureManager {
         }
         if streams.len() == 1 {
             streams[0].pending_pcm.clear();
-            let pcm = streams[0].drain_pcm_raw(volume_pct, false);
+            let pcm = streams[0].drain_pcm_raw(volume_pct, false, None);
             Self::push_paced_pcm(track, pcm, qpc_cursor, now_qpc, packets);
             return;
         }
 
         for s in streams.iter_mut() {
-            let n = s.drain_pcm_raw(volume_pct, false).len();
+            let n = s.drain_pcm_raw(volume_pct, false, None).len();
             if n > 0 {
                 s.pending_pcm.extend_from_slice(&s.scratch_pcm[..n]);
                 if s.pending_pcm.len() > 38_400 {
@@ -1796,7 +2311,7 @@ impl AudioCaptureManager {
     }
 
     pub fn drain_all(&mut self, cfg: &AppConfig, now_qpc: i64) -> Vec<EncodedPacket> {
-        let mut packets = Vec::with_capacity(6);
+        let mut packets = Vec::with_capacity(6 + cfg.custom_audio_tracks.len());
         Self::mix_and_emit_track(
             &mut self.game_streams,
             PacketTrack::GameAudio,
@@ -1834,8 +2349,31 @@ impl AudioCaptureManager {
                 &mut packets,
             );
         }
+        if cfg.separate_audio_tracks {
+            let slots = self.custom_streams.iter_mut().zip(&mut self.custom_qpcs);
+            for (slot, ((streams, qpc), track)) in slots.zip(&cfg.custom_audio_tracks).enumerate() {
+                if track.enabled {
+                    Self::mix_and_emit_track(
+                        streams,
+                        PacketTrack::CustomAudio(slot as u8),
+                        track.volume,
+                        false,
+                        qpc,
+                        now_qpc,
+                        &mut self.mix_accum,
+                        &mut self.mix_out,
+                        &mut packets,
+                    );
+                }
+            }
+        }
         if let Some(ma) = &mut self.mic_stream {
-            let pcm = ma.drain_pcm_raw(cfg.mic_volume, !cfg.mic_enabled);
+            let volume = PUSH_TO_TALK.mic_volume(cfg, now_qpc);
+            let pcm = ma.drain_pcm_raw(
+                volume,
+                !cfg.mic_enabled,
+                cfg.mic_auto_gain.then_some(cfg.mic_agc_level),
+            );
             if !cfg.mic_enabled {
                 self.mic_qpc = 0;
             } else {
@@ -2215,6 +2753,43 @@ mod tests {
     use super::*;
 
     #[test]
+    fn every_channel_of_a_surround_device_is_in_the_clip() {
+        for (channels, side) in [(6_usize, [4, 5]), (8, [4, 5]), (8, [6, 7])] {
+            for (ear, channel) in side.into_iter().enumerate() {
+                let mut frame = vec![0.0_f32; channels];
+                frame[channel] = 0.5;
+                let raw: Vec<u8> = frame.iter().flat_map(|s| s.to_le_bytes()).collect();
+                let fmt = CaptureFormat {
+                    channels: channels as u16,
+                    sample_rate: 48_000,
+                    bits_per_sample: 32,
+                    is_float: true,
+                };
+                let out = convert_raw_to_48k_stereo_i16(&raw, fmt, 1.0, &mut StreamResampler::default());
+                let heard = [0, 2].map(|at| i16::from_le_bytes([out[at], out[at + 1]]));
+                assert!(heard[ear] > 8_000 && heard[1 - ear] == 0, "{channels} ch, channel {channel}: {heard:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_stream_on_the_windows_default_reopens_only_when_the_default_moves() {
+        let switched = |opened: Option<&str>, now: Option<&str>| default_switched(opened, || now.map(str::to_owned));
+        assert!(switched(Some("speakers"), Some("headset")));
+        assert!(!switched(Some("speakers"), Some("speakers")));
+        assert!(!switched(Some("speakers"), None));
+        assert!(switched(Some(""), Some("headset")));
+        assert!(!default_switched(None, || panic!("a chosen device or app does not follow the default")));
+    }
+
+    #[test]
+    fn the_sound_log_tells_silence_from_missing_sound() {
+        assert_eq!(sound_state(0, 0), "no packets");
+        assert_eq!(sound_state(480, 0), "silent");
+        assert_eq!(sound_state(480, 900), "sound");
+    }
+
+    #[test]
     fn scale_pcm16_in_place_scales_and_clamps_cleanly() {
         let mut pcm = [
             1000_i16.to_le_bytes(),
@@ -2228,6 +2803,40 @@ mod tests {
         scale_pcm16_in_place(&mut pcm, 0);
         assert_eq!(i16::from_le_bytes([pcm[0], pcm[1]]), 0);
         assert_eq!(i16::from_le_bytes([pcm[2], pcm[3]]), 0);
+    }
+
+    #[test]
+    fn a_closed_push_to_talk_gate_records_silence_of_the_same_length() {
+        let talk = AppConfig {
+            mic_volume: 80,
+            mic_input_mode: crate::config::MicInputMode::PushToTalk,
+            hotkey_push_to_talk: "None".to_owned(),
+            ..AppConfig::default()
+        };
+        let voice: Vec<u8> = (0..960).flat_map(|i| ((i as f32 * 0.1).sin() * 0.5).to_le_bytes()).collect();
+        let record = |cfg: &AppConfig| {
+            let gain = PUSH_TO_TALK.mic_volume(cfg, qpc_now_100ns()) as f32 / 100.0;
+            let slow = CaptureFormat { sample_rate: 44_100, channels: 1, bits_per_sample: 32, is_float: true };
+            let resampled = convert_raw_to_48k_stereo_i16(&voice, slow, gain, &mut StreamResampler::default());
+            (convert_48k_float_stereo_i16(&voice, 1, gain), resampled)
+        };
+        let closed = record(&talk);
+        let open = record(&AppConfig { mic_input_mode: crate::config::MicInputMode::OpenMic, ..talk.clone() });
+        assert_eq!((closed.0.len(), closed.1.len()), (open.0.len(), open.1.len()));
+        assert!(closed.0.iter().chain(&closed.1).all(|b| *b == 0));
+        assert!(open.0.iter().any(|b| *b != 0) && open.1.iter().any(|b| *b != 0));
+
+        let mut packets = Vec::new();
+        let mut cursor = 0;
+        for (i, pcm) in [&open.0, &closed.0, &open.0].into_iter().enumerate() {
+            let now = 100_000_000 + i as i64 * 200_000;
+            AudioCaptureManager::push_paced_pcm(PacketTrack::MicAudio, pcm, &mut cursor, now, &mut packets);
+        }
+        assert_eq!(packets.len(), 3, "the microphone track has no hole while the gate is closed");
+        assert!(packets.windows(2).all(|p| p[1].pts_100ns == p[0].pts_100ns + p[0].duration_100ns));
+
+        let sig = AudioCaptureManager::routing_cfg_sig(&talk);
+        assert_eq!(sig, AudioCaptureManager::routing_cfg_sig(&AppConfig { hotkey_push_to_talk: "V".to_owned(), ..talk }));
     }
 
     #[test]
@@ -2272,5 +2881,193 @@ mod tests {
             let early_ms = (heard - packets.last().unwrap().pts_100ns) / MS;
             assert!(early_ms.abs() <= 40, "{quiet_ms} ms quiet: {early_ms} ms early");
         }
+    }
+
+    fn session(root_pid: u32, exe_name: &str) -> ActiveAudioSession {
+        child_session(root_pid, exe_name, &[])
+    }
+
+    fn child_session(root_pid: u32, exe_name: &str, ancestors: &[u32]) -> ActiveAudioSession {
+        ActiveAudioSession { root_pid, exe_name: exe_name.to_owned(), active: true, ancestors: ancestors.to_vec() }
+    }
+
+    fn custom(app: &str) -> CustomAudioTrack {
+        CustomAudioTrack { app: app.to_owned(), ..Default::default() }
+    }
+
+    #[test]
+    fn every_app_is_captured_by_one_track_only() {
+        let sessions = [
+            session(10, "game.exe"),
+            session(20, "Discord.exe"),
+            session(30, "Spotify.exe"),
+            session(41, "chrome.exe"),
+            session(40, "Chrome.exe"),
+            session(30, "SpotifyHelper.exe"),
+            session(50, "obs64.exe"),
+        ];
+        let plan = |multi_track, voice, music, tracks: &[CustomAudioTrack]| {
+            plan_loopback_routing(&sessions, &[], "Discord.exe", multi_track, voice, "Spotify.exe", music, tracks)
+        };
+
+        let tracks = [custom("chrome"), custom(" CHROME.EXE "), custom("Discord.exe"), custom("SpotifyHelper.exe")];
+        let p = plan(true, true, true, &tracks);
+        assert_eq!((p.voice_trees, p.music_trees), (vec![20], vec![30]));
+        assert_eq!(p.custom_trees, [vec![40, 41], vec![], vec![], vec![]]);
+        assert_eq!(p.game_route, GameAudioRoute::IncludeTrees(vec![10, 50]));
+
+        let p = plan(true, false, false, &tracks);
+        assert_eq!(p.custom_trees, [vec![40, 41], vec![], vec![20], vec![30]]);
+        assert_eq!(p.game_route, GameAudioRoute::IncludeTrees(vec![10, 50]));
+
+        let quiet = CustomAudioTrack { volume: 0, ..custom("obs64.exe") };
+        let off = CustomAudioTrack { enabled: false, ..custom("chrome.exe") };
+        let p = plan(true, false, false, &[off.clone(), custom(""), custom("none"), quiet]);
+        assert_eq!(p.custom_trees, [vec![], vec![], vec![], vec![50]]);
+        assert_eq!(p.game_route, GameAudioRoute::ExcludeSingleTree(50));
+
+        let p = plan(false, true, true, &tracks);
+        assert!(p.voice_trees.is_empty() && p.music_trees.is_empty() && p.custom_trees.iter().all(Vec::is_empty));
+        assert_eq!(p.game_route, GameAudioRoute::SystemLoopback);
+
+        let five = [off.clone(), off.clone(), off.clone(), off, custom("obs64.exe")];
+        let p = plan(true, false, false, &five);
+        assert_eq!(p.custom_trees.len(), MAX_CUSTOM_AUDIO_TRACKS);
+        assert_eq!(p.game_route, GameAudioRoute::SystemLoopback);
+    }
+
+    #[test]
+    fn a_helper_of_a_tracked_app_is_not_captured_again_as_game_audio() {
+        let route = |sessions: &[ActiveAudioSession], excluded: &[&str], tracks: &[CustomAudioTrack]| {
+            let excluded: Vec<String> = excluded.iter().map(|e| (*e).to_owned()).collect();
+            plan_loopback_routing(sessions, &excluded, "Discord.exe", true, true, "spotifast.exe", true, tracks).game_route
+        };
+        let (game, voice) = (session(10, "game.exe"), session(20, "Discord.exe"));
+        let helper = child_session(31, "soloist.exe", &[30, 5]);
+
+        let before = [game.clone(), voice.clone(), session(60, "other.exe"), helper.clone()];
+        assert_eq!(route(&before, &["other.exe"], &[]), GameAudioRoute::IncludeTrees(vec![10, 31]));
+        let after = [&before[..], &[session(30, "spotifast.exe")]].concat();
+        assert_eq!(route(&after, &["other.exe"], &[]), GameAudioRoute::IncludeTrees(vec![10]));
+
+        let in_call = child_session(21, "activity.exe", &[20]);
+        let in_custom = child_session(41, "tab.exe", &[40]);
+        let sessions = [game.clone(), voice.clone(), session(40, "browser.exe"), in_call, in_custom];
+        assert_eq!(route(&sessions, &[], &[custom("browser.exe")]), GameAudioRoute::IncludeTrees(vec![10]));
+
+        let from_excluded = child_session(11, "game2.exe", &[70]);
+        let sessions = [session(70, "steam.exe"), voice, from_excluded];
+        assert_eq!(route(&sessions, &["steam.exe"], &[]), GameAudioRoute::IncludeTrees(vec![11]));
+    }
+
+    #[test]
+    fn a_game_started_by_a_captured_launcher_is_heard_once() {
+        let sessions = [
+            session(5, "Explorer.EXE"),
+            child_session(20, "Discord.exe", &[5]),
+            child_session(30, "Spotify.exe", &[5]),
+            child_session(70, "steam.exe", &[5]),
+            child_session(10, "game.exe", &[70, 5]),
+            child_session(80, "alone.exe", &[5]),
+        ];
+        let plan = plan_loopback_routing(&sessions, &[], "Discord.exe", true, true, "Spotify.exe", true, &[]);
+        assert_eq!(plan.game_route, GameAudioRoute::IncludeTrees(vec![70, 80]));
+    }
+
+    #[test]
+    fn only_a_custom_tracks_app_or_switch_changes_the_routing() {
+        let sig = |tracks: &[CustomAudioTrack]| {
+            AudioCaptureManager::routing_cfg_sig(&AppConfig {
+                custom_audio_tracks: tracks.to_vec(),
+                ..AppConfig::default()
+            })
+        };
+        let base = sig(&[custom("a.exe")]);
+        let renamed = CustomAudioTrack { name: "A".to_owned(), volume: 3, ..custom("a.exe") };
+        assert_eq!(base, sig(&[renamed]));
+        assert_ne!(base, sig(&[custom("b.exe")]));
+        assert_ne!(base, sig(&[CustomAudioTrack { enabled: false, ..custom("a.exe") }]));
+        assert_ne!(base, sig(&[]));
+        assert_ne!(base, sig(&[custom("a.exe"), custom("")]));
+    }
+
+    fn make_stereo_packet(phase_start: usize, frames: usize, amp_l: f32, amp_r: f32) -> Vec<u8> {
+        let mut out = Vec::with_capacity(frames * 4);
+        for i in 0..frames {
+            let t = (phase_start + i) as f32 * 2.0 * std::f32::consts::PI * 220.0 / 48_000.0;
+            let l = (t.sin() * amp_l).round().clamp(-32768.0, 32767.0) as i16;
+            let r = ((t * 1.5).cos() * amp_r).round().clamp(-32768.0, 32767.0) as i16;
+            out.extend_from_slice(&l.to_le_bytes());
+            out.extend_from_slice(&r.to_le_bytes());
+        }
+        out
+    }
+
+    #[test]
+    fn mic_mirror_does_not_click_when_noise_suppression_gates_empty_channel() {
+        let mut mirror = MicChannelMirror::default();
+        let mut all_r = Vec::new();
+        let mut all_l = Vec::new();
+        for pkt in 0..40 {
+            let residual_r = if pkt % 2 == 0 { 0.0 } else { 40.0 };
+            let mut pcm = make_stereo_packet(pkt * 480, 480, 12_000.0, residual_r);
+            mirror.process(&mut pcm);
+            for stereo in pcm.as_chunks::<4>().0 {
+                all_l.push(i16::from_le_bytes([stereo[0], stereo[1]]));
+                all_r.push(i16::from_le_bytes([stereo[2], stereo[3]]));
+            }
+        }
+        assert_eq!(mirror.mode, MicMirrorMode::LeftToRight);
+        let max_step_r = all_r
+            .windows(2)
+            .map(|w| (i32::from(w[1]) - i32::from(w[0])).abs())
+            .max()
+            .unwrap_or(0);
+        assert!(max_step_r < 500, "unexpected click step on mirrored R: {max_step_r}");
+        let tail_start = 10 * 480;
+        assert_eq!(&all_l[tail_start..], &all_r[tail_start..]);
+    }
+
+    #[test]
+    fn mic_mirror_centers_one_sided_mic_with_analog_noise_floor() {
+        let mut mirror = MicChannelMirror::default();
+        let mut last = Vec::new();
+        for pkt in 0..15 {
+            let mut pcm = make_stereo_packet(pkt * 480, 480, 11_000.0, 12.0);
+            mirror.process(&mut pcm);
+            last = pcm;
+        }
+        assert_eq!(mirror.mode, MicMirrorMode::LeftToRight);
+        for stereo in last.as_chunks::<4>().0 {
+            assert_eq!(stereo[0..2], stereo[2..4]);
+        }
+    }
+
+    #[test]
+    fn mic_mirror_keeps_true_stereo_untouched_and_crossfades_on_stereo_return() {
+        let mut stereo_mirror = MicChannelMirror::default();
+        let mut pcm = make_stereo_packet(0, 480 * 10, 10_000.0, 6_000.0);
+        let orig = pcm.clone();
+        stereo_mirror.process(&mut pcm);
+        assert_eq!(stereo_mirror.mode, MicMirrorMode::Stereo);
+        assert_eq!(pcm, orig);
+
+        let mut transition = MicChannelMirror::default();
+        let mut prev_r = 0_i16;
+        let mut max_step = 0_i32;
+        for pkt in 0..30 {
+            let amp_r = if pkt < 10 { 0.0 } else { 8_000.0 };
+            let mut buf = make_stereo_packet(pkt * 480, 480, 10_000.0, amp_r);
+            transition.process(&mut buf);
+            for stereo in buf.as_chunks::<4>().0 {
+                let r = i16::from_le_bytes([stereo[2], stereo[3]]);
+                if pkt > 0 {
+                    max_step = max_step.max((i32::from(r) - i32::from(prev_r)).abs());
+                }
+                prev_r = r;
+            }
+        }
+        assert_eq!(transition.mode, MicMirrorMode::Stereo);
+        assert!(max_step < 700, "unexpected transition click: {max_step}");
     }
 }

@@ -1,19 +1,234 @@
+use crate::arabic::shape_arabic_forms;
 use crate::config::AppLanguage;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::LazyLock;
+
+struct Arabic {
+    plain: String,
+    joined: String,
+}
+
+static ARABIC: LazyLock<HashMap<&'static str, Arabic>> = LazyLock::new(|| {
+    file_texts(include_str!("../translations/ar-EG.txt"))
+        .map(|(en, plain)| (en, Arabic { joined: shape_arabic_forms(&plain), plain }))
+        .collect()
+});
+
+static RUSSIAN: LazyLock<HashMap<&'static str, String>> =
+    LazyLock::new(|| file_texts(include_str!("../translations/ru.txt")).collect());
+
+static FRENCH: LazyLock<HashMap<&'static str, String>> =
+    LazyLock::new(|| file_texts(include_str!("../translations/fr.txt")).collect());
+
+fn file_texts(file: &'static str) -> impl Iterator<Item = (&'static str, String)> {
+    file.lines()
+        .filter(|line| !line.starts_with('#'))
+        .filter_map(|line| line.split_once(" => "))
+        .filter(|(_, text)| !text.trim().is_empty())
+        .map(|(en, text)| {
+            let en = if en.contains("\\n") { en.replace("\\n", "\n").leak() } else { en };
+            (en, text.trim().replace("\\n", "\n"))
+        })
+}
 
 pub fn tr(lang: AppLanguage, en: &'static str) -> &'static str {
     tr_dyn(lang, en)
 }
 
-pub fn tr_dyn(lang: AppLanguage, en: &str) -> &str {
-    match lang {
-        AppLanguage::English => en,
-        AppLanguage::Deutsch => tr_de(en).unwrap_or(en),
-        AppLanguage::Greek => tr_el(en).unwrap_or(en),
-    }
+pub fn tr_dyn(_lang: AppLanguage, en: &str) -> &str {
+    en
 }
+
+pub fn tr_fill(lang: AppLanguage, en: &str, values: &[&str]) -> String {
+    fill(tr_dyn(lang, en), values)
+}
+
+fn fill(text: &str, values: &[&str]) -> String {
+    let mut parts = text.split("{}");
+    let mut text = parts.next().unwrap_or_default().to_owned();
+    for (i, part) in parts.enumerate() {
+        text += values.get(i).copied().unwrap_or("{}");
+        text += part;
+    }
+    text
+}
+
+pub fn tr_search(_lang: AppLanguage, en: &str) -> &str {
+    en
+}
+
+static NATIVE_LANG: AtomicU8 = AtomicU8::new(0);
+
+pub fn set_native_lang(_lang: AppLanguage) {}
+
+fn native_lang() -> AppLanguage {
+    AppLanguage::ALL
+        .into_iter()
+        .find(|lang| *lang as u8 == NATIVE_LANG.load(Ordering::Relaxed))
+        .unwrap_or(AppLanguage::English)
+}
+
+pub fn native_is_rtl() -> bool {
+    false
+}
+
+pub fn native(en: &str) -> &str {
+    en
+}
+
+pub fn native_message(msg: &str) -> String {
+    msg.to_owned()
+}
+
+pub fn tr_message(_lang: AppLanguage, msg: &str) -> String {
+    msg.to_owned()
+}
+
+fn message(lang: AppLanguage, msg: &str, tr: fn(AppLanguage, &str) -> &str) -> String {
+    let whole = tr(lang, msg);
+    if lang == AppLanguage::English || whole != msg {
+        return whole.to_owned();
+    }
+    let found = REASON_MESSAGES
+        .iter()
+        .map(|en| (en, true))
+        .chain(NAME_MESSAGES.iter().map(|en| (en, false)))
+        .find_map(|(en, reason)| Some((en, reason, message_values(en, msg)?)));
+    let Some((en, reason, values)) = found else {
+        return msg.to_owned();
+    };
+    let text = tr(lang, en);
+    if text == *en {
+        return msg.to_owned();
+    }
+    if !reason {
+        return fill(text, &values);
+    }
+    let values: Vec<String> = values.iter().map(|value| message(lang, value, tr)).collect();
+    fill(text, &values.iter().map(String::as_str).collect::<Vec<_>>())
+}
+
+fn message_values<'a>(en: &str, msg: &'a str) -> Option<Vec<&'a str>> {
+    let mut parts = en.split("{}");
+    let mut rest = msg.strip_prefix(parts.next()?)?;
+    let mut values = Vec::new();
+    let mut parts = parts.peekable();
+    while let Some(part) = parts.next() {
+        let value = if parts.peek().is_none() {
+            rest.strip_suffix(part)?
+        } else {
+            let (value, after) = rest.split_once(part)?;
+            rest = after;
+            value
+        };
+        values.push(value);
+    }
+    Some(values)
+}
+
+const REASON_MESSAGES: &[&str] = &[
+    "Clip save failed: {}",
+    "Save failed: {}",
+    "Save skipped: {}",
+    "Voice clip skipped: {}",
+    "Auto-clip skipped ({}): {}",
+    "Imported {} clip(s) — library refresh failed, see log",
+    "Imported {} clip(s) ({} already present)",
+    "Imported {} clip(s) into Rewind",
+    "Library updated: {} missing clip(s) removed",
+    "Low disk space: {} MB free, need {} MB (incl. 500 MB reserve)",
+    "Not enough free disk space to record ({} MB free; need 2048 MB)",
+    "Storage quota cleanup failed: {}",
+    "Stopping recording ({})...",
+    "Recording started: {}",
+    "Recording started ({})",
+    "Recording stopped: {}",
+    "Recording saved, but it ends early: {} ({})",
+    "Recording not saved: {}. Rewind tries again when it starts",
+    "Recording dropped {} packet(s) — disk was too slow",
+    "Recording not recovered yet: {}",
+    "Recording at {}x{}: the video encoder is too slow for {}x{} at {} fps",
+    "Recording at {}x{} — the capture source is smaller than {}",
+    "Using {} — your GPU encoder tops out at ~{} Mpix/s",
+    "Encoder capacity: ~{} Mpix/s — switched to {}",
+    "Encoder capacity: ~{} Mpix/s",
+    "{} was closed",
+    "Windows could not protect the cloud sign-in: {}",
+    "The cloud sign-in could not be saved: {}",
+    "Connect {} first",
+    "{} refused the sign-in ({})",
+    "Google Drive refused the request ({})",
+    "The clip could not be opened: {}",
+    "The sign-in could not start: {}",
+    "The {} sign-in is no longer valid. Connect again.",
+];
+
+const NAME_MESSAGES: &[&str] = &[
+    "Saved clip: {}",
+    "Saved edits to {}",
+    "Exported edited clip: {}",
+    "Renamed clip to {}",
+    "Recording saved: {}",
+    "Recovered recording: {}",
+    "Saved {}",
+    "Trying {} fps...",
+    "Keeping {} fps",
+];
 
 fn tr_de(en: &str) -> Option<&'static str> {
     Some(match en {
+        "Google Client ID" => "Google Client-ID",
+        "OAuth desktop client ID (drive.file scope)" => "OAuth-Desktop-Client-ID (Bereich drive.file)",
+        "Optional; stored encrypted via Windows DPAPI" => "Optional; mit Windows DPAPI verschlüsselt gespeichert",
+        "Codec" => "Codec",
+        "Toggle Replay" => "Replay umschalten",
+        "Screenshot" => "Screenshot",
+        "Nothing to share: turn on a category first" => "Nichts zum Teilen: Schalte zuerst eine Kategorie ein",
+        "This share code is damaged or incomplete" => "Dieser Code ist beschädigt oder unvollständig",
+        "This share code is too long" => "Dieser Code ist zu lang",
+        "This is not a Rewind share code (it starts with RWD1:)" => "Das ist kein Rewind-Code. Gültige Codes beginnen mit RWD1:",
+        "This theme file is damaged or not a Rewind theme" => "Diese Design-Datei ist beschädigt oder kein Rewind-Design",
+        "This theme file is too big" => "Diese Design-Datei ist zu groß",
+        "A wallpaper from this PC does not fit in a code" => "Ein Hintergrundbild von diesem PC passt nicht in einen Code",
+        "The cloud sign-in could not be saved" => "Die Cloud-Anmeldung konnte nicht gespeichert werden",
+        "This key is not valid" => "Dieser Schlüssel ist ungültig",
+        "Key saved" => "Schlüssel gespeichert",
+        "Another upload is still running" => "Ein anderer Upload läuft noch",
+        "Cloud storage is turned off" => "Der Cloud-Speicher ist ausgeschaltet",
+        "The uploaded clip is not complete. Try again." => "Der hochgeladene Clip ist unvollständig. Versuche es erneut.",
+        "The clip was deleted during the upload" => "Der Clip wurde während des Uploads gelöscht",
+        "The clip changed during the upload. Try again." => "Der Clip hat sich während des Uploads geändert. Versuche es erneut.",
+        "Google Drive needs a Google client ID in Settings" => "Google Drive braucht eine Google Client-ID in den Einstellungen",
+        "Google Drive is full" => "Google Drive ist voll",
+        "The Google Drive sign-in is no longer valid. Connect again." => "Die Google Drive-Anmeldung ist nicht mehr gültig. Verbinde dich erneut.",
+        "Google Drive did not name the uploaded clip" => "Google Drive hat keine Kennung für den Clip geliefert",
+        "Google Drive did not finish the upload" => "Google Drive hat den Upload nicht abgeschlossen",
+        "The connection to Google Drive was interrupted" => "Die Verbindung zu Google Drive wurde unterbrochen",
+        "The upload was paused" => "Der Upload wurde pausiert",
+        "The connection to the cloud storage was interrupted" => "Die Verbindung zum Cloud-Speicher wurde unterbrochen",
+        "This cloud storage address is not valid" => "Diese Cloud-Adresse ist ungültig",
+        "The cloud storage address must start with https://" => "Die Cloud-Adresse muss mit https:// beginnen",
+        "This cloud storage setting contains characters that are not allowed" => "Diese Cloud-Einstellung enthält unzulässige Zeichen",
+        "This clip is too large to upload" => "Dieser Clip ist zu groß zum Hochladen",
+        "The clip could not be read" => "Der Clip konnte nicht gelesen werden",
+        "The web browser could not be opened" => "Der Webbrowser konnte nicht geöffnet werden",
+        "The sign-in was cancelled" => "Die Anmeldung wurde abgebrochen",
+        "The sign-in took too long. Try again." => "Die Anmeldung hat zu lange gedauert. Versuche es erneut.",
+        "Failed to save cloud settings" => "Cloud-Einstellungen konnten nicht gespeichert werden",
+        "Cloud connect failed" => "Cloud-Verbindung fehlgeschlagen",
+        "Google Drive cannot find this clip in the connected account, so its link was kept" => "Google Drive findet diesen Clip im verbundenen Konto nicht. Der Link wurde behalten.",
+        "{} refused the sign-in ({})" => "{} hat die Anmeldung abgelehnt ({})",
+        "Upload failed" => "Upload fehlgeschlagen",
+        "Delete failed" => "Löschen fehlgeschlagen",
+        "Saving original quality export..." => "Export in Originalqualität wird gespeichert...",
+        "Windows could not protect the cloud sign-in: {}" => "Windows konnte die Cloud-Anmeldung nicht schützen: {}",
+        "The cloud sign-in could not be saved: {}" => "Die Cloud-Anmeldung konnte nicht gespeichert werden: {}",
+        "Connect {} first" => "Verbinde zuerst {}",
+        "Google Drive refused the request ({})" => "Google Drive hat die Anfrage abgelehnt ({})",
+        "The clip could not be opened: {}" => "Der Clip konnte nicht geöffnet werden: {}",
+        "The sign-in could not start: {}" => "Die Anmeldung konnte nicht starten: {}",
+        "The {} sign-in is no longer valid. Connect again." => "Die Anmeldung bei {} ist nicht mehr gültig. Verbinde dich erneut.",
         "Home" => "Start",
         "All Clips" => "Alle Clips",
         "Favorites" => "Favoriten",
@@ -47,6 +262,28 @@ fn tr_de(en: &str) -> Option<&'static str> {
         "Favorite" => "Favorit",
         "Favorited" => "Favorisiert",
         "Unfavorite" => "Entfavorisieren",
+        "Compress" => "Export",
+        "ON" => "AN",
+        "Active · Game detected" => "Aktiv · Spiel erkannt",
+        "Always enabled in Medal theme" => "Im Medal-Design immer aktiv",
+        "Apply" => "Anwenden",
+        "Auto Clip is off (click to turn on)" => "Auto-Clip ist aus (zum Einschalten klicken)",
+        "Auto Clip is paused while Replay is off (click to turn off)" => "Auto-Clip pausiert, solange Replay aus ist (zum Ausschalten klicken)",
+        "Auto Paused" => "Auto pausiert",
+        "Auto Ready" => "Auto bereit",
+        "Clipped!" => "Geclippt!",
+        "Connecting to daemon" => "Verbindung zum Daemon",
+        "Desktop Capture" => "Desktop-Aufnahme",
+        "Encoding" => "Kodierung",
+        "Game detected · Replay Off" => "Spiel erkannt · Replay aus",
+        "Import" => "Importieren",
+        "Never" => "Nie",
+        "Optional secret..." => "Optionales Secret...",
+        "Paste client ID..." => "Client-ID einfügen...",
+        "RECORD WITH REWIND" => "MIT REWIND AUFNEHMEN",
+        "Starting the capture engine…" => "Aufnahme-Engine startet…",
+        "Still waiting for rewind-daemon; it may need a restart" => "Warte noch auf rewind-daemon, eventuell ist ein Neustart nötig",
+        "Still waiting for rewind-daemon…" => "Warte noch auf rewind-daemon…",
         "Copy Video" => "Video kopieren",
         "Discord 20MB" => "Discord 20MB",
         "Export preset" => "Export-Vorlage",
@@ -123,12 +360,33 @@ fn tr_de(en: &str) -> Option<&'static str> {
         "Isolate Discord or comms app onto Track 3 (excluded from Game Audio)" => "Discord/Comms auf Spur 3 isolieren (aus Spiel-Audio entfernt)",
         "Music / Media Track" => "Musik- / Medien-Spur",
         "Isolate music or browser onto Track 4 (excluded from Game Audio)" => "Musik/Browser auf Spur 4 isolieren (aus Spiel-Audio entfernt)",
+        "Custom Audio Tracks" => "Eigene Tonspuren",
+        "Add Track" => "Spur hinzufügen",
+        "Add up to 4 extra app tracks (~11 MB/min RAM each while playing)" => "Bis zu 4 weitere App-Spuren hinzufügen (~11 MB/Min. RAM pro aktiver Spur)",
+        "Maximum 4 custom audio tracks" => "Maximal 4 eigene Tonspuren",
+        "Isolate app onto its own audio track (excluded from Game Audio)" => "App auf eigener Tonspur isolieren (aus Spiel-Audio entfernt)",
+        "MKV keeps extra tracks in Rewind Mix only" => "MKV speichert zusätzliche Spuren nur im Rewind-Mix",
+        "Already used by another track (will stay silent)" => "Bereits in einer anderen Spur belegt (bleibt stumm)",
+        "Remove track" => "Spur entfernen",
+        "Rename track" => "Spur umbenennen",
+        "Stop recording to remove track" => "Aufnahme stoppen, um Spur zu entfernen",
         "Audio Diagnostics Log" => "Audio-Diagnoseprotokoll",
         "Logs WASAPI endpoints, formats, and packet stats to audio_diag.log" => "Protokolliert WASAPI-Geräte, Formate und Pakete in audio_diag.log",
         "Open Audio Log" => "Audio-Log öffnen",
         "Save Instant Replay" => "Sofort-Replay speichern",
         "Toggle Microphone" => "Mikrofon umschalten",
         "Add Bookmark" => "Lesezeichen setzen",
+        "Remove Bookmark" => "Lesezeichen entfernen",
+        "Bookmark" => "Lesezeichen",
+        "Bookmarks" => "Lesezeichen",
+        "Bookmark added" => "Lesezeichen hinzugefügt",
+        "Bookmark removed" => "Lesezeichen entfernt",
+        "Marker removed" => "Markierung entfernt",
+        "Markers" => "Markierungen",
+        "Click to jump · Right-click to remove" => "Klicken zum Springen · Rechtsklick zum Entfernen",
+        "Video copied to clipboard" => "Video in die Zwischenablage kopiert",
+        "Could not copy edited video" => "Bearbeitetes Video konnte nicht kopiert werden",
+        "Marker limit reached" => "Markierungslimit erreicht",
         "Toggle Instant Replay" => "Sofort-Replay umschalten",
         "Turn instant replay buffer on or off" => "Sofort-Replay-Puffer ein- oder ausschalten",
         "Clips Folder" => "Clip-Ordner",
@@ -713,6 +971,7 @@ fn tr_de(en: &str) -> Option<&'static str> {
         "Open Instagram" => "Instagram öffnen",
         "Created the new UI, the refreshed UI design and the website" => "Hat die neue Oberfläche, das aufgefrischte Design und die Website gestaltet",
         "Special thank you for their contribution" => "Besonderer Dank für die Mitarbeit",
+        "Egyptian Arabic translation" => "Übersetzung in ägyptisches Arabisch",
         "Project" => "Projekt",
         "Credits" => "Mitwirkende",
         "Creator" => "Entwickler",
@@ -773,12 +1032,465 @@ fn tr_de(en: &str) -> Option<&'static str> {
         "Too long to encode (max 10 min) — trim first or use Original Quality" => "Zu lang (max. 10 Min.). Erst kürzen oder Originalqualität nutzen",
         "Export cancelled" => "Export abgebrochen",
         "Could not open this background video. Pick another file." => "Dieses Hintergrundvideo lässt sich nicht öffnen. Wähle eine andere Datei.",
+        "Allow Overlapping Clips" => "Überlappende Clips erlauben",
+        "Keep the full clip length even if you clip again right after" => "Volle Cliplänge behalten, auch wenn du kurz danach erneut clipst",
+        "Mark Kills Only (Don't Auto-Save)" => "Nur Kills markieren (nicht automatisch speichern)",
+        "Add kill markers to your manual clips and recordings without saving clips automatically" => "Fügt manuellen Clips und Aufnahmen Kill-Markierungen hinzu, ohne automatisch zu speichern",
+        "Paused, replay and recording are off" => "Pausiert, Replay und Aufnahme sind aus",
+        "Auto-Clip only marks kills" => "Auto-Clip markiert nur Kills",
+        "LoL Live Client API not reachable" => "LoL Live Client API nicht erreichbar",
+        "Problem Report" => "Problembericht",
+        "Support" => "Hilfe & Diagnose",
+        "Copies system, GPU, monitor, settings, and recent warnings with paths and private names removed" => "Kopiert System, GPU, Monitor, Einstellungen und letzte Warnungen ohne Pfade oder private Namen",
+        "Copy Problem Report" => "Problembericht kopieren",
+        "Problem report copied to clipboard" => "Problembericht in die Zwischenablage kopiert",
+        "Switched recording to 60 fps" => "Aufnahme auf 60 fps umgestellt",
+        "Switched recording to 90 fps" => "Aufnahme auf 90 fps umgestellt",
+        "Switched codec to H.264" => "Codec auf H.264 umgestellt",
+        "Recording performance adjusted" => "Aufnahmeleistung angepasst",
+        "The video encoder can't keep up. Recording at {} fps. Next try at {} fps in {}s." => "Der Video-Encoder kommt nicht hinterher. Aufnahme läuft mit {} fps. Nächster Versuch mit {} fps in {}s.",
+        "The video encoder can't keep up. Recording at {} fps." => "Der Video-Encoder kommt nicht hinterher. Aufnahme läuft mit {} fps.",
+        "Retry {} fps" => "Nochmal {} fps",
+        "Keep {} fps" => "{} fps behalten",
+        "Trying {} fps..." => "Versuche {} fps...",
+        "Keeping {} fps" => "Bleibe bei {} fps",
+        "Switch to 60 fps" => "Auf 60 fps wechseln",
+        "Try 90 fps" => "90 fps testen",
+        "Try H.264" => "H.264 testen",
+        "Switch to H.264" => "Auf H.264 wechseln",
+        "Needs HEVC Video Extensions to play back" => "Benötigt HEVC-Videoerweiterungen zur Wiedergabe",
+        "HEVC Playback Extension Missing" => "HEVC-Wiedergabeerweiterung fehlt",
+        "Windows needs HEVC Video Extensions to play H.265 clips. New clips in H.264 play without them." => "Windows braucht für H.265-Clips die HEVC-Videoerweiterungen. Neue Clips in H.264 laufen auch ohne.",
+        "Dismiss" => "Schließen",
+        "MARKS" => "MARK.",
+        "Microphone Mode" => "Mikrofonmodus",
+        "Record microphone continuously or only while holding a key" => "Mikrofon dauerhaft oder nur beim Halten einer Taste aufnehmen",
+        "Open Mic" => "Offenes Mikro",
+        "Push to Talk" => "Push-to-Talk",
+        "Hold this key or Mouse 3/4/5 to record your microphone" => "Diese Taste oder Maus 3/4/5 halten, um das Mikrofon aufzunehmen",
+        "No key set. Microphone stays silent while Push to Talk is on." => "Keine Taste gesetzt. Das Mikrofon bleibt bei Push-to-Talk stumm.",
+        "Only works while Microphone Mode is set to Push to Talk" => "Wirkt nur, wenn der Mikrofonmodus auf Push-to-Talk steht",
+        "Also bound to" => "Auch belegt mit",
+        "Keyboard or Mouse 3/4/5 · Esc for no hotkey" => "Tastatur oder Maus 3/4/5 · Esc für keinen Hotkey",
+        "Mic PTT" => "Mikro PTT",
+        "PTT Live" => "PTT Aktiv",
+        "Push to Talk active (click to mute)" => "Push-to-Talk aktiv (Klick zum Stummschalten)",
+        "Push to Talk ready (click to mute)" => "Push-to-Talk bereit (Klick zum Stummschalten)",
+        "Daemon RAM:" => "RAM des Dienstes:",
+        "Constant target bitrate for CBR streams" => "Konstante Ziel-Bitrate für CBR",
+        "Auto-scales playback & pauses heavy UI effects on weak GPUs or battery" => "Passt die Wiedergabe an und pausiert aufwendige Effekte bei schwacher GPU oder Akku",
+        "Instant replay buffer duration synced with the top command bar" => "Länge des Instant-Replay-Puffers, abgeglichen mit der oberen Leiste",
+        "Instant" => "Sofort",
+        "5 seconds" => "5 Sekunden",
+        "10 seconds" => "10 Sekunden",
+        "15 seconds" => "15 Sekunden",
+        "Off · 0% overhead" => "Aus · 0 % Mehrlast",
+        "Disables Windows' built-in Win+Shift+S shortcut (sign out or restart Explorer once to apply)" => "Schaltet das Windows-Kürzel Win+Shift+S ab (einmal abmelden oder Explorer neu starten)",
+        "Automatically switch from Desktop capture to game capture when a game launches" => "Wechselt beim Start eines Spiels automatisch von Desktop- zu Spielaufnahme",
+        "Automatically save short clips when big moments happen in supported games" => "Speichert automatisch kurze Clips bei großen Momenten in unterstützten Spielen",
+        "Auto Clip is off. Turn it on above to enable triggers and customize game rules." => "Auto Clip ist aus. Schalte es oben ein, um Auslöser und Spielregeln anzupassen.",
+        "Loud Moment Detection (Extra Trigger)" => "Erkennung lauter Momente (Zusatz-Auslöser)",
+        "Also save clips on loud audio spikes for games that have their own event detection" => "Speichert auch bei lauten Tonspitzen in Spielen mit eigener Ereigniserkennung",
+        "Uses Riot's official local event API" => "Nutzt die offizielle lokale Ereignis-API von Riot",
+        "Reads local game log files automatically" => "Liest lokale Protokolldateien des Spiels automatisch",
+        "Automatic" => "Automatisch",
+        "{} games" => "{} Spiele",
+        "Showing {} of {}" => "{} von {} angezeigt",
+        "Group back-to-back kills or plays within this time into one clip (default: 12s)" => "Fasst Kills oder Aktionen in dieser Zeit zu einem Clip zusammen (Standard: 12 s)",
+        "Minimum pause after saving an Auto Clip before starting another (default: 15s)" => "Mindestpause nach einem Auto Clip bis zum nächsten (Standard: 15 s)",
+        "Optional PNG/JPG/GIF or looping MP4/MOV behind Fluent UI" => "Optional: PNG/JPG/GIF oder MP4/MOV in Schleife als Hintergrund",
+        "Choose a Background Picture above to enable auto palette" => "Wähle oben ein Hintergrundbild, um die automatische Palette zu nutzen",
+        "Choose a Background Picture first" => "Wähle zuerst ein Hintergrundbild",
+        "Windows 11 Accent Color" => "Windows-11-Akzentfarbe",
+        "Themes active indicators, buttons, storage ring, and Mica glow" => "Färbt aktive Anzeigen, Schaltflächen, Speicherring und Mica-Schein",
+        "Automatically start desktop capture when Rewind starts (otherwise waits for a game or Desktop)" => "Startet die Desktop-Aufnahme mit Rewind (sonst wartet Rewind auf ein Spiel oder den Desktop)",
+        "Current: {}" => "Aktuell: {}",
+        "Go to Clipping Settings" => "Zu den Clip-Einstellungen",
+        "H.264 120fps may drop frames on this GPU; HEVC/AV1 recommended" => "H.264 mit 120 fps kann auf dieser GPU Bilder auslassen; HEVC/AV1 empfohlen",
+        "Custom..." => "Benutzerdefiniert...",
+        "Larger files and higher replay memory use" => "Größere Dateien und höherer Replay-Speicherverbrauch",
+        "Your GPU can record up to ~{} fps at {} with {}. Higher rates may drop frames." => "Deine GPU schafft bis zu ca. {} fps bei {} mit {}. Höhere Raten können Bilder auslassen.",
+        "Use {} fps" => "{} fps nutzen",
+        "Your display runs at {} Hz. Higher frame rates make bigger files, not smoother clips." => "Dein Monitor läuft mit {} Hz. Höhere Bildraten machen größere Dateien, keine flüssigeren Clips.",
+        "Match {} Hz" => "An {} Hz anpassen",
+        "Your GPU may struggle with {} using {}. Try a lower resolution." => "Deine GPU könnte bei {} mit {} an ihre Grenzen stoßen. Probiere eine niedrigere Auflösung.",
+        "This display runs at {} Hz. Higher frame rates make bigger files, not smoother clips." => "Dieser Monitor läuft mit {} Hz. Höhere Bildraten machen größere Dateien, keine flüssigeren Clips.",
+        "Above display refresh rate" => "Über der Bildwiederholrate",
+        "Another copy of Rewind is already running. Quit it from its tray icon, then open this one again." => "Eine andere Instanz von Rewind läuft bereits. Beende sie über das Tray-Symbol und öffne diese erneut.",
+        "Exports are saved to {} and copied to the clipboard." => "Exporte werden in {} gespeichert und in die Zwischenablage kopiert.",
+        "Second Save Clip" => "Zweiter Clip-Hotkey",
+        "Optional second hotkey with its own clip length" => "Optionaler zweiter Hotkey mit eigener Clip-Länge",
+        "Release to bind alone, or press another key" => "Loslassen zum alleinigen Belegen oder weitere Taste drücken",
+        "3 minutes" => "3 Minuten",
+        "Optional key for wide game covers; game icons and Discord status work automatically via Discord and Steam" => "Optionaler Schlüssel für breite Spielcover; Spielsymbole und Discord-Status funktionieren automatisch über Discord und Steam",
+        "Optional: paste a free API key from steamgriddb.com/profile/preferences/api to download wide game cover banners. Game icons and Discord status already work automatically via Discord and Steam." => "Optional: Füge einen kostenlosen API-Schlüssel von steamgriddb.com/profile/preferences/api ein, um breite Spielcover herunterzuladen. Spielsymbole und Discord-Status funktionieren bereits automatisch über Discord und Steam.",
+        "Stretch Recording to 16:9" => "Aufnahme auf 16:9 strecken",
+        "Stretch 4:3 or 16:10 Native captures to 16:9 inside saved clips (plays stretched everywhere)" => "Streckt 4:3- oder 16:10-Nativaufnahmen direkt in gespeicherten Clips auf 16:9 (überall gestreckt abspielbar)",
+        "Fixed resolution presets already output 16:9; only applies to Native resolution" => "Feste Auflösungsstufen sind bereits 16:9; gilt nur für die native Auflösung",
+        "Share Settings" => "Einstellungen teilen",
+        "Copy a code or theme file to share your setup." => "Kopiere einen Code oder eine Theme-Datei, um dein Setup zu teilen.",
+        "Theme & Colors" => "Theme & Farben",
+        "Theme, accent color, blur, brightness, and auto-palette" => "Theme, Akzentfarbe, Unschärfe, Helligkeit und Auto-Palette",
+        "Local wallpapers are included in .rewindtheme files (not text codes)" => "Lokale Hintergründe werden in .rewindtheme-Dateien gespeichert (nicht in Textcodes)",
+        "Include your background image or video" => "Hintergrundbild oder -video einbeziehen",
+        "Overlay & Keystrokes" => "Overlay & Tastenanzeige",
+        "Popup style, position, and keystroke overlay settings" => "Popup-Stil, Position und Tastenanzeige",
+        "Video & Clipping" => "Video & Clips",
+        "Resolution, FPS, codec, quality, clip length, and stretch" => "Auflösung, FPS, Codec, Qualität, Cliplänge und Streckung",
+        "Clip, recording, replay, mic, and snipping shortcuts" => "Clip-, Aufnahme-, Replay-, Mikrofon- und Screenshot-Tasten",
+        "Share Code or Theme File" => "Share-Code oder Theme-Datei",
+        "Secrets, folders, and audio devices are never included" => "Schlüssel, Ordner und Audiogeräte werden nie geteilt",
+        "Copy Code" => "Code kopieren",
+        "Export .rewindtheme" => ".rewindtheme exportieren",
+        "Paste Share Code" => "Share-Code einfügen",
+        "Paste an RWD1:... code or import a .rewindtheme file" => "Füge einen RWD1:...-Code ein oder importiere eine .rewindtheme-Datei",
+        "Paste RWD1:... code" => "RWD1:...-Code einfügen",
+        "Import .rewindtheme" => ".rewindtheme importieren",
+        "Undo Last Import" => "Letzten Import rückgängig",
+        "Share code copied to clipboard" => "Share-Code in die Zwischenablage kopiert",
+        "Code copied (use Export .rewindtheme to include your local wallpaper)" => "Code kopiert (nutze .rewindtheme exportieren für dein lokales Hintergrundbild)",
+        "Theme file exported" => "Theme-Datei exportiert",
+        "Reverted to previous settings" => "Vorherige Einstellungen wiederhergestellt",
+        "Wallpaper" => "Hintergrund",
+        "Wallpaper:" => "Hintergrund:",
+        "Save Clip (Second Key)" => "Clip speichern (Zweite Taste)",
+        "Keystroke Input" => "Eingabe-Anzeige",
+        "Controller Symbols" => "Controller-Symbole",
+        "Choose whether clips show keyboard, controller, or switch automatically" => "Wähle, ob Clips Tastatur, Controller oder automatisch wechseln",
+        "Button icons shown on the controller overlay" => "Tastensymbole für das Controller-Overlay",
+        "Keyboard & mouse" => "Tastatur & Maus",
+        "Controller" => "Controller",
+        "Xbox" => "Xbox",
+        "PlayStation" => "PlayStation",
+        "Play / Pause" => "Abspielen / Pause",
+        "Prev / Next Clip" => "Vorheriger / Nächster Clip",
+        "Seek" => "Spulen",
+        "Switch Tab" => "Tab wechseln",
+        "Section" => "Bereich",
+        "Sections" => "Bereiche",
+        "Move" => "Bewegen",
+        "Open" => "Öffnen",
+        "Cloud Storage (Optional)" => "Cloud-Speicher (Optional)",
+        "Off by default. Connect your own Google Drive for 1-click playable links." => "Standardmäßig aus. Verbinde dein eigenes Google Drive für abspielbare 1-Klick-Links.",
+        "Every upload (including automatic uploads) creates a link anyone with the link can open. When you delete a clip, Rewind asks about its Google Drive copy." => "Jeder Upload (auch automatische) erstellt einen Link, den jeder mit dem Link öffnen kann. Wenn du einen Clip löschst, fragt Rewind nach seiner Kopie auf Google Drive.",
+        "Account Status" => "Kontostatus",
+        "Connected" => "Verbunden",
+        "Not connected" => "Nicht verbunden",
+        "Connect" => "Verbinden",
+        "Disconnect" => "Trennen",
+        "Save Secret" => "Schlüssel speichern",
+        "Auto-Upload New Clips" => "Neue Clips automatisch hochladen",
+        "Uploads new clips automatically while idle (pauses while gaming or recording)" => "Lädt neue Clips im Leerlauf automatisch hoch (pausiert beim Spielen oder Aufnehmen)",
+        "Auto-Delete Local Copy" => "Lokale Kopie automatisch löschen",
+        "Moves local file to Recycle Bin only after verified upload (skips Favorites)" => "Verschiebt lokale Datei erst nach geprüftem Upload in den Papierkorb (schützt Favoriten)",
+        "Auto-Delete Cloud Copy" => "Cloud-Kopie automatisch löschen",
+        "Removes old cloud copies when local copy still exists (skips Favorites)" => "Entfernt alte Cloud-Kopien, solange die lokale Kopie existiert (schützt Favoriten)",
+        "Immediately" => "Sofort",
+        "1 day" => "1 Tag",
+        "7 days" => "7 Tage",
+        "30 days" => "30 Tage",
+        "90 days" => "90 Tage",
+        "Cloud" => "Cloud",
+        "Cloud Only" => "Nur Cloud",
+        "Upload" => "Hochladen",
+        "Copy Link" => "Link kopieren",
+        "Upload & Copy Link" => "Hochladen & Link kopieren",
+        "Copy Cloud Link" => "Cloud-Link kopieren",
+        "Open Cloud Link" => "Cloud-Link öffnen",
+        "Uploaded & link copied" => "Hochgeladen & Link kopiert",
+        "Cloud link copied" => "Cloud-Link kopiert",
+        "Connecting..." => "Verbinden...",
+        "Uploading clip..." => "Clip wird hochgeladen...",
+        "Google Client Secret" => "Google-Client-Geheimnis",
+        "Remove from Google Drive" => "Von Google Drive entfernen",
+        "Remove from Google Drive?" => "Von Google Drive entfernen?",
+        "The shared link stops working and the clip stays on your PC. This can't be undone." => "Der geteilte Link funktioniert dann nicht mehr. Der Clip bleibt auf deinem PC. Das lässt sich nicht rückgängig machen.",
+        "Delete clip?" => "Clip löschen?",
+        "Delete {} clips?" => "{} Clips löschen?",
+        "Also delete from Google Drive" => "Auch von Google Drive löschen",
+        "Only from this PC" => "Nur von diesem PC",
+        "Only from Google Drive" => "Nur von Google Drive",
+        "From this PC and Google Drive" => "Von diesem PC und Google Drive",
+        "Deleting the Google Drive copy also breaks its shared link. That can't be undone." => "Wenn du die Kopie auf Google Drive löschst, funktioniert auch ihr geteilter Link nicht mehr. Das lässt sich nicht rückgängig machen.",
+        "This clip is only on Google Drive. Deleting it there removes your last copy for good." => "Dieser Clip ist nur auf Google Drive. Wenn du ihn dort löschst, ist deine letzte Kopie endgültig weg.",
+        "Some of these clips are only on Google Drive. Deleting them there removes your last copy for good." => "Einige dieser Clips sind nur auf Google Drive. Wenn du sie dort löschst, ist deine letzte Kopie endgültig weg.",
+        "Deleting from Google Drive..." => "Wird von Google Drive gelöscht...",
+        "Deleted from Google Drive" => "Von Google Drive gelöscht",
+        "This clip is busy. Try again." => "Dieser Clip wird gerade verwendet. Versuche es erneut.",
+        "This clip is not on Google Drive" => "Dieser Clip ist nicht auf Google Drive",
+        "This clip is missing on your PC, so its Google Drive copy was kept" => "Dieser Clip fehlt auf deinem PC. Die Kopie auf Google Drive wurde deshalb behalten.",
+        "Another cloud action is already running" => "Eine andere Cloud-Aktion läuft bereits",
+        "PS5" => "PS5",
+        "PS4" => "PS4",
+        "Generic" => "Standard",
+        "Select All" => "Alle auswählen",
+        "All clips are missing from your clips folder" => "Alle Clips fehlen in deinem Clips-Ordner",
+        "Includes favorites; cloud-only clips are kept." => "Enthält Favoriten; reine Cloud-Clips bleiben erhalten.",
+        "Remove missing clips" => "Fehlende Clips entfernen",
+        "Custom app key (Advanced)" => "Eigener App-Schlüssel (Erweitert)",
+        "Minimum Kills to Clip" => "Mindest-Kills pro Clip",
+        "Only save kill clips when you reach at least this many kills in one burst" => "Speichert Kill-Clips erst ab dieser Anzahl Kills in einer Serie",
+        "Every Kill (1+)" => "Jeder Kill (1+)",
+        "Double Kill (2+)" => "Doppel-Kill (2+)",
+        "Triple Kill (3+)" => "Dreifach-Kill (3+)",
+        "4K (4+)" => "4K (4+)",
+        "Ace (5+)" => "Ass (5+)",
+        "Share Code" => "Teilen-Code",
+        "Copy a short code to share your setup." => "Kopiere einen kurzen Code, um deine Einstellungen zu teilen.",
+        "Paste an RWD1:... code to preview and apply" => "Füge einen RWD1:...-Code ein, um ihn anzuzeigen und anzuwenden",
+        "Controller connected" => "Controller verbunden",
+        "Open / Close Rewind" => "Rewind öffnen / schließen",
+        "Hold the controller buttons briefly" => "Controllertasten kurz halten",
+        "Press 2 or 3 buttons together" => "2 oder 3 Tasten gleichzeitig drücken",
+        "Press one or more buttons" => "Eine oder mehrere Tasten drücken",
+        "B cancels, Y for no hotkey" => "B zum Abbrechen, Y zum Löschen",
+        "Use at least 2 buttons together" => "Mindestens 2 Tasten gleichzeitig drücken",
+        "Use at most 3 buttons together" => "Höchstens 3 Tasten gleichzeitig drücken",
+        "Rewind is open" => "Rewind ist geöffnet",
+        "An update is in progress" => "Ein Update läuft",
+        "An export is in progress" => "Ein Export läuft",
+        "An import or export is in progress" => "Ein Import oder Export läuft",
+        "Unselect" => "Abwählen",
+        "Options" => "Optionen",
+        "Page" => "Seite",
+        "Select part" => "Teil wählen",
+        "Delete part" => "Teil löschen",
+        "1s" => "1s",
+        "Trim" => "Trimmen",
+        "Frame" => "Bild",
+        "Scrub" => "Spulen",
+        "Marker" => "Marker",
+        "Tab" => "Tab",
+        "Scroll" => "Scrollen",
+        "Hold" => "Halten",
+        "Selected preset exceeds measured GPU budget; may drop frames" => "Die gewählte Stufe übersteigt die gemessene GPU-Leistung; Bilder können ausfallen",
+        "Local User" => "Lokaler Benutzer",
+        "Close Editor" => "Editor schließen",
+        "Split clip at playhead" => "Clip an der Abspielposition teilen",
+        "Click a segment below, then Delete Segment" => "Klicke unten auf einen Abschnitt, dann auf Abschnitt löschen",
+        "Click a split clip or audio segment below, then Mute Segment" => "Klicke unten auf einen Clip- oder Tonabschnitt, dann auf Stummschalten",
+        "CLIP TITLE" => "CLIP-TITEL",
+        "GAME" => "SPIEL",
+        "CREATED" => "ERSTELLT",
+        "FILE LOCATION" => "SPEICHERORT",
+        "On Device" => "Auf dem Gerät",
+        "Exit" => "Beenden",
+        "Update Required" => "Update erforderlich",
+        "A newer Rewind release ({}) is available on GitHub (installed: v{}). Update to continue." => "Auf GitHub gibt es eine neuere Rewind-Version ({}, installiert: v{}). Aktualisiere, um fortzufahren.",
+        "Includes latest capture, audio/video sync, and stability fixes." => "Enthält aktuelle Korrekturen für Aufnahme, Bild-Ton-Abgleich und Stabilität.",
+        "Downloading Installer..." => "Installer wird geladen...",
+        "Exporting {}... {}%" => "{} wird exportiert... {}%",
+        "{} exceeds this GPU encoder's capacity; frames may drop" => "{} übersteigt die Leistung dieses GPU-Encoders; Bilder können ausfallen",
+        "Exit Fullscreen (Esc)" => "Vollbild beenden (Esc)",
+        "Fullscreen (F)" => "Vollbild (F)",
+        "Share Clip" => "Clip teilen",
+        "Loading" => "Lädt",
+        "+ {} more clip(s)" => "+ {} weitere Clips",
+        "Import ({})" => "Importieren ({})",
+        "Native · 120" => "Nativ · 120",
+        "Auto (GPU Vendor)" => "Auto (GPU-Hersteller)",
+        "CQP (Quality)" => "CQP (Qualität)",
+        "AV1 (Hardware)" => "AV1 (Hardware)",
+        "Daemon is back online" => "Der Dienst läuft wieder",
+        "Copied {} clips to folder" => "{} Clips in den Ordner kopiert",
+        "Copied {} clips, {} failed" => "{} Clips kopiert, {} fehlgeschlagen",
+        "Export failed: {}" => "Export fehlgeschlagen: {}",
+        "Encoding for {}..." => "Kodierung für {}...",
+        "Exporting under {} MB at {}p{} — longer clip, quality reduced" => "Export unter {} MB mit {}p{} — längerer Clip, geringere Qualität",
+        "Discord clip ready ({} MB) — press Ctrl+V in Discord" => "Discord-Clip fertig ({} MB) — in Discord Strg+V drücken",
+        "Export ready ({} MB) — press Ctrl+V" => "Export fertig ({} MB) — Strg+V drücken",
+        "Export saved ({} MB): {}" => "Export gespeichert ({} MB): {}",
+        "CLIP LENGTH" => "CLIP-LÄNGE",
+        "Update Now" => "Jetzt aktualisieren",
+        "Import Selected" => "Auswahl importieren",
+        "Browse Folder" => "Ordner wählen",
+        "Select detected folders to copy or move into your Rewind library." => "Wähle gefundene Ordner zum Kopieren oder Verschieben in deine Rewind-Bibliothek.",
+        "Custom Folder" => "Eigener Ordner",
+        "CBR (Bitrate)" => "CBR (Bitrate)",
+        "Video Bitrate (CBR)" => "Video-Bitrate (CBR)",
+        "Disk" => "Datenträger",
+        "Search: \"{}\"" => "Suche: \"{}\"",
+        "Low" => "Niedrig",
+        "Pickiest: only huge, sustained audio spikes trigger a clip" => "Am strengsten: nur sehr laute, anhaltende Audiospitzen lösen einen Clip aus",
+        "Balanced: strong audio spikes trigger a clip, smaller spikes are ignored" => "Ausgewogen: starke Audiospitzen lösen einen Clip aus, kleinere werden ignoriert",
+        "Most sensitive: smaller or shorter audio spikes trigger more clips" => "Am empfindlichsten: auch kleinere oder kürzere Audiospitzen lösen Clips aus",
+        "Russian translation" => "Russische Übersetzung",
+        "French translation" => "Französische Übersetzung",
+        "Clip Saved" => "Clip gespeichert",
+        "Saved the last {}s" => "Letzte {} s gespeichert",
+        "Saved the last {}m" => "Letzte {} min gespeichert",
+        "{}s · {} MB" => "{} s · {} MB",
+        "Capturing {}s post-clip..." => "Nimmt noch {} s auf...",
+        "Recording Started" => "Aufnahme gestartet",
+        "Recording Stopped" => "Aufnahme gestoppt",
+        "The disk stopped accepting data" => "Der Datenträger nimmt keine Daten mehr an",
+        "The disk is almost full" => "Der Datenträger ist fast voll",
+        "Open Rewind" => "Rewind öffnen",
+        "Save Clip Now" => "Clip jetzt speichern",
+        "Start Recording" => "Aufnahme starten",
+        "Toggle Replay On/Off" => "Replay ein-/ausschalten",
+        "Exit Rewind Daemon" => "Rewind-Dienst beenden",
+        "Rewind Instant Replay (Running in Tray)" => "Rewind Sofort-Replay (läuft im Infobereich)",
+        "Region" => "Bereich",
+        "Window" => "Fenster",
+        "Display" => "Bildschirm",
+        "Rewind Clip Save Failed" => "Rewind konnte den Clip nicht speichern",
+        "Recording not saved" => "Aufnahme nicht gespeichert",
+        "Recording ends early" => "Aufnahme endet zu früh",
+        "Snipping Tool Error" => "Fehler im Snipping-Tool",
+        "Snipping Tool is disabled in Settings" => "Das Snipping-Tool ist in den Einstellungen ausgeschaltet",
+        "Snipping Tool (rewind-snip.exe) is missing from the installation folder. Re-run the installer to repair." => "Das Snipping-Tool (rewind-snip.exe) fehlt im Installationsordner. Starte das Setup erneut, um es zu reparieren.",
+        "Replay is Off — turn Replay On to save clips." => "Replay ist aus — schalte Replay ein, um Clips zu speichern.",
+        "No capture source active — launch a game or select Desktop." => "Keine Aufnahmequelle aktiv — starte ein Spiel oder wähle Desktop.",
+        "No game/desktop keyframe captured yet. Turn Replay On while a game or display is active." => "Noch kein Bild vom Spiel oder Desktop aufgenommen. Schalte Replay ein, während ein Spiel oder Bildschirm aktiv ist.",
+        "Save already in progress" => "Speichern läuft bereits",
+        "Saving clip..." => "Clip wird gespeichert...",
+        "Clip save failed: {}" => "Clip nicht gespeichert: {}",
+        "Save failed: {}" => "Speichern fehlgeschlagen: {}",
+        "Save skipped: {}" => "Speichern übersprungen: {}",
+        "Voice clip skipped: {}" => "Sprach-Clip übersprungen: {}",
+        "Auto-clip skipped ({}): {}" => "Auto-Clip übersprungen ({}): {}",
+        "Saved clip: {}" => "Clip gespeichert: {}",
+        "Saved edits to {}" => "Änderungen gespeichert in {}",
+        "Exported edited clip: {}" => "Bearbeiteter Clip exportiert: {}",
+        "Saved {}" => "Gespeichert: {}",
+        "Renamed clip to {}" => "Clip umbenannt in {}",
+        "Clip renamed" => "Clip umbenannt",
+        "Clip deleted (Undo available)" => "Clip gelöscht (rückgängig möglich)",
+        "Clip restored" => "Clip wiederhergestellt",
+        "Source clip not found" => "Original-Clip nicht gefunden",
+        "Clip not found" => "Clip nicht gefunden",
+        "Title cannot be empty" => "Der Titel darf nicht leer sein",
+        "Clip file is missing on disk" => "Die Clip-Datei fehlt auf dem Datenträger",
+        "Capture source updated" => "Aufnahmequelle geändert",
+        "Settings applied" => "Einstellungen übernommen",
+        "Test toast triggered" => "Test-Einblendung gesendet",
+        "Clips folder updated" => "Clip-Ordner geändert",
+        "Cannot shut down while a recording is in progress" => "Beenden nicht möglich, solange eine Aufnahme läuft",
+        "Imported {} clip(s) — library refresh failed, see log" => "{} Clip(s) importiert — Bibliothek nicht aktualisiert, siehe Protokoll",
+        "Imported {} clip(s) ({} already present)" => "{} Clip(s) importiert ({} schon vorhanden)",
+        "Imported {} clip(s) into Rewind" => "{} Clip(s) in Rewind importiert",
+        "Library updated: {} missing clip(s) removed" => "Bibliothek aktualisiert: {} fehlende Clip(s) entfernt",
+        "Low disk space: {} MB free, need {} MB (incl. 500 MB reserve)" => "Wenig Speicherplatz: {} MB frei, {} MB nötig (inkl. 500 MB Reserve)",
+        "Not enough free disk space to record ({} MB free; need 2048 MB)" => "Zu wenig Speicherplatz für die Aufnahme ({} MB frei; 2048 MB nötig)",
+        "Storage quota cleanup failed: {}" => "Aufräumen des Speichers fehlgeschlagen: {}",
+        "Stopping recording..." => "Aufnahme wird gestoppt...",
+        "Stopping recording ({})..." => "Aufnahme wird gestoppt ({})...",
+        "Recording started: {}" => "Aufnahme gestartet: {}",
+        "Recording started ({})" => "Aufnahme gestartet ({})",
+        "{} was closed" => "{} wurde geschlossen",
+        "Recording stopped: {}" => "Aufnahme gestoppt: {}",
+        "Recording saved: {}" => "Aufnahme gespeichert: {}",
+        "Recording saved, but it ends early: {} ({})" => "Aufnahme gespeichert, endet aber zu früh: {} ({})",
+        "Recording not saved: {}. Rewind tries again when it starts" => "Aufnahme nicht gespeichert: {}. Rewind versucht es beim nächsten Start erneut",
+        "Recording dropped {} packet(s) — disk was too slow" => "Aufnahme hat {} Paket(e) verloren — Datenträger war zu langsam",
+        "Recovered recording: {}" => "Aufnahme wiederhergestellt: {}",
+        "Recording not recovered yet: {}" => "Aufnahme noch nicht wiederhergestellt: {}",
+        "Instant Replay enabled" => "Sofort-Replay eingeschaltet",
+        "Instant Replay paused" => "Sofort-Replay pausiert",
+        "Instant Replay turned On (hotkey)" => "Sofort-Replay eingeschaltet (Tastenkürzel)",
+        "Instant Replay turned Off (hotkey)" => "Sofort-Replay ausgeschaltet (Tastenkürzel)",
+        "Auto-Clip enabled" => "Auto-Clip eingeschaltet",
+        "Auto-Clip disabled" => "Auto-Clip ausgeschaltet",
+        "Microphone muted" => "Mikrofon stummgeschaltet",
+        "Microphone unmuted" => "Mikrofon eingeschaltet",
+        "Audio device disconnected — switched to default" => "Audiogerät getrennt — Standardgerät wird benutzt",
+        "Game audio: per-app capture unavailable, using system audio for this session" => "Spielton: Aufnahme pro App nicht möglich, Systemton wird benutzt",
+        "No hardware video encoder available for this codec" => "Kein Hardware-Encoder für diesen Codec verfügbar",
+        "HDR display detected — GPU HDR-to-SDR tone mapping active." => "HDR-Bildschirm erkannt — Farben werden für SDR umgerechnet.",
+        "Recording at {}x{}: the video encoder is too slow for {}x{} at {} fps" => "Aufnahme mit {}x{}: Der Encoder ist zu langsam für {}x{} bei {} fps",
+        "Recording at {}x{} — the capture source is smaller than {}" => "Aufnahme mit {}x{} — die Aufnahmequelle ist kleiner als {}",
+        "Using {} — your GPU encoder tops out at ~{} Mpix/s" => "Benutzt {} — dein GPU-Encoder schafft höchstens ~{} Mpix/s",
+        "Encoder capacity: ~{} Mpix/s — switched to {}" => "Encoder-Leistung: ~{} Mpix/s — umgestellt auf {}",
+        "Encoder capacity: ~{} Mpix/s" => "Encoder-Leistung: ~{} Mpix/s",
+        "Downloading neural speech model (~40 MB)..." => "Sprachmodell wird geladen (~40 MB)...",
+        "Voice model verification failed" => "Prüfung des Sprachmodells fehlgeschlagen",
+        "Microphone busy or unavailable — retrying" => "Mikrofon belegt oder nicht verfügbar — neuer Versuch",
+        "Microphone busy or unavailable" => "Mikrofon belegt oder nicht verfügbar",
+        "Select Rewind Clips Folder" => "Ordner für Rewind-Clips wählen",
+        "Export Selected Clips To Folder" => "Ausgewählte Clips in Ordner exportieren",
+        "Select Background Image (PNG / JPG)" => "Hintergrundbild wählen (PNG / JPG)",
+        "Select Game Executable (.exe)" => "Spieldatei wählen (.exe)",
+        "Select Custom Keybind Sound" => "Eigenen Tastenton wählen",
+        "Executable Files (*.exe)" => "Programme (*.exe)",
+        "Audio Files (*.wav;*.mp3;*.ogg;*.flac)" => "Audiodateien (*.wav;*.mp3;*.ogg;*.flac)",
+        "All Files (*.*)" => "Alle Dateien (*.*)",
+        "Just watched" => "Gerade angesehen",
+        "Picture Adjustments" => "Bildanpassungen",
+        "Customize popup" => "Popup anpassen",
+        "Game Recognition" => "Spielerkennung",
+        "Clip Timing" => "Clip-Timing",
+        "Integrations" => "Integrationen",
+        "Popup Notifications" => "Popup-Benachrichtigungen",
+        "Playback & Editing" => "Wiedergabe & Bearbeitung",
+        "Performance" => "Leistung",
+        "Troubleshooting" => "Fehlerbehebung",
+        "Default" => "Standard",
+        "Always on" => "Immer aktiv",
+        "Restart CS2 once" => "CS2 einmal neu starten",
+        "Auto Clip can then see your kills" => "Danach erkennt Auto Clip deine Kills",
+        "Restart Dota 2 once" => "Dota 2 einmal neu starten",
+        "First add -gamestateintegration to its Steam launch options" => "Füge zuerst -gamestateintegration zu den Steam-Startoptionen hinzu",
+        "Restart CS2 once to enable game events" => "Starte CS2 einmal neu, um Spielereignisse zu aktivieren",
+        "Restart Dota 2 with -gamestateintegration in its Steam launch options" => "Starte Dota 2 mit -gamestateintegration in den Steam-Startoptionen neu",
+        "Player Kill" => "Spieler-Kill",
         _ => return None,
     })
 }
 
 fn tr_el(en: &str) -> Option<&'static str> {
     Some(match en {
+        "Google Client ID" => "Google Client ID",
+        "OAuth desktop client ID (drive.file scope)" => "OAuth desktop client ID (πεδίο drive.file)",
+        "Optional; stored encrypted via Windows DPAPI" => "Προαιρετικό· αποθηκεύεται κρυπτογραφημένο με Windows DPAPI",
+        "Codec" => "Codec",
+        "Toggle Replay" => "Εναλλαγή Replay",
+        "Screenshot" => "Στιγμιότυπο",
+        "Nothing to share: turn on a category first" => "Δεν υπάρχει κάτι για κοινή χρήση: ενεργοποίησε πρώτα μια κατηγορία",
+        "This share code is damaged or incomplete" => "Αυτός ο κωδικός είναι κατεστραμμένος ή ελλιπής",
+        "This share code is too long" => "Αυτός ο κωδικός είναι πολύ μεγάλος",
+        "This is not a Rewind share code (it starts with RWD1:)" => "Αυτός δεν είναι κωδικός Rewind. Οι έγκυροι κωδικοί αρχίζουν με RWD1:",
+        "This theme file is damaged or not a Rewind theme" => "Αυτό το αρχείο θέματος είναι κατεστραμμένο ή δεν είναι θέμα Rewind",
+        "This theme file is too big" => "Αυτό το αρχείο θέματος είναι πολύ μεγάλο",
+        "A wallpaper from this PC does not fit in a code" => "Μια ταπετσαρία από αυτόν τον υπολογιστή δεν χωράει σε κωδικό",
+        "The cloud sign-in could not be saved" => "Η σύνδεση cloud δεν μπόρεσε να αποθηκευτεί",
+        "This key is not valid" => "Αυτό το κλειδί δεν είναι έγκυρο",
+        "Key saved" => "Το κλειδί αποθηκεύτηκε",
+        "Another upload is still running" => "Μια άλλη μεταφόρτωση εκτελείται ακόμα",
+        "Cloud storage is turned off" => "Η αποθήκευση στο cloud είναι απενεργοποιημένη",
+        "The uploaded clip is not complete. Try again." => "Το κλιπ που μεταφορτώθηκε δεν είναι πλήρες. Δοκίμασε ξανά.",
+        "The clip was deleted during the upload" => "Το κλιπ διαγράφηκε κατά τη μεταφόρτωση",
+        "The clip changed during the upload. Try again." => "Το κλιπ άλλαξε κατά τη μεταφόρτωση. Δοκίμασε ξανά.",
+        "Google Drive needs a Google client ID in Settings" => "Το Google Drive χρειάζεται ένα Google client ID στις Ρυθμίσεις",
+        "Google Drive is full" => "Το Google Drive είναι γεμάτο",
+        "The Google Drive sign-in is no longer valid. Connect again." => "Η σύνδεσή σου στο Google Drive δεν ισχύει πλέον. Συνδέσου ξανά.",
+        "Google Drive did not name the uploaded clip" => "Το Google Drive δεν έδωσε αναγνωριστικό για το κλιπ",
+        "Google Drive did not finish the upload" => "Το Google Drive δεν ολοκλήρωσε τη μεταφόρτωση",
+        "The connection to Google Drive was interrupted" => "Η σύνδεση με το Google Drive διακόπηκε",
+        "The upload was paused" => "Η μεταφόρτωση τέθηκε σε παύση",
+        "The connection to the cloud storage was interrupted" => "Η σύνδεση με τον χώρο cloud διακόπηκε",
+        "This cloud storage address is not valid" => "Αυτή η διεύθυνση cloud δεν είναι έγκυρη",
+        "The cloud storage address must start with https://" => "Η διεύθυνση cloud πρέπει να ξεκινά με https://",
+        "This cloud storage setting contains characters that are not allowed" => "Αυτή η ρύθμιση cloud περιέχει μη επιτρεπτούς χαρακτήρες",
+        "This clip is too large to upload" => "Αυτό το κλιπ είναι πολύ μεγάλο για μεταφόρτωση",
+        "The clip could not be read" => "Το κλιπ δεν μπόρεσε να διαβαστεί",
+        "The web browser could not be opened" => "Το πρόγραμμα περιήγησης δεν μπόρεσε να ανοίξει",
+        "The sign-in was cancelled" => "Η σύνδεση ακυρώθηκε",
+        "The sign-in took too long. Try again." => "Η σύνδεση άργησε πολύ. Δοκίμασε ξανά.",
+        "Failed to save cloud settings" => "Οι ρυθμίσεις cloud δεν αποθηκεύτηκαν",
+        "Cloud connect failed" => "Η σύνδεση με το cloud απέτυχε",
+        "Google Drive cannot find this clip in the connected account, so its link was kept" => "Το Google Drive δεν βρίσκει αυτό το κλιπ στον συνδεδεμένο λογαριασμό. Ο σύνδεσμος διατηρήθηκε.",
+        "{} refused the sign-in ({})" => "Το {} απέρριψε τη σύνδεση ({})",
+        "Upload failed" => "Η μεταφόρτωση απέτυχε",
+        "Delete failed" => "Η διαγραφή απέτυχε",
+        "Saving original quality export..." => "Αποθήκευση εξαγωγής αρχικής ποιότητας...",
+        "Windows could not protect the cloud sign-in: {}" => "Τα Windows δεν μπόρεσαν να προστατεύσουν τη σύνδεση cloud: {}",
+        "The cloud sign-in could not be saved: {}" => "Η σύνδεση cloud δεν μπόρεσε να αποθηκευτεί: {}",
+        "Connect {} first" => "Σύνδεσε πρώτα το {}",
+        "Google Drive refused the request ({})" => "Το Google Drive απέρριψε το αίτημα ({})",
+        "The clip could not be opened: {}" => "Το κλιπ δεν μπόρεσε να ανοίξει: {}",
+        "The sign-in could not start: {}" => "Η σύνδεση δεν μπόρεσε να ξεκινήσει: {}",
+        "The {} sign-in is no longer valid. Connect again." => "Η σύνδεση {} δεν ισχύει πια. Συνδέσου ξανά.",
         "Home" => "Αρχική",
         "All Clips" => "Όλα τα κλιπ",
         "Favorites" => "Αγαπημένα",
@@ -812,6 +1524,28 @@ fn tr_el(en: &str) -> Option<&'static str> {
         "Favorite" => "Αγαπημένο",
         "Favorited" => "Στα αγαπημένα",
         "Unfavorite" => "Αφαίρεση",
+        "Compress" => "Εξαγωγή",
+        "ON" => "ΑΝΟΙΧΤΟ",
+        "Active · Game detected" => "Ενεργό · Εντοπίστηκε παιχνίδι",
+        "Always enabled in Medal theme" => "Πάντα ενεργό στο θέμα Medal",
+        "Apply" => "Εφαρμογή",
+        "Auto Clip is off (click to turn on)" => "Τα αυτόματα κλιπ είναι ανενεργά (κλικ για ενεργοποίηση)",
+        "Auto Clip is paused while Replay is off (click to turn off)" => "Τα αυτόματα κλιπ σταματούν όσο το Replay είναι κλειστό (κλικ για απενεργοποίηση)",
+        "Auto Paused" => "Auto σε παύση",
+        "Auto Ready" => "Auto έτοιμο",
+        "Clipped!" => "Έγινε κλιπ!",
+        "Connecting to daemon" => "Σύνδεση με τον daemon",
+        "Desktop Capture" => "Εγγραφή οθόνης",
+        "Encoding" => "Κωδικοποίηση",
+        "Game detected · Replay Off" => "Εντοπίστηκε παιχνίδι · Replay κλειστό",
+        "Import" => "Εισαγωγή",
+        "Never" => "Ποτέ",
+        "Optional secret..." => "Προαιρετικό secret...",
+        "Paste client ID..." => "Επικόλληση client ID...",
+        "RECORD WITH REWIND" => "ΕΓΓΡΑΦΗ ΜΕ ΤΟ REWIND",
+        "Starting the capture engine…" => "Εκκίνηση της μηχανής εγγραφής…",
+        "Still waiting for rewind-daemon; it may need a restart" => "Αναμονή για το rewind-daemon, ίσως χρειάζεται επανεκκίνηση",
+        "Still waiting for rewind-daemon…" => "Αναμονή για το rewind-daemon…",
         "Copy Video" => "Αντιγραφή βίντεο",
         "Discord 20MB" => "Discord 20MB",
         "Export preset" => "Προεπιλογή εξαγωγής",
@@ -888,12 +1622,33 @@ fn tr_el(en: &str) -> Option<&'static str> {
         "Isolate Discord or comms app onto Track 3 (excluded from Game Audio)" => "Απομόνωση Discord/Comms στο Κανάλι 3 (εκτός ήχου παιχνιδιού)",
         "Music / Media Track" => "Κανάλι Μουσικής / Media",
         "Isolate music or browser onto Track 4 (excluded from Game Audio)" => "Απομόνωση μουσικής/browser στο Κανάλι 4 (εκτός ήχου παιχνιδιού)",
+        "Custom Audio Tracks" => "Προσαρμοσμένα κανάλια ήχου",
+        "Add Track" => "Προσθήκη καναλιού",
+        "Add up to 4 extra app tracks (~11 MB/min RAM each while playing)" => "Πρόσθεσε έως 4 επιπλέον κανάλια εφαρμογών (~11 MB/λεπτό RAM το καθένα)",
+        "Maximum 4 custom audio tracks" => "Μέγιστο 4 προσαρμοσμένα κανάλια ήχου",
+        "Isolate app onto its own audio track (excluded from Game Audio)" => "Απομόνωση εφαρμογής σε δικό της κανάλι (εκτός ήχου παιχνιδιού)",
+        "MKV keeps extra tracks in Rewind Mix only" => "Το MKV κρατά τα επιπλέον κανάλια μόνο στο Rewind Mix",
+        "Already used by another track (will stay silent)" => "Χρησιμοποιείται ήδη από άλλο κανάλι (θα μείνει σιωπηλό)",
+        "Remove track" => "Αφαίρεση καναλιού",
+        "Rename track" => "Μετονομασία καναλιού",
+        "Stop recording to remove track" => "Σταμάτησε την εγγραφή για αφαίρεση",
         "Audio Diagnostics Log" => "Αρχείο καταγραφής ήχου",
         "Logs WASAPI endpoints, formats, and packet stats to audio_diag.log" => "Καταγραφή συσκευών και πακέτων WASAPI στο audio_diag.log",
         "Open Audio Log" => "Άνοιγμα αρχείου ήχου",
         "Save Instant Replay" => "Αποθήκευση Replay",
         "Toggle Microphone" => "Εναλλαγή μικροφώνου",
         "Add Bookmark" => "Προσθήκη σελιδοδείκτη",
+        "Remove Bookmark" => "Αφαίρεση σελιδοδείκτη",
+        "Bookmark" => "Σελιδοδείκτης",
+        "Bookmarks" => "Σελιδοδείκτες",
+        "Bookmark added" => "Προστέθηκε σελιδοδείκτης",
+        "Bookmark removed" => "Αφαιρέθηκε σελιδοδείκτης",
+        "Marker removed" => "Αφαιρέθηκε δείκτης",
+        "Markers" => "Δείκτες",
+        "Click to jump · Right-click to remove" => "Κλικ για μετάβαση · Δεξί κλικ για αφαίρεση",
+        "Video copied to clipboard" => "Το βίντεο αντιγράφηκε στο πρόχειρο",
+        "Could not copy edited video" => "Δεν ήταν δυνατή η αντιγραφή του επεξεργασμένου βίντεο",
+        "Marker limit reached" => "Έφτασε το όριο δεικτών",
         "Toggle Instant Replay" => "Εναλλαγή Replay",
         "Turn instant replay buffer on or off" => "Ενεργοποίηση ή απενεργοποίηση του Replay",
         "Clips Folder" => "Φάκελος κλιπ",
@@ -1478,6 +2233,7 @@ fn tr_el(en: &str) -> Option<&'static str> {
         "Open Instagram" => "Άνοιγμα Instagram",
         "Created the new UI, the refreshed UI design and the website" => "Δημιούργησε το νέο περιβάλλον, τον ανανεωμένο σχεδιασμό και την ιστοσελίδα",
         "Special thank you for their contribution" => "Ιδιαίτερες ευχαριστίες για τη συνεισφορά",
+        "Egyptian Arabic translation" => "Μετάφραση στα αιγυπτιακά αραβικά",
         "Project" => "Έργο",
         "Credits" => "Συντελεστές",
         "Creator" => "Δημιουργός",
@@ -1538,6 +2294,569 @@ fn tr_el(en: &str) -> Option<&'static str> {
         "Too long to encode (max 10 min) — trim first or use Original Quality" => "Πολύ μεγάλο (έως 10 λεπτά). Κόψε το πρώτα ή διάλεξε αρχική ποιότητα",
         "Export cancelled" => "Η εξαγωγή ακυρώθηκε",
         "Could not open this background video. Pick another file." => "Δεν άνοιξε αυτό το βίντεο φόντου. Διάλεξε άλλο αρχείο.",
+        "Allow Overlapping Clips" => "Επικάλυψη κλιπ",
+        "Keep the full clip length even if you clip again right after" => "Κρατά όλη τη διάρκεια του κλιπ ακόμα κι αν κόψεις ξανά αμέσως μετά",
+        "Mark Kills Only (Don't Auto-Save)" => "Μόνο σήμανση kills (χωρίς αυτόματη αποθήκευση)",
+        "Add kill markers to your manual clips and recordings without saving clips automatically" => "Προσθέτει σημάδια kill στα χειροκίνητα κλιπ και στις εγγραφές χωρίς αυτόματη αποθήκευση",
+        "Paused, replay and recording are off" => "Σε παύση, το replay και η εγγραφή είναι κλειστά",
+        "Auto-Clip only marks kills" => "Το Auto-Clip σημειώνει μόνο kills",
+        "LoL Live Client API not reachable" => "Το LoL Live Client API δεν είναι προσβάσιμο",
+        "Problem Report" => "Αναφορά προβλήματος",
+        "Support" => "Υποστήριξη & Διάγνωση",
+        "Copies system, GPU, monitor, settings, and recent warnings with paths and private names removed" => "Αντιγράφει σύστημα, GPU, οθόνη, ρυθμίσεις και πρόσφατες προειδοποιήσεις χωρίς διαδρομές ή ιδιωτικά ονόματα",
+        "Copy Problem Report" => "Αντιγραφή αναφοράς",
+        "Problem report copied to clipboard" => "Η αναφορά προβλήματος αντιγράφηκε στο πρόχειρο",
+        "Switched recording to 60 fps" => "Η εγγραφή άλλαξε σε 60 fps",
+        "Switched recording to 90 fps" => "Η εγγραφή άλλαξε σε 90 fps",
+        "Switched codec to H.264" => "Ο κωδικοποιητής άλλαξε σε H.264",
+        "Recording performance adjusted" => "Η απόδοση εγγραφής προσαρμόστηκε",
+        "The video encoder can't keep up. Recording at {} fps. Next try at {} fps in {}s." => "Ο κωδικοποιητής βίντεο δεν προλαβαίνει. Εγγραφή στα {} fps. Επόμενη δοκιμή στα {} fps σε {}s.",
+        "The video encoder can't keep up. Recording at {} fps." => "Ο κωδικοποιητής βίντεο δεν προλαβαίνει. Εγγραφή στα {} fps.",
+        "Retry {} fps" => "Ξανά {} fps",
+        "Keep {} fps" => "Διατήρηση {} fps",
+        "Trying {} fps..." => "Δοκιμή {} fps...",
+        "Keeping {} fps" => "Διατήρηση στα {} fps",
+        "Switch to 60 fps" => "Αλλαγή σε 60 fps",
+        "Try 90 fps" => "Δοκιμή 90 fps",
+        "Try H.264" => "Δοκιμή H.264",
+        "Switch to H.264" => "Αλλαγή σε H.264",
+        "Needs HEVC Video Extensions to play back" => "Χρειάζεται HEVC Video Extensions για αναπαραγωγή",
+        "HEVC Playback Extension Missing" => "Λείπει η επέκταση αναπαραγωγής HEVC",
+        "Windows needs HEVC Video Extensions to play H.265 clips. New clips in H.264 play without them." => "Τα Windows χρειάζονται τις HEVC Video Extensions για κλιπ H.265. Τα νέα κλιπ σε H.264 παίζουν και χωρίς αυτές.",
+        "Dismiss" => "Απόρριψη",
+        "MARKS" => "ΣΗΜ.",
+        "Microphone Mode" => "Λειτουργία μικροφώνου",
+        "Record microphone continuously or only while holding a key" => "Εγγραφή μικροφώνου συνεχώς ή μόνο όσο κρατάς ένα πλήκτρο",
+        "Open Mic" => "Ανοιχτό μικρόφωνο",
+        "Push to Talk" => "Push-to-Talk",
+        "Hold this key or Mouse 3/4/5 to record your microphone" => "Κράτα αυτό το πλήκτρο ή Mouse 3/4/5 για εγγραφή μικροφώνου",
+        "No key set. Microphone stays silent while Push to Talk is on." => "Δεν ορίστηκε πλήκτρο. Το μικρόφωνο μένει σιωπηλό στο Push-to-Talk.",
+        "Only works while Microphone Mode is set to Push to Talk" => "Ισχύει μόνο όταν η Λειτουργία μικροφώνου είναι Push-to-Talk",
+        "Also bound to" => "Επίσης δεσμευμένο για",
+        "Keyboard or Mouse 3/4/5 · Esc for no hotkey" => "Πληκτρολόγιο ή Mouse 3/4/5 · Esc για κανένα πλήκτρο",
+        "Mic PTT" => "Μικρ. PTT",
+        "PTT Live" => "PTT Ενεργό",
+        "Push to Talk active (click to mute)" => "Push-to-Talk ενεργό (κλικ για σίγαση)",
+        "Push to Talk ready (click to mute)" => "Push-to-Talk έτοιμο (κλικ για σίγαση)",
+        "Daemon RAM:" => "RAM υπηρεσίας:",
+        "Constant target bitrate for CBR streams" => "Σταθερός ρυθμός bit για CBR",
+        "Auto-scales playback & pauses heavy UI effects on weak GPUs or battery" => "Προσαρμόζει την αναπαραγωγή και παύει τα βαριά εφέ σε αδύναμη GPU ή μπαταρία",
+        "Instant replay buffer duration synced with the top command bar" => "Διάρκεια του buffer Instant Replay, συγχρονισμένη με την πάνω μπάρα",
+        "Instant" => "Άμεσα",
+        "5 seconds" => "5 δευτερόλεπτα",
+        "10 seconds" => "10 δευτερόλεπτα",
+        "15 seconds" => "15 δευτερόλεπτα",
+        "Off · 0% overhead" => "Ανενεργό · 0% επιβάρυνση",
+        "Disables Windows' built-in Win+Shift+S shortcut (sign out or restart Explorer once to apply)" => "Απενεργοποιεί τη συντόμευση Win+Shift+S των Windows (κάντε μία φορά αποσύνδεση ή επανεκκίνηση του Explorer)",
+        "Automatically switch from Desktop capture to game capture when a game launches" => "Αλλάζει αυτόματα από εγγραφή επιφάνειας εργασίας σε εγγραφή παιχνιδιού όταν ξεκινά ένα παιχνίδι",
+        "Automatically save short clips when big moments happen in supported games" => "Αποθηκεύει αυτόματα σύντομα κλιπ στις μεγάλες στιγμές των υποστηριζόμενων παιχνιδιών",
+        "Auto Clip is off. Turn it on above to enable triggers and customize game rules." => "Το Auto Clip είναι ανενεργό. Ενεργοποιήστε το παραπάνω για να ρυθμίσετε κανόνες ανά παιχνίδι.",
+        "Loud Moment Detection (Extra Trigger)" => "Ανίχνευση δυνατών στιγμών (επιπλέον ενεργοποίηση)",
+        "Also save clips on loud audio spikes for games that have their own event detection" => "Αποθηκεύει κλιπ και σε δυνατούς ήχους, σε παιχνίδια με δική τους ανίχνευση συμβάντων",
+        "Uses Riot's official local event API" => "Χρησιμοποιεί το επίσημο τοπικό API συμβάντων της Riot",
+        "Reads local game log files automatically" => "Διαβάζει αυτόματα τα τοπικά αρχεία καταγραφής του παιχνιδιού",
+        "Automatic" => "Αυτόματα",
+        "{} games" => "{} παιχνίδια",
+        "Showing {} of {}" => "Εμφανίζονται {} από {}",
+        "Group back-to-back kills or plays within this time into one clip (default: 12s)" => "Ενώνει διαδοχικά kills ή φάσεις μέσα σε αυτόν τον χρόνο σε ένα κλιπ (προεπιλογή: 12 δ.)",
+        "Minimum pause after saving an Auto Clip before starting another (default: 15s)" => "Ελάχιστη παύση μετά από ένα Auto Clip πριν από το επόμενο (προεπιλογή: 15 δ.)",
+        "Optional PNG/JPG/GIF or looping MP4/MOV behind Fluent UI" => "Προαιρετικά: PNG/JPG/GIF ή επαναλαμβανόμενο MP4/MOV ως φόντο",
+        "Choose a Background Picture above to enable auto palette" => "Επιλέξτε παραπάνω εικόνα φόντου για την αυτόματη παλέτα",
+        "Choose a Background Picture first" => "Επιλέξτε πρώτα εικόνα φόντου",
+        "Windows 11 Accent Color" => "Χρώμα έμφασης των Windows 11",
+        "Themes active indicators, buttons, storage ring, and Mica glow" => "Χρωματίζει ενεργές ενδείξεις, κουμπιά, δακτύλιο αποθήκευσης και λάμψη Mica",
+        "Automatically start desktop capture when Rewind starts (otherwise waits for a game or Desktop)" => "Ξεκινά την εγγραφή επιφάνειας εργασίας μαζί με το Rewind (αλλιώς περιμένει παιχνίδι ή επιφάνεια εργασίας)",
+        "Current: {}" => "Τρέχον: {}",
+        "Go to Clipping Settings" => "Ρυθμίσεις κλιπ",
+        "H.264 120fps may drop frames on this GPU; HEVC/AV1 recommended" => "Το H.264 στα 120 fps ίσως χάνει καρέ σε αυτή την GPU· προτείνεται HEVC/AV1",
+        "Custom..." => "Προσαρμοσμένο...",
+        "Larger files and higher replay memory use" => "Μεγαλύτερα αρχεία και υψηλότερη χρήση μνήμης replay",
+        "Your GPU can record up to ~{} fps at {} with {}. Higher rates may drop frames." => "Η GPU σου μπορεί να γράψει έως ~{} fps στα {} με {}. Υψηλότερες τιμές ίσως χάσουν καρέ.",
+        "Use {} fps" => "Χρήση {} fps",
+        "Your display runs at {} Hz. Higher frame rates make bigger files, not smoother clips." => "Η οθόνη σου λειτουργεί στα {} Hz. Υψηλότερα fps φτιάχνουν μεγαλύτερα αρχεία, όχι πιο ομαλά κλιπ.",
+        "Match {} Hz" => "Ταίριασμα στα {} Hz",
+        "Your GPU may struggle with {} using {}. Try a lower resolution." => "Η GPU σου ίσως δυσκολευτεί στα {} με {}. Δοκίμασε χαμηλότερη ανάλυση.",
+        "This display runs at {} Hz. Higher frame rates make bigger files, not smoother clips." => "Αυτή η οθόνη λειτουργεί στα {} Hz. Υψηλότερα fps φτιάχνουν μεγαλύτερα αρχεία, όχι πιο ομαλά κλιπ.",
+        "Above display refresh rate" => "Πάνω από τον ρυθμό ανανέωσης οθόνης",
+        "Another copy of Rewind is already running. Quit it from its tray icon, then open this one again." => "Ένα άλλο αντίγραφο του Rewind εκτελείται ήδη. Κλείστε το από το εικονίδιο της γραμμής εργασιών και μετά ανοίξτε ξανά αυτό εδώ.",
+        "Exports are saved to {} and copied to the clipboard." => "Οι εξαγωγές αποθηκεύονται στο {} και αντιγράφονται στο πρόχειρο.",
+        "Second Save Clip" => "Δεύτερο πλήκτρο κλιπ",
+        "Optional second hotkey with its own clip length" => "Προαιρετικό δεύτερο πλήκτρο με δική του διάρκεια κλιπ",
+        "Release to bind alone, or press another key" => "Αφήστε το για να οριστεί μόνο του ή πατήστε άλλο πλήκτρο",
+        "3 minutes" => "3 λεπτά",
+        "Optional key for wide game covers; game icons and Discord status work automatically via Discord and Steam" => "Προαιρετικό κλειδί για μεγάλα εξώφυλλα παιχνιδιών· τα εικονίδια και η κατάσταση Discord λειτουργούν αυτόματα μέσω Discord και Steam",
+        "Optional: paste a free API key from steamgriddb.com/profile/preferences/api to download wide game cover banners. Game icons and Discord status already work automatically via Discord and Steam." => "Προαιρετικό: επικολλήστε ένα δωρεάν κλειδί API από το steamgriddb.com/profile/preferences/api για λήψη μεγάλων εξωφύλλων. Τα εικονίδια παιχνιδιών και η κατάσταση Discord λειτουργούν ήδη αυτόματα μέσω Discord και Steam.",
+        "Stretch Recording to 16:9" => "Επέκταση εγγραφής σε 16:9",
+        "Stretch 4:3 or 16:10 Native captures to 16:9 inside saved clips (plays stretched everywhere)" => "Επεκτείνει εγγραφές 4:3 ή 16:10 σε 16:9 μέσα στα αποθηκευμένα κλιπ (παίζουν σε 16:9 παντού)",
+        "Fixed resolution presets already output 16:9; only applies to Native resolution" => "Οι σταθερές αναλύσεις είναι ήδη 16:9· ισχύει μόνο για την εγγενή ανάλυση",
+        "Share Settings" => "Κοινή χρήση",
+        "Copy a code or theme file to share your setup." => "Αντιγράψτε έναν κωδικό ή αρχείο θέματος για να μοιραστείτε τις ρυθμίσεις σας.",
+        "Theme & Colors" => "Θέμα & Χρώματα",
+        "Theme, accent color, blur, brightness, and auto-palette" => "Θέμα, χρώμα έμφασης, θόλωση, φωτεινότητα και αυτόματη παλέτα",
+        "Local wallpapers are included in .rewindtheme files (not text codes)" => "Τα τοπικά φόντα περιλαμβάνονται στα αρχεία .rewindtheme (όχι σε κωδικούς κειμένου)",
+        "Include your background image or video" => "Συμπερίληψη εικόνας ή βίντεο φόντου",
+        "Overlay & Keystrokes" => "Επικάλυψη & Πλήκτρα",
+        "Popup style, position, and keystroke overlay settings" => "Στυλ ειδοποιήσεων, θέση και ρυθμίσεις επικάλυψης πλήκτρων",
+        "Video & Clipping" => "Βίντεο & Κλιπ",
+        "Resolution, FPS, codec, quality, clip length, and stretch" => "Ανάλυση, FPS, κωδικοποιητής, ποιότητα, διάρκεια και επέκταση",
+        "Clip, recording, replay, mic, and snipping shortcuts" => "Συντομεύσεις κλιπ, εγγραφής, replay, μικροφώνου και στιγμιοτύπου",
+        "Share Code or Theme File" => "Κωδικός ή αρχείο θέματος",
+        "Secrets, folders, and audio devices are never included" => "Κλειδιά, φάκελοι και συσκευές ήχου δεν περιλαμβάνονται ποτέ",
+        "Copy Code" => "Αντιγραφή κωδικού",
+        "Export .rewindtheme" => "Εξαγωγή .rewindtheme",
+        "Paste Share Code" => "Επικόλληση κωδικού",
+        "Paste an RWD1:... code or import a .rewindtheme file" => "Επικολλήστε έναν κωδικό RWD1:... ή εισαγάγετε αρχείο .rewindtheme",
+        "Paste RWD1:... code" => "Επικόλληση κωδικού RWD1:...",
+        "Import .rewindtheme" => "Εισαγωγή .rewindtheme",
+        "Undo Last Import" => "Αναίρεση τελευταίας εισαγωγής",
+        "Share code copied to clipboard" => "Ο κωδικός αντιγράφηκε στο πρόχειρο",
+        "Code copied (use Export .rewindtheme to include your local wallpaper)" => "Ο κωδικός αντιγράφηκε (χρησιμοποιήστε Εξαγωγή .rewindtheme για το τοπικό φόντο)",
+        "Theme file exported" => "Το αρχείο θέματος εξήχθη",
+        "Reverted to previous settings" => "Επαναφορά προηγούμενων ρυθμίσεων",
+        "Wallpaper" => "Φόντο",
+        "Wallpaper:" => "Φόντο:",
+        "Save Clip (Second Key)" => "Αποθήκευση κλιπ (Δεύτερο πλήκτρο)",
+        "Keystroke Input" => "Είσοδος πλήκτρων",
+        "Controller Symbols" => "Σύμβολα χειριστηρίου",
+        "Choose whether clips show keyboard, controller, or switch automatically" => "Επιλέξτε αν τα κλιπ δείχνουν πληκτρολόγιο, χειριστήριο ή αυτόματη εναλλαγή",
+        "Button icons shown on the controller overlay" => "Σύμβολα κουμπιών στην επικάλυψη χειριστηρίου",
+        "Keyboard & mouse" => "Πληκτρολόγιο & ποντίκι",
+        "Controller" => "Χειριστήριο",
+        "Xbox" => "Xbox",
+        "PlayStation" => "PlayStation",
+        "Play / Pause" => "Αναπαραγωγή / Παύση",
+        "Prev / Next Clip" => "Προηγ. / Επόμ. κλιπ",
+        "Seek" => "Μετακίνηση",
+        "Switch Tab" => "Αλλαγή καρτέλας",
+        "Section" => "Ενότητα",
+        "Sections" => "Ενότητες",
+        "Move" => "Πλοήγηση",
+        "Open" => "Άνοιγμα",
+        "Cloud Storage (Optional)" => "Αποθήκευση Cloud (Προαιρετικό)",
+        "Off by default. Connect your own Google Drive for 1-click playable links." => "Απενεργοποιημένο από προεπιλογή. Συνδέστε το δικό σας Google Drive για συνδέσμους αναπαραγωγής με 1 κλικ.",
+        "Every upload (including automatic uploads) creates a link anyone with the link can open. When you delete a clip, Rewind asks about its Google Drive copy." => "Κάθε μεταφόρτωση (και οι αυτόματες) δημιουργεί σύνδεσμο που μπορεί να ανοίξει όποιος τον έχει. Όταν διαγράφετε ένα κλιπ, το Rewind ρωτά για το αντίγραφό του στο Google Drive.",
+        "Account Status" => "Κατάσταση λογαριασμού",
+        "Connected" => "Συνδεδεμένο",
+        "Not connected" => "Μη συνδεδεμένο",
+        "Connect" => "Σύνδεση",
+        "Disconnect" => "Αποσύνδεση",
+        "Save Secret" => "Αποθήκευση κλειδιού",
+        "Auto-Upload New Clips" => "Αυτόματη μεταφόρτωση νέων κλιπ",
+        "Uploads new clips automatically while idle (pauses while gaming or recording)" => "Μεταφορτώνει αυτόματα νέα κλιπ σε αδράνεια (παύει κατά το παιχνίδι ή εγγραφή)",
+        "Auto-Delete Local Copy" => "Αυτόματη διαγραφή τοπικού αντιγράφου",
+        "Moves local file to Recycle Bin only after verified upload (skips Favorites)" => "Μετακινεί το τοπικό αρχείο στον Κάδο μόνο μετά από επαληθευμένη μεταφόρτωση (εξαιρεί τα Αγαπημένα)",
+        "Auto-Delete Cloud Copy" => "Αυτόματη διαγραφή αντιγράφου Cloud",
+        "Removes old cloud copies when local copy still exists (skips Favorites)" => "Αφαιρεί παλιά αντίγραφα cloud όσο υπάρχει το τοπικό αντίγραφο (εξαιρεί τα Αγαπημένα)",
+        "Immediately" => "Αμέσως",
+        "1 day" => "1 ημέρα",
+        "7 days" => "7 ημέρες",
+        "30 days" => "30 ημέρες",
+        "90 days" => "90 ημέρες",
+        "Cloud" => "Cloud",
+        "Cloud Only" => "Μόνο Cloud",
+        "Upload" => "Μεταφόρτωση",
+        "Copy Link" => "Αντιγραφή συνδέσμου",
+        "Upload & Copy Link" => "Μεταφόρτωση & Αντιγραφή συνδέσμου",
+        "Copy Cloud Link" => "Αντιγραφή συνδέσμου Cloud",
+        "Open Cloud Link" => "Άνοιγμα συνδέσμου Cloud",
+        "Uploaded & link copied" => "Μεταφορτώθηκε & ο σύνδεσμος αντιγράφηκε",
+        "Cloud link copied" => "Ο σύνδεσμος Cloud αντιγράφηκε",
+        "Connecting..." => "Σύνδεση...",
+        "Uploading clip..." => "Μεταφόρτωση κλιπ...",
+        "Google Client Secret" => "Μυστικό πελάτη Google",
+        "Remove from Google Drive" => "Αφαίρεση από το Google Drive",
+        "Remove from Google Drive?" => "Αφαίρεση από το Google Drive;",
+        "The shared link stops working and the clip stays on your PC. This can't be undone." => "Ο κοινόχρηστος σύνδεσμος θα σταματήσει να λειτουργεί και το κλιπ θα μείνει στον υπολογιστή σας. Αυτό δεν αναιρείται.",
+        "Delete clip?" => "Διαγραφή κλιπ;",
+        "Delete {} clips?" => "Διαγραφή {} κλιπ;",
+        "Also delete from Google Drive" => "Διαγραφή και από το Google Drive",
+        "Only from this PC" => "Μόνο από αυτόν τον υπολογιστή",
+        "Only from Google Drive" => "Μόνο από το Google Drive",
+        "From this PC and Google Drive" => "Από αυτόν τον υπολογιστή και το Google Drive",
+        "Deleting the Google Drive copy also breaks its shared link. That can't be undone." => "Αν διαγράψετε το αντίγραφο στο Google Drive, θα σταματήσει να λειτουργεί και ο κοινόχρηστος σύνδεσμός του. Αυτό δεν αναιρείται.",
+        "This clip is only on Google Drive. Deleting it there removes your last copy for good." => "Αυτό το κλιπ υπάρχει μόνο στο Google Drive. Αν το διαγράψετε από εκεί, χάνεται οριστικά το τελευταίο αντίγραφο.",
+        "Some of these clips are only on Google Drive. Deleting them there removes your last copy for good." => "Κάποια από αυτά τα κλιπ υπάρχουν μόνο στο Google Drive. Αν τα διαγράψετε από εκεί, χάνεται οριστικά το τελευταίο αντίγραφο.",
+        "Deleting from Google Drive..." => "Διαγραφή από το Google Drive...",
+        "Deleted from Google Drive" => "Διαγράφηκε από το Google Drive",
+        "This clip is busy. Try again." => "Το κλιπ χρησιμοποιείται αυτή τη στιγμή. Δοκιμάστε ξανά.",
+        "This clip is not on Google Drive" => "Αυτό το κλιπ δεν βρίσκεται στο Google Drive",
+        "This clip is missing on your PC, so its Google Drive copy was kept" => "Το κλιπ λείπει από τον υπολογιστή σας, γι' αυτό το αντίγραφο στο Google Drive διατηρήθηκε",
+        "Another cloud action is already running" => "Εκτελείται ήδη μια άλλη ενέργεια Cloud",
+        "PS5" => "PS5",
+        "PS4" => "PS4",
+        "Generic" => "Γενικό",
+        "Select All" => "Επιλογή όλων",
+        "All clips are missing from your clips folder" => "Όλα τα κλιπ λείπουν από τον φάκελο κλιπ",
+        "Includes favorites; cloud-only clips are kept." => "Περιλαμβάνει αγαπημένα· τα κλιπ μόνο στο cloud διατηρούνται.",
+        "Remove missing clips" => "Αφαίρεση απόντων κλιπ",
+        "Custom app key (Advanced)" => "Προσαρμοσμένο κλειδί εφαρμογής (Προχωρημένα)",
+        "Minimum Kills to Clip" => "Ελάχιστοι φόνοι για κλιπ",
+        "Only save kill clips when you reach at least this many kills in one burst" => "Αποθηκεύει κλιπ φόνων μόνο όταν φτάσετε τουλάχιστον τόσους φόνους σε μία σειρά",
+        "Every Kill (1+)" => "Κάθε φόνος (1+)",
+        "Double Kill (2+)" => "Διπλός φόνος (2+)",
+        "Triple Kill (3+)" => "Τριπλός φόνος (3+)",
+        "4K (4+)" => "4K (4+)",
+        "Ace (5+)" => "Ace (5+)",
+        "Share Code" => "Κωδικός κοινοποίησης",
+        "Copy a short code to share your setup." => "Αντιγράψτε έναν σύντομο κωδικό για να μοιραστείτε τις ρυθμίσεις σας.",
+        "Paste an RWD1:... code to preview and apply" => "Επικολλήστε έναν κωδικό RWD1:... για προεπισκόπηση και εφαρμογή",
+        "Controller connected" => "Ο χειριστής συνδέθηκε",
+        "Open / Close Rewind" => "Άνοιγμα / Κλείσιμο Rewind",
+        "Hold the controller buttons briefly" => "Κρατήστε τα κουμπιά πατημένα για λίγο",
+        "Press 2 or 3 buttons together" => "Πατήστε 2 ή 3 κουμπιά μαζί",
+        "Press one or more buttons" => "Πατήστε ένα ή περισσότερα κουμπιά",
+        "B cancels, Y for no hotkey" => "B για ακύρωση, Y για κατάργηση",
+        "Use at least 2 buttons together" => "Πατήστε τουλάχιστον 2 κουμπιά μαζί",
+        "Use at most 3 buttons together" => "Πατήστε έως 3 κουμπιά μαζί",
+        "Rewind is open" => "Το Rewind είναι ανοιχτό",
+        "An update is in progress" => "Η ενημέρωση είναι σε εξέλιξη",
+        "An export is in progress" => "Η εξαγωγή είναι σε εξέλιξη",
+        "An import or export is in progress" => "Εισαγωγή ή εξαγωγή σε εξέλιξη",
+        "Unselect" => "Αποεπιλογή",
+        "Options" => "Επιλογές",
+        "Page" => "Σελίδα",
+        "Select part" => "Επιλογή τμήματος",
+        "Delete part" => "Διαγραφή τμήματος",
+        "1s" => "1δ",
+        "Trim" => "Περικοπή",
+        "Frame" => "Καρέ",
+        "Scrub" => "Μετακίνηση",
+        "Marker" => "Δείκτης",
+        "Tab" => "Καρτέλα",
+        "Scroll" => "Κύλιση",
+        "Hold" => "Κρατήστε",
+        "Selected preset exceeds measured GPU budget; may drop frames" => "Η επιλογή ξεπερνά τη μετρημένη ισχύ της GPU· ίσως χαθούν καρέ",
+        "Local User" => "Τοπικός χρήστης",
+        "Close Editor" => "Κλείσιμο επεξεργασίας",
+        "Split clip at playhead" => "Διαίρεση του κλιπ στη θέση αναπαραγωγής",
+        "Click a segment below, then Delete Segment" => "Κάντε κλικ σε ένα τμήμα παρακάτω και μετά στη διαγραφή τμήματος",
+        "Click a split clip or audio segment below, then Mute Segment" => "Κάντε κλικ σε ένα τμήμα κλιπ ή ήχου παρακάτω και μετά στη σίγαση τμήματος",
+        "CLIP TITLE" => "ΤΙΤΛΟΣ ΚΛΙΠ",
+        "GAME" => "ΠΑΙΧΝΙΔΙ",
+        "CREATED" => "ΔΗΜΙΟΥΡΓΗΘΗΚΕ",
+        "FILE LOCATION" => "ΘΕΣΗ ΑΡΧΕΙΟΥ",
+        "On Device" => "Στη συσκευή",
+        "Exit" => "Έξοδος",
+        "Update Required" => "Απαιτείται ενημέρωση",
+        "A newer Rewind release ({}) is available on GitHub (installed: v{}). Update to continue." => "Υπάρχει νεότερη έκδοση του Rewind ({}) στο GitHub (εγκατεστημένη: v{}). Ενημερώστε για να συνεχίσετε.",
+        "Includes latest capture, audio/video sync, and stability fixes." => "Περιλαμβάνει τις τελευταίες διορθώσεις εγγραφής, συγχρονισμού ήχου/εικόνας και σταθερότητας.",
+        "Downloading Installer..." => "Λήψη προγράμματος εγκατάστασης...",
+        "Exporting {}... {}%" => "Εξαγωγή {}... {}%",
+        "{} exceeds this GPU encoder's capacity; frames may drop" => "Το {} ξεπερνά τις δυνατότητες του κωδικοποιητή της GPU· ίσως χαθούν καρέ",
+        "Exit Fullscreen (Esc)" => "Έξοδος από πλήρη οθόνη (Esc)",
+        "Fullscreen (F)" => "Πλήρης οθόνη (F)",
+        "Share Clip" => "Κοινοποίηση κλιπ",
+        "Loading" => "Φόρτωση",
+        "+ {} more clip(s)" => "+ {} ακόμη κλιπ",
+        "Import ({})" => "Εισαγωγή ({})",
+        "Native · 120" => "Εγγενής · 120",
+        "Auto (GPU Vendor)" => "Αυτόματο (κατασκευαστής GPU)",
+        "CQP (Quality)" => "CQP (Ποιότητα)",
+        "AV1 (Hardware)" => "AV1 (Υλικό)",
+        "Daemon is back online" => "Η υπηρεσία λειτουργεί ξανά",
+        "Copied {} clips to folder" => "Αντιγράφηκαν {} κλιπ στον φάκελο",
+        "Copied {} clips, {} failed" => "Αντιγράφηκαν {} κλιπ, απέτυχαν {}",
+        "Export failed: {}" => "Η εξαγωγή απέτυχε: {}",
+        "Encoding for {}..." => "Κωδικοποίηση για {}...",
+        "Exporting under {} MB at {}p{} — longer clip, quality reduced" => "Εξαγωγή κάτω από {} MB στα {}p{} — μεγάλο κλιπ, μειωμένη ποιότητα",
+        "Discord clip ready ({} MB) — press Ctrl+V in Discord" => "Το κλιπ για Discord είναι έτοιμο ({} MB) — πατήστε Ctrl+V στο Discord",
+        "Export ready ({} MB) — press Ctrl+V" => "Η εξαγωγή είναι έτοιμη ({} MB) — πατήστε Ctrl+V",
+        "Export saved ({} MB): {}" => "Η εξαγωγή αποθηκεύτηκε ({} MB): {}",
+        "CLIP LENGTH" => "ΔΙΑΡΚΕΙΑ ΚΛΙΠ",
+        "Update Now" => "Ενημέρωση τώρα",
+        "Import Selected" => "Εισαγωγή επιλεγμένων",
+        "Browse Folder" => "Επιλογή φακέλου",
+        "Select detected folders to copy or move into your Rewind library." => "Επιλέξτε φακέλους για αντιγραφή ή μεταφορά στη βιβλιοθήκη του Rewind.",
+        "Custom Folder" => "Προσαρμοσμένος φάκελος",
+        "CBR (Bitrate)" => "CBR (Ρυθμός bit)",
+        "Video Bitrate (CBR)" => "Ρυθμός bit βίντεο (CBR)",
+        "Disk" => "Δίσκος",
+        "Search: \"{}\"" => "Αναζήτηση: \"{}\"",
+        "Low" => "Χαμηλή",
+        "Pickiest: only huge, sustained audio spikes trigger a clip" => "Πιο αυστηρό: μόνο πολύ δυνατές, παρατεταμένες κορυφές ήχου δημιουργούν κλιπ",
+        "Balanced: strong audio spikes trigger a clip, smaller spikes are ignored" => "Ισορροπημένο: οι δυνατές κορυφές ήχου δημιουργούν κλιπ, οι μικρότερες αγνοούνται",
+        "Most sensitive: smaller or shorter audio spikes trigger more clips" => "Πιο ευαίσθητο: και μικρότερες ή συντομότερες κορυφές ήχου δημιουργούν κλιπ",
+        "Russian translation" => "Μετάφραση στα ρωσικά",
+        "French translation" => "Γαλλική μετάφραση",
+        "Clip Saved" => "Το κλιπ αποθηκεύτηκε",
+        "Saved the last {}s" => "Αποθηκεύτηκαν τα τελευταία {} δ.",
+        "Saved the last {}m" => "Αποθηκεύτηκαν τα τελευταία {} λ.",
+        "{}s · {} MB" => "{} δ. · {} MB",
+        "Capturing {}s post-clip..." => "Εγγραφή για ακόμη {} δ....",
+        "Recording Started" => "Η εγγραφή ξεκίνησε",
+        "Recording Stopped" => "Η εγγραφή σταμάτησε",
+        "The disk stopped accepting data" => "Ο δίσκος σταμάτησε να δέχεται δεδομένα",
+        "The disk is almost full" => "Ο δίσκος είναι σχεδόν γεμάτος",
+        "Open Rewind" => "Άνοιγμα Rewind",
+        "Save Clip Now" => "Αποθήκευση κλιπ τώρα",
+        "Start Recording" => "Έναρξη εγγραφής",
+        "Toggle Replay On/Off" => "Ενεργοποίηση/απενεργοποίηση Replay",
+        "Exit Rewind Daemon" => "Έξοδος από την υπηρεσία Rewind",
+        "Rewind Instant Replay (Running in Tray)" => "Rewind άμεσο replay (εκτελείται στην περιοχή ειδοποιήσεων)",
+        "Region" => "Περιοχή",
+        "Window" => "Παράθυρο",
+        "Display" => "Οθόνη",
+        "Rewind Clip Save Failed" => "Το Rewind δεν αποθήκευσε το κλιπ",
+        "Recording not saved" => "Η εγγραφή δεν αποθηκεύτηκε",
+        "Recording ends early" => "Η εγγραφή τελειώνει νωρίτερα",
+        "Snipping Tool Error" => "Σφάλμα εργαλείου αποκομμάτων",
+        "Snipping Tool is disabled in Settings" => "Το εργαλείο αποκομμάτων είναι απενεργοποιημένο στις Ρυθμίσεις",
+        "Snipping Tool (rewind-snip.exe) is missing from the installation folder. Re-run the installer to repair." => "Το εργαλείο αποκομμάτων (rewind-snip.exe) λείπει από τον φάκελο εγκατάστασης. Εκτελέστε ξανά το πρόγραμμα εγκατάστασης για επιδιόρθωση.",
+        "Replay is Off — turn Replay On to save clips." => "Το Replay είναι ανενεργό — ενεργοποιήστε το για αποθήκευση κλιπ.",
+        "No capture source active — launch a game or select Desktop." => "Δεν υπάρχει ενεργή πηγή — ανοίξτε ένα παιχνίδι ή επιλέξτε Επιφάνεια εργασίας.",
+        "No game/desktop keyframe captured yet. Turn Replay On while a game or display is active." => "Δεν έχει καταγραφεί ακόμη εικόνα. Ενεργοποιήστε το Replay ενώ είναι ενεργό ένα παιχνίδι ή μια οθόνη.",
+        "Save already in progress" => "Η αποθήκευση είναι ήδη σε εξέλιξη",
+        "Saving clip..." => "Αποθήκευση κλιπ...",
+        "Clip save failed: {}" => "Το κλιπ δεν αποθηκεύτηκε: {}",
+        "Save failed: {}" => "Η αποθήκευση απέτυχε: {}",
+        "Save skipped: {}" => "Η αποθήκευση παραλείφθηκε: {}",
+        "Voice clip skipped: {}" => "Το φωνητικό κλιπ παραλείφθηκε: {}",
+        "Auto-clip skipped ({}): {}" => "Το αυτόματο κλιπ παραλείφθηκε ({}): {}",
+        "Saved clip: {}" => "Αποθηκεύτηκε κλιπ: {}",
+        "Saved edits to {}" => "Οι αλλαγές αποθηκεύτηκαν στο {}",
+        "Exported edited clip: {}" => "Εξαγωγή επεξεργασμένου κλιπ: {}",
+        "Saved {}" => "Αποθηκεύτηκε: {}",
+        "Renamed clip to {}" => "Το κλιπ μετονομάστηκε σε {}",
+        "Clip renamed" => "Το κλιπ μετονομάστηκε",
+        "Clip deleted (Undo available)" => "Το κλιπ διαγράφηκε (μπορεί να αναιρεθεί)",
+        "Clip restored" => "Το κλιπ επαναφέρθηκε",
+        "Source clip not found" => "Το αρχικό κλιπ δεν βρέθηκε",
+        "Clip not found" => "Το κλιπ δεν βρέθηκε",
+        "Title cannot be empty" => "Ο τίτλος δεν μπορεί να είναι κενός",
+        "Clip file is missing on disk" => "Το αρχείο του κλιπ λείπει από τον δίσκο",
+        "Capture source updated" => "Η πηγή εγγραφής άλλαξε",
+        "Settings applied" => "Οι ρυθμίσεις εφαρμόστηκαν",
+        "Test toast triggered" => "Στάλθηκε δοκιμαστική ειδοποίηση",
+        "Clips folder updated" => "Ο φάκελος κλιπ άλλαξε",
+        "Cannot shut down while a recording is in progress" => "Δεν γίνεται τερματισμός όσο υπάρχει εγγραφή σε εξέλιξη",
+        "Imported {} clip(s) — library refresh failed, see log" => "Εισήχθησαν {} κλιπ — η βιβλιοθήκη δεν ανανεώθηκε, δείτε το αρχείο καταγραφής",
+        "Imported {} clip(s) ({} already present)" => "Εισήχθησαν {} κλιπ ({} υπήρχαν ήδη)",
+        "Imported {} clip(s) into Rewind" => "Εισήχθησαν {} κλιπ στο Rewind",
+        "Library updated: {} missing clip(s) removed" => "Η βιβλιοθήκη ενημερώθηκε: αφαιρέθηκαν {} κλιπ που έλειπαν",
+        "Low disk space: {} MB free, need {} MB (incl. 500 MB reserve)" => "Λίγος χώρος στον δίσκο: {} MB ελεύθερα, χρειάζονται {} MB (μαζί με 500 MB εφεδρεία)",
+        "Not enough free disk space to record ({} MB free; need 2048 MB)" => "Δεν υπάρχει αρκετός χώρος για εγγραφή ({} MB ελεύθερα· χρειάζονται 2048 MB)",
+        "Storage quota cleanup failed: {}" => "Ο καθαρισμός χώρου απέτυχε: {}",
+        "Stopping recording..." => "Διακοπή εγγραφής...",
+        "Stopping recording ({})..." => "Διακοπή εγγραφής ({})...",
+        "Recording started: {}" => "Η εγγραφή ξεκίνησε: {}",
+        "Recording started ({})" => "Η εγγραφή ξεκίνησε ({})",
+        "{} was closed" => "Το {} έκλεισε",
+        "Recording stopped: {}" => "Η εγγραφή σταμάτησε: {}",
+        "Recording saved: {}" => "Η εγγραφή αποθηκεύτηκε: {}",
+        "Recording saved, but it ends early: {} ({})" => "Η εγγραφή αποθηκεύτηκε, αλλά τελειώνει νωρίτερα: {} ({})",
+        "Recording not saved: {}. Rewind tries again when it starts" => "Η εγγραφή δεν αποθηκεύτηκε: {}. Το Rewind θα προσπαθήσει ξανά όταν ξεκινήσει",
+        "Recording dropped {} packet(s) — disk was too slow" => "Η εγγραφή έχασε {} πακέτα — ο δίσκος ήταν πολύ αργός",
+        "Recovered recording: {}" => "Ανακτήθηκε εγγραφή: {}",
+        "Recording not recovered yet: {}" => "Η εγγραφή δεν ανακτήθηκε ακόμη: {}",
+        "Instant Replay enabled" => "Το άμεσο replay ενεργοποιήθηκε",
+        "Instant Replay paused" => "Το άμεσο replay σε παύση",
+        "Instant Replay turned On (hotkey)" => "Το άμεσο replay ενεργοποιήθηκε (πλήκτρο)",
+        "Instant Replay turned Off (hotkey)" => "Το άμεσο replay απενεργοποιήθηκε (πλήκτρο)",
+        "Auto-Clip enabled" => "Το αυτόματο κλιπ ενεργοποιήθηκε",
+        "Auto-Clip disabled" => "Το αυτόματο κλιπ απενεργοποιήθηκε",
+        "Microphone muted" => "Το μικρόφωνο σε σίγαση",
+        "Microphone unmuted" => "Το μικρόφωνο ενεργοποιήθηκε",
+        "Audio device disconnected — switched to default" => "Η συσκευή ήχου αποσυνδέθηκε — χρήση της προεπιλεγμένης",
+        "Game audio: per-app capture unavailable, using system audio for this session" => "Ήχος παιχνιδιού: δεν γίνεται εγγραφή ανά εφαρμογή, χρησιμοποιείται ο ήχος συστήματος",
+        "No hardware video encoder available for this codec" => "Δεν υπάρχει κωδικοποιητής υλικού για αυτόν τον codec",
+        "HDR display detected — GPU HDR-to-SDR tone mapping active." => "Εντοπίστηκε οθόνη HDR — τα χρώματα μετατρέπονται σε SDR.",
+        "Recording at {}x{}: the video encoder is too slow for {}x{} at {} fps" => "Εγγραφή σε {}x{}: ο κωδικοποιητής είναι πολύ αργός για {}x{} στα {} fps",
+        "Recording at {}x{} — the capture source is smaller than {}" => "Εγγραφή σε {}x{} — η πηγή είναι μικρότερη από {}",
+        "Using {} — your GPU encoder tops out at ~{} Mpix/s" => "Χρήση {} — ο κωδικοποιητής GPU φτάνει έως ~{} Mpix/s",
+        "Encoder capacity: ~{} Mpix/s — switched to {}" => "Δυνατότητα κωδικοποιητή: ~{} Mpix/s — αλλαγή σε {}",
+        "Encoder capacity: ~{} Mpix/s" => "Δυνατότητα κωδικοποιητή: ~{} Mpix/s",
+        "Downloading neural speech model (~40 MB)..." => "Λήψη μοντέλου φωνής (~40 MB)...",
+        "Voice model verification failed" => "Ο έλεγχος του μοντέλου φωνής απέτυχε",
+        "Microphone busy or unavailable — retrying" => "Το μικρόφωνο είναι απασχολημένο ή μη διαθέσιμο — νέα προσπάθεια",
+        "Microphone busy or unavailable" => "Το μικρόφωνο είναι απασχολημένο ή μη διαθέσιμο",
+        "Select Rewind Clips Folder" => "Επιλογή φακέλου κλιπ του Rewind",
+        "Export Selected Clips To Folder" => "Εξαγωγή επιλεγμένων κλιπ σε φάκελο",
+        "Select Background Image (PNG / JPG)" => "Επιλογή εικόνας φόντου (PNG / JPG)",
+        "Select Game Executable (.exe)" => "Επιλογή αρχείου παιχνιδιού (.exe)",
+        "Select Custom Keybind Sound" => "Επιλογή ήχου πλήκτρου",
+        "Executable Files (*.exe)" => "Εκτελέσιμα αρχεία (*.exe)",
+        "Audio Files (*.wav;*.mp3;*.ogg;*.flac)" => "Αρχεία ήχου (*.wav;*.mp3;*.ogg;*.flac)",
+        "All Files (*.*)" => "Όλα τα αρχεία (*.*)",
+        "Just watched" => "Μόλις το είδες",
+        "Picture Adjustments" => "Ρυθμίσεις εικόνας",
+        "Customize popup" => "Προσαρμογή ειδοποίησης",
+        "Game Recognition" => "Αναγνώριση παιχνιδιών",
+        "Clip Timing" => "Χρονισμός κλιπ",
+        "Integrations" => "Ενσωματώσεις",
+        "Popup Notifications" => "Αναδυόμενες ειδοποιήσεις",
+        "Playback & Editing" => "Αναπαραγωγή & επεξεργασία",
+        "Performance" => "Απόδοση",
+        "Troubleshooting" => "Αντιμετώπιση προβλημάτων",
+        "Default" => "Προεπιλογή",
+        "Always on" => "Πάντα ενεργό",
+        "Restart CS2 once" => "Κάνε επανεκκίνηση το CS2 μία φορά",
+        "Auto Clip can then see your kills" => "Μετά το Auto Clip θα βλέπει τα kills σου",
+        "Restart Dota 2 once" => "Κάνε επανεκκίνηση το Dota 2 μία φορά",
+        "First add -gamestateintegration to its Steam launch options" => "Πρόσθεσε πρώτα το -gamestateintegration στις επιλογές εκκίνησης του Steam",
+        "Restart CS2 once to enable game events" => "Κάνε επανεκκίνηση το CS2 μία φορά για να ενεργοποιηθούν τα συμβάντα",
+        "Restart Dota 2 with -gamestateintegration in its Steam launch options" => "Κάνε επανεκκίνηση το Dota 2 με -gamestateintegration στις επιλογές εκκίνησης του Steam",
+        "Player Kill" => "Kill παίκτη",
         _ => return None,
     })
+}
+
+pub fn translate_auto_clip_status(_lang: AppLanguage, status: &str) -> String {
+    status.to_owned()
+}
+
+pub fn format_encoder_fps_banner(
+    lang: AppLanguage,
+    active_fps: u32,
+    requested_fps: u32,
+    retry_in_secs: Option<u32>,
+) -> String {
+    let active = active_fps.to_string();
+    if let Some(secs) = retry_in_secs {
+        let req = requested_fps.to_string();
+        let wait = secs.to_string();
+        tr_fill(
+            lang,
+            "The video encoder can't keep up. Recording at {} fps. Next try at {} fps in {}s.",
+            &[&active, &req, &wait],
+        )
+    } else {
+        tr_fill(
+            lang,
+            "The video encoder can't keep up. Recording at {} fps.",
+            &[&active],
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn auto_clip_mark_only_statuses_and_fps_banner_translate_in_every_language() {
+        for lang in AppLanguage::ALL.into_iter().skip(1) {
+            for sample in [
+                "Waiting for game",
+                "Marking kills (Valorant)",
+                "Marking kills (League of Legends) - LoL Live Client API not reachable",
+                "No kill marks for Minecraft",
+                "Paused for Counter-Strike 2",
+                "Coming soon for Fortnite",
+                "Auto-Clip only marks kills",
+            ] {
+                let translated = translate_auto_clip_status(lang, sample);
+                assert_ne!(translated, sample, "{lang:?} did not translate {sample:?}");
+            }
+            let with_wait = format_encoder_fps_banner(lang, 60, 90, Some(15));
+            assert!(with_wait.contains("60") && with_wait.contains("90") && with_wait.contains("15"));
+            let without_wait = format_encoder_fps_banner(lang, 45, 90, None);
+            assert!(without_wait.contains("45"));
+            if matches!(lang, AppLanguage::Deutsch | AppLanguage::Greek) {
+                assert_ne!(
+                    with_wait,
+                    format_encoder_fps_banner(AppLanguage::English, 60, 90, Some(15))
+                );
+                assert_ne!(
+                    without_wait,
+                    format_encoder_fps_banner(AppLanguage::English, 45, 90, None)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn filled_texts_keep_every_value_in_every_language() {
+        for lang in AppLanguage::ALL {
+            for (en, values) in [
+                ("Import ({})", &["7"][..]),
+                ("Showing {} of {}", &["3", "9"]),
+                ("Exporting {}... {}%", &["{}", "42"]),
+                ("Exporting under {} MB at {}p{} — longer clip, quality reduced", &["20", "720", "30"]),
+            ] {
+                let text = tr_fill(lang, en, values);
+                assert!(values.iter().all(|v| text.contains(v)), "{lang:?}: {text}");
+                assert_eq!(text.matches("{}").count(), values.iter().filter(|v| **v == "{}").count());
+            }
+        }
+    }
+
+    #[test]
+    fn daemon_messages_stay_in_english_in_english_only_build() {
+        for en in REASON_MESSAGES.iter().chain(NAME_MESSAGES) {
+            let values: Vec<String> =
+                (1..=en.matches("{}").count()).map(|i| format!("{i}7.mp4")).collect();
+            let values: Vec<&str> = values.iter().map(String::as_str).collect();
+            let msg = fill(en, &values);
+            assert_eq!(tr_message(AppLanguage::English, &msg), msg);
+            for lang in [AppLanguage::Deutsch, AppLanguage::Greek] {
+                assert_eq!(tr_message(lang, &msg), msg, "English only build: {msg:?}");
+            }
+        }
+        for msg in [
+            "Recording stopped: The disk is almost full",
+            "Recording stopped: VALORANT was closed",
+            "Renamed clip to Settings",
+            "Some new message",
+        ] {
+            assert_eq!(tr_message(AppLanguage::Deutsch, msg), msg);
+        }
+    }
+
+    #[test]
+    fn english_only_build_keeps_ui_text_in_english() {
+        let lang = AppLanguage::ArabicEgypt;
+        assert!(ARABIC.len() > 800);
+        assert_eq!(tr_search(lang, "Home"), "Home");
+        assert_eq!(tr_dyn(lang, "Home"), "Home");
+        assert_eq!(tr_dyn(lang, "Discord"), "Discord");
+        for (en, text) in ARABIC.iter() {
+            assert!(!crate::arabic::is_unshaped(&text.joined), "{en:?} is not joined");
+        }
+    }
+
+    #[test]
+    fn every_text_in_the_template_has_german_and_greek() {
+        const GAME_TERMS: &str = "|Clip 15s|Clip 30s|Clip 1m|Clip 2m|Clip 5m|Kills & Headshots|Round Wins|Match Wins|\
+            Roshan / Rampage|Champion Kills|Multi-Kills & Ace|Victory|Kills (Screen)|Kill Sounds|Round / Match Win|Goals|\
+            Saves|Epic Highlights|Victory Royale|Squad Wipe|Champion|Deaths|Advancements|Boss Kills|Play of the Game|\
+            Killstreaks|Raid Highlights|Chicken Dinner|Heists / Stunts|Missions|Kill|Ace|Kill Sound|Round Win|\
+            Champion Kill|Death|Goal|Advancement|Boss Defeated|Highlight|Audio Spike|";
+        let missing: Vec<&str> = include_str!("../translations/en_template.txt")
+            .lines()
+            .filter(|l| !l.starts_with('#'))
+            .filter_map(|l| l.split_once("=>"))
+            .map(|(en, _)| en.trim())
+            .filter(|en| !en.contains(['{', '\\']) && !GAME_TERMS.contains(&format!("|{en}|")))
+            .filter(|en| tr_de(en).is_none() || tr_el(en).is_none())
+            .collect();
+        assert!(missing.is_empty(), "{missing:?}");
+    }
+
+    #[test]
+    fn translation_files_keep_every_placeholder() {
+        assert!(RUSSIAN.len() > 800);
+        assert!(FRENCH.len() > 800);
+        assert_eq!(tr_dyn(AppLanguage::Russian, "Home"), "Home");
+        assert_eq!(tr_dyn(AppLanguage::French, "Home"), "Home");
+        let arabic = ARABIC.iter().map(|(en, text)| (*en, &text.plain));
+        let russian = RUSSIAN.iter().map(|(en, text)| (*en, text));
+        let french = FRENCH.iter().map(|(en, text)| (*en, text));
+        for (en, text) in arabic.chain(russian).chain(french) {
+            for part in ["{}", "{game}", "{note}", "{configured_fps}", "{drops_count}", "{steady_fps}", "\n"] {
+                assert_eq!(en.matches(part).count(), text.matches(part).count(), "{en:?}");
+            }
+        }
+    }
+}
+
+#[allow(dead_code)]
+pub fn format_steady_fps_banner(
+    _lang: AppLanguage,
+    configured_fps: u32,
+    drops_count: u32,
+    steady_fps: u32,
+) -> String {
+    format!(
+        "{configured_fps} fps overloaded your encoder {drops_count} times. Recording at a steady {steady_fps} fps."
+    )
 }

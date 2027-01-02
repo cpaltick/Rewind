@@ -7,6 +7,58 @@ use std::path::{Path, PathBuf};
 static LAST_CONFIG_WARNING: std::sync::OnceLock<std::sync::Mutex<Option<String>>> =
     std::sync::OnceLock::new();
 
+pub const MAX_CUSTOM_AUDIO_TRACKS: usize = 4;
+const MAX_TRACK_NAME_CHARS: usize = 32;
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct CustomAudioTrack {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub app: String,
+    #[serde(default = "default_custom_track_enabled")]
+    pub enabled: bool,
+    #[serde(default = "default_custom_track_volume")]
+    pub volume: u32,
+}
+
+impl Default for CustomAudioTrack {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            app: String::new(),
+            enabled: default_custom_track_enabled(),
+            volume: default_custom_track_volume(),
+        }
+    }
+}
+
+impl CustomAudioTrack {
+    pub fn target_app(&self) -> Option<&str> {
+        Some(self.app.trim()).filter(|app| !app.is_empty() && !app.eq_ignore_ascii_case("None"))
+    }
+
+    pub fn display_name(&self, slot: usize) -> String {
+        let app = Path::new(self.target_app().unwrap_or_default());
+        let is_exe = app.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("exe"));
+        let stem = if is_exe { app.file_stem() } else { app.file_name() };
+        [clean_track_name(&self.name), clean_track_name(&stem.unwrap_or_default().to_string_lossy())]
+            .into_iter()
+            .find(|name| !name.is_empty())
+            .unwrap_or_else(|| fallback_track_name(slot))
+    }
+}
+
+pub(crate) fn fallback_track_name(slot: usize) -> String {
+    format!("Custom Track {}", slot + 1)
+}
+
+pub(crate) fn clean_track_name(name: &str) -> String {
+    let visible: String = name.chars().filter(|c| !c.is_control()).collect();
+    let short: String = visible.trim().chars().take(MAX_TRACK_NAME_CHARS).collect();
+    short.trim_end().to_owned()
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BufferMode {
     SystemRam,
@@ -83,6 +135,32 @@ impl Resolution {
         }
     }
 
+    pub fn native_size_for(source: (u32, u32), fps: u32, budget_pixels_per_sec: u64) -> (u32, u32) {
+        let native = Self::resolve_native_dimensions(source);
+        let sizes = Self::smaller_sizes(native);
+        std::iter::once(native)
+            .chain(sizes.iter().copied())
+            .find(|&(w, h)| {
+                fits_encode_budget(w as u64 * h as u64 * fps.min(120) as u64, budget_pixels_per_sec)
+            })
+            .or(sizes.last().copied())
+            .unwrap_or(native)
+    }
+
+    pub fn smaller_sizes(size: (u32, u32)) -> Vec<(u32, u32)> {
+        let pixels = size.0 as u64 * size.1 as u64;
+        [Resolution::P1440, Resolution::P1080, Resolution::P720]
+            .into_iter()
+            .map(Resolution::pixel_count)
+            .filter(|&wanted| wanted < pixels)
+            .map(|wanted| {
+                let scale = (wanted as f64 / pixels as f64).sqrt();
+                let even = |v: u32| ((v as f64 * scale + 0.001) as u32).max(2) & !1;
+                (even(size.0), even(size.1))
+            })
+            .collect()
+    }
+
     pub fn pixel_count(self) -> u64 {
         match self.dimensions() {
             Some((w, h)) => w as u64 * h as u64,
@@ -100,24 +178,31 @@ impl Resolution {
 pub enum FrameRate {
     Fps30,
     Fps60,
+    Fps90,
     Fps120,
 }
 
 impl FrameRate {
-    pub const ALL: [FrameRate; 3] = [FrameRate::Fps30, FrameRate::Fps60, FrameRate::Fps120];
+    pub const ALL: [FrameRate; 4] = [FrameRate::Fps30, FrameRate::Fps60, FrameRate::Fps90, FrameRate::Fps120];
 
     pub fn as_u32(self) -> u32 {
         match self {
             FrameRate::Fps30 => 30,
             FrameRate::Fps60 => 60,
+            FrameRate::Fps90 => 90,
             FrameRate::Fps120 => 120,
         }
+    }
+
+    pub fn nearest(fps: u32) -> Self {
+        Self::ALL.into_iter().min_by_key(|rate| rate.as_u32().abs_diff(fps)).unwrap_or(FrameRate::Fps60)
     }
 
     pub fn label(self) -> &'static str {
         match self {
             FrameRate::Fps30 => "30 fps",
             FrameRate::Fps60 => "60 fps",
+            FrameRate::Fps90 => "90 fps",
             FrameRate::Fps120 => "120 fps",
         }
     }
@@ -126,6 +211,7 @@ impl FrameRate {
         match self {
             FrameRate::Fps30 => "30fps",
             FrameRate::Fps60 => "60fps",
+            FrameRate::Fps90 => "90fps",
             FrameRate::Fps120 => "120fps",
         }
     }
@@ -139,8 +225,50 @@ impl FrameRate {
     }
 }
 
+pub const MIN_FPS: u32 = 15;
+pub const MAX_FPS: u32 = 240;
+pub const FASTEST_UNPROBED_H264_FPS: u32 = 90;
+
+fn size_factor_of_fps(fps: u32) -> f32 {
+    const KNOWN: [(f32, f32); 6] = [(15.0, 0.4), (30.0, 0.65), (60.0, 1.0), (90.0, 1.3), (120.0, 1.55), (240.0, 2.4)];
+    let fps = (fps as f32).clamp(KNOWN[0].0, KNOWN[5].0);
+    let at = KNOWN.iter().position(|k| k.0 >= fps).unwrap_or(5).max(1);
+    let ((slow, small), (fast, big)) = (KNOWN[at - 1], KNOWN[at]);
+    small + (big - small) * (fps - slow) / (fast - slow)
+}
+
 pub const ENCODE_BUDGET_TOLERANCE_PCT: u64 = 110;
 pub const SCREEN_DETECTION_RETENTION_SECS: u32 = 180;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct EncodeBudgets {
+    pub h264: u64,
+    pub hevc: u64,
+    pub av1: u64,
+}
+
+impl EncodeBudgets {
+    pub fn get(&self, codec: VideoCodec) -> u64 {
+        match codec {
+            VideoCodec::H264 => self.h264,
+            VideoCodec::Hevc => self.hevc,
+            VideoCodec::Av1 => self.av1,
+        }
+    }
+
+    pub fn set(&mut self, codec: VideoCodec, pixels_per_sec: u64) {
+        match codec {
+            VideoCodec::H264 => self.h264 = pixels_per_sec,
+            VideoCodec::Hevc => self.hevc = pixels_per_sec,
+            VideoCodec::Av1 => self.av1 = pixels_per_sec,
+        }
+    }
+
+    pub fn measured(&self) -> bool {
+        *self != Self::default()
+    }
+}
 
 pub fn fits_encode_budget(pixels_per_sec: u64, budget_pixels_per_sec: u64) -> bool {
     budget_pixels_per_sec == 0
@@ -393,7 +521,7 @@ impl ColorAdjust {
         self.clamped() == Self::default()
     }
 
-    fn clamped(self) -> Self {
+    pub(crate) fn clamped(self) -> Self {
         Self {
             brightness: self.brightness.clamp(-100, 100),
             contrast: self.contrast.clamp(-100, 100),
@@ -429,6 +557,92 @@ impl ColorAdjust {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum CloudProviderKind {
+    #[default]
+    #[serde(alias = "S3", alias = "Dropbox")]
+    GoogleDrive,
+}
+
+impl CloudProviderKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::GoogleDrive => "Google Drive",
+        }
+    }
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::GoogleDrive => "gdrive",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct CloudConfig {
+    pub enabled: bool,
+    pub provider: CloudProviderKind,
+    pub auto_upload: bool,
+    pub auto_upload_since_unix: i64,
+    pub local_delete_after_days: Option<u32>,
+    pub cloud_delete_after_days: Option<u32>,
+    pub gdrive_client_id: String,
+}
+
+impl CloudConfig {
+    pub fn follow(&mut self, old: &Self, now_unix: i64) {
+        let on = |c: &Self| c.enabled && c.auto_upload;
+        self.auto_upload_since_unix =
+            if on(self) && !on(old) { now_unix } else { old.auto_upload_since_unix };
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum KeystrokeInputMode {
+    KeyboardMouse,
+    Controller,
+    #[default]
+    Auto,
+}
+
+impl KeystrokeInputMode {
+    pub const ALL: [Self; 3] = [Self::Auto, Self::KeyboardMouse, Self::Controller];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Automatic",
+            Self::KeyboardMouse => "Keyboard & mouse",
+            Self::Controller => "Controller",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum ControllerLabelStyle {
+    #[default]
+    Auto,
+    Xbox,
+    #[serde(alias = "PlayStation")]
+    Ps5,
+    Ps4,
+    Generic,
+}
+
+impl ControllerLabelStyle {
+    pub const ALL: [Self; 5] = [Self::Auto, Self::Xbox, Self::Ps5, Self::Ps4, Self::Generic];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Automatic",
+            Self::Xbox => "Xbox",
+            Self::Ps5 => "PS5",
+            Self::Ps4 => "PS4",
+            Self::Generic => "Generic",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct KeystrokeConfig {
@@ -439,6 +653,8 @@ pub struct KeystrokeConfig {
     pub opacity: u32,
     pub mouse: bool,
     pub desktop: bool,
+    pub input_mode: KeystrokeInputMode,
+    pub controller_labels: ControllerLabelStyle,
 }
 
 impl Default for KeystrokeConfig {
@@ -451,6 +667,8 @@ impl Default for KeystrokeConfig {
             opacity: 90,
             mouse: true,
             desktop: false,
+            input_mode: KeystrokeInputMode::Auto,
+            controller_labels: ControllerLabelStyle::Auto,
         }
     }
 }
@@ -479,6 +697,24 @@ impl SharpenLevel {
             Self::Off => 0.0,
             Self::Light => 0.42,
             Self::Medium => 0.72,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum MicInputMode {
+    #[default]
+    OpenMic,
+    PushToTalk,
+}
+
+impl MicInputMode {
+    pub const ALL: [Self; 2] = [Self::OpenMic, Self::PushToTalk];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::OpenMic => "Open Mic",
+            Self::PushToTalk => "Push to Talk",
         }
     }
 }
@@ -541,6 +777,8 @@ pub struct AppConfig {
     pub buffer_mode: BufferMode,
     pub resolution: Resolution,
     pub fps: FrameRate,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_fps: Option<u32>,
     pub codec: VideoCodec,
     pub encoder_preference: EncoderPreference,
     pub rate_control: RateControl,
@@ -553,9 +791,17 @@ pub struct AppConfig {
     pub game_audio_volume: u32,
     pub mic_device: String,
     pub mic_enabled: bool,
-    pub mic_volume: u32,
     #[serde(default)]
+    pub mic_input_mode: MicInputMode,
+    pub mic_volume: u32,
+    #[serde(default = "default_mic_auto_gain")]
+    pub mic_auto_gain: bool,
+    #[serde(default = "default_mic_agc_level")]
+    pub mic_agc_level: u32,
+    #[serde(default = "default_clip_editor_enabled")]
     pub clip_editor_enabled: bool,
+    #[serde(default)]
+    pub clip_editor_v2_migrated: bool,
     #[serde(alias = "multi_track_audio")]
     pub separate_audio_tracks: bool,
     #[serde(default)]
@@ -575,17 +821,31 @@ pub struct AppConfig {
     #[serde(default = "default_music_audio_volume")]
     pub music_audio_volume: u32,
     #[serde(default)]
+    pub custom_audio_tracks: Vec<CustomAudioTrack>,
+    #[serde(default)]
     pub voice_clip_enabled: bool,
     #[serde(default = "default_voice_clip_phrase")]
     pub voice_clip_phrase: String,
 
+    #[serde(default)]
+    pub controller_hotkeys: crate::controller_hotkeys::Bindings,
+    #[serde(default = "unbound_app")]
+    pub hotkey_toggle_app: String,
     pub hotkey_save_clip: String,
+    #[serde(default)]
+    pub hotkey_save_clip_secondary: String,
+    #[serde(default = "default_replay_length_secondary_secs")]
+    pub replay_length_secondary_secs: u32,
     pub hotkey_toggle_mic: String,
     pub hotkey_add_bookmark: String,
     #[serde(default = "default_hotkey_toggle_recording")]
     pub hotkey_toggle_recording: String,
     #[serde(default = "default_hotkey_toggle_replay")]
     pub hotkey_toggle_replay: String,
+    #[serde(default = "default_hotkey_push_to_talk")]
+    pub hotkey_push_to_talk: String,
+    #[serde(default)]
+    pub allow_overlapping_clips: bool,
 
     pub clips_folder: String,
     pub max_storage_gb: u32,
@@ -620,9 +880,13 @@ pub struct AppConfig {
     #[serde(default)]
     pub keystrokes: KeystrokeConfig,
     #[serde(default)]
+    pub cloud: CloudConfig,
+    #[serde(default)]
     pub auto_switch_to_game: bool,
     #[serde(default)]
     pub stretch_clips_16_9: bool,
+    #[serde(default)]
+    pub stretch_to_16_9: bool,
     #[serde(default)]
     pub profile_name: String,
     #[serde(default)]
@@ -633,6 +897,8 @@ pub struct AppConfig {
     pub hidden_game_covers: Vec<String>,
     #[serde(default)]
     pub encode_budget_pixels_per_sec: u64,
+    #[serde(default)]
+    pub encode_budgets: EncodeBudgets,
     #[serde(default)]
     pub encode_budget_gpu: String,
     #[serde(default)]
@@ -657,6 +923,11 @@ pub struct AppConfig {
     pub eco_mode: EcoMode,
     #[serde(default)]
     pub h264_120fps_ok: bool,
+    /// Strict native capture: keep the requested resolution and FPS even when
+    /// the encoder cannot keep up. Overload, dropped frames and queue pressure
+    /// are reported instead of silently lowering the quality.
+    #[serde(default)]
+    pub strict_native_60: bool,
     #[serde(default)]
     pub ui_theme: UiTheme,
     #[serde(default)]
@@ -972,16 +1243,16 @@ pub const AUTO_CLIP_GAMES: &[AutoClipGameSpec] = &[
         name: "Rocket League",
         source_kind: "Logs",
         caps: AutoClipGameCaps {
-            kills: true,
+            kills: false,
             multikills: false,
-            wins: true,
+            wins: false,
             audio: false,
             kill_sounds: false,
             screen: false,
         },
         events: &[
-            event_supported("Goals", AutoClipRuleFlag::Kills),
-            event_supported("Match Wins", AutoClipRuleFlag::Wins),
+            event_soon("Goals"),
+            event_soon("Match Wins"),
             event_soon("Saves"),
             event_soon("Epic Highlights"),
         ],
@@ -1126,10 +1397,16 @@ impl AutoClipSensitivity {
     }
 }
 
+fn default_min_kills_to_clip() -> u8 {
+    1
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AutoClipConfig {
     pub enabled: bool,
+    #[serde(default)]
+    pub mark_only: bool,
     pub cs2_gsi_enabled: bool,
     pub lol_live_enabled: bool,
     pub audio_spike_enabled: bool,
@@ -1139,6 +1416,8 @@ pub struct AutoClipConfig {
     pub clip_kills: bool,
     pub clip_multikills: bool,
     pub clip_wins: bool,
+    #[serde(default = "default_min_kills_to_clip")]
+    pub min_kills_to_clip: u8,
     pub cooldown_secs: u32,
     pub merge_window_secs: u32,
     #[serde(default)]
@@ -1149,6 +1428,7 @@ impl Default for AutoClipConfig {
     fn default() -> Self {
         Self {
             enabled: false,
+            mark_only: false,
             cs2_gsi_enabled: true,
             lol_live_enabled: true,
             audio_spike_enabled: false,
@@ -1157,6 +1437,7 @@ impl Default for AutoClipConfig {
             clip_kills: true,
             clip_multikills: true,
             clip_wins: true,
+            min_kills_to_clip: 1,
             cooldown_secs: 15,
             merge_window_secs: 12,
             game_rules: Vec::new(),
@@ -1227,6 +1508,10 @@ impl AutoClipConfig {
         rule
     }
 
+    pub fn watching(&self, replay_on: bool, recording: bool) -> bool {
+        self.enabled && (replay_on || (self.mark_only && recording))
+    }
+
     pub fn screen_kills_on(&self, game_id: &str) -> bool {
         let rule = self.rule_for_game(game_id);
         self.enabled
@@ -1255,20 +1540,29 @@ pub enum AppLanguage {
     English,
     Deutsch,
     Greek,
+    #[serde(alias = "ar-EG", alias = "Arabic")]
+    ArabicEgypt,
+    #[serde(alias = "ru")]
+    Russian,
+    #[serde(alias = "fr")]
+    French,
 }
 
 impl AppLanguage {
-    pub const ALL: [AppLanguage; 3] = [
-        AppLanguage::English,
-        AppLanguage::Deutsch,
-        AppLanguage::Greek,
-    ];
+    pub const ALL: [AppLanguage; 1] = [AppLanguage::English];
+
+    pub fn is_rtl(self) -> bool {
+        self == AppLanguage::ArabicEgypt
+    }
 
     pub fn label(self) -> &'static str {
         match self {
             AppLanguage::English => "English",
             AppLanguage::Deutsch => "Deutsch",
             AppLanguage::Greek => "Ελληνικά",
+            AppLanguage::ArabicEgypt => "العربية (مصري)",
+            AppLanguage::Russian => "Русский",
+            AppLanguage::French => "Français",
         }
     }
 }
@@ -1280,6 +1574,7 @@ impl Default for AppConfig {
             buffer_mode: BufferMode::SystemRam,
             resolution: Resolution::Native,
             fps: FrameRate::Fps60,
+            custom_fps: None,
             codec: VideoCodec::Hevc,
             encoder_preference: EncoderPreference::Auto,
             rate_control: RateControl::Cqp,
@@ -1291,8 +1586,12 @@ impl Default for AppConfig {
             game_audio_volume: 100,
             mic_device: "Default Input Device".to_owned(),
             mic_enabled: true,
+            mic_input_mode: MicInputMode::default(),
             mic_volume: 85,
+            mic_auto_gain: true,
+            mic_agc_level: 50,
             clip_editor_enabled: true,
+            clip_editor_v2_migrated: true,
             separate_audio_tracks: false,
             audio_tracks_v2_migrated: true,
             excluded_apps: Vec::new(),
@@ -1302,13 +1601,20 @@ impl Default for AppConfig {
             music_app: default_music_app(),
             music_track_enabled: false,
             music_audio_volume: default_music_audio_volume(),
+            custom_audio_tracks: Vec::new(),
             voice_clip_enabled: false,
             voice_clip_phrase: default_voice_clip_phrase(),
+            controller_hotkeys: Default::default(),
+            hotkey_toggle_app: unbound_app(),
             hotkey_save_clip: "F8".to_owned(),
+            hotkey_save_clip_secondary: String::new(),
+            replay_length_secondary_secs: default_replay_length_secondary_secs(),
             hotkey_toggle_mic: "Ctrl+M".to_owned(),
             hotkey_add_bookmark: "F9".to_owned(),
             hotkey_toggle_recording: default_hotkey_toggle_recording(),
             hotkey_toggle_replay: default_hotkey_toggle_replay(),
+            hotkey_push_to_talk: default_hotkey_push_to_talk(),
+            allow_overlapping_clips: false,
             clips_folder: default_clips_folder().to_string_lossy().into_owned(),
             max_storage_gb: 0,
             auto_delete_oldest: false,
@@ -1334,13 +1640,16 @@ impl Default for AppConfig {
             capture_sharpen: SharpenLevel::Off,
             colors: ColorAdjust::default(),
             keystrokes: KeystrokeConfig::default(),
+            cloud: CloudConfig::default(),
             auto_switch_to_game: false,
             stretch_clips_16_9: false,
+            stretch_to_16_9: false,
             profile_name: String::new(),
             profile_avatar_path: String::new(),
             custom_game_covers: std::collections::BTreeMap::new(),
             hidden_game_covers: Vec::new(),
             encode_budget_pixels_per_sec: 0,
+            encode_budgets: EncodeBudgets::default(),
             encode_budget_gpu: String::new(),
             language: AppLanguage::English,
             window_width: None,
@@ -1352,6 +1661,7 @@ impl Default for AppConfig {
             custom_export_cap_mb: default_custom_export_cap_mb(),
             eco_mode: EcoMode::Auto,
             h264_120fps_ok: false,
+            strict_native_60: false,
             ui_theme: UiTheme::Rewind,
             app_size_pct: 0,
             auto_clip: AutoClipConfig::default(),
@@ -1403,12 +1713,18 @@ fn default_last_export_preset() -> String {
 
 pub const DEFAULT_DISCORD_APP_ID: &str = "1574498981218746409";
 
+fn unbound_app() -> String { "None".to_owned() }
+
 fn default_hotkey_toggle_recording() -> String {
     "F10".to_owned()
 }
 
 fn default_hotkey_toggle_replay() -> String {
     "None".to_owned()
+}
+
+fn default_hotkey_push_to_talk() -> String {
+    "Mouse 4".to_owned()
 }
 
 fn default_snip_hotkey() -> String {
@@ -1427,12 +1743,24 @@ fn default_voice_comms_app() -> String {
     "Discord.exe".to_owned()
 }
 
+fn default_clip_editor_enabled() -> bool {
+    true
+}
+
 fn default_voice_track_enabled() -> bool {
     true
 }
 
 fn default_voice_audio_volume() -> u32 {
     100
+}
+
+fn default_mic_auto_gain() -> bool {
+    true
+}
+
+fn default_mic_agc_level() -> u32 {
+    50
 }
 
 fn default_music_app() -> String {
@@ -1443,26 +1771,43 @@ fn default_music_audio_volume() -> u32 {
     100
 }
 
+fn default_custom_track_enabled() -> bool {
+    true
+}
+
+fn default_custom_track_volume() -> u32 {
+    100
+}
+
 fn default_voice_clip_phrase() -> String {
     "Rewind, clip that".to_owned()
 }
 
+fn default_replay_length_secondary_secs() -> u32 {
+    60
+}
+
+pub(crate) fn clamp_secondary_length(secs: u32) -> u32 {
+    secs.clamp(5, 300)
+}
+
 pub fn normalize_loaded_config(mut cfg: AppConfig) -> AppConfig {
+    cfg.language = AppLanguage::English;
     if !cfg.audio_tracks_v2_migrated {
         cfg.separate_audio_tracks = false;
         cfg.audio_tracks_v2_migrated = true;
     }
+    if !cfg.clip_editor_v2_migrated {
+        cfg.clip_editor_enabled = true;
+        cfg.clip_editor_v2_migrated = true;
+    }
     if cfg.discord_app_id.trim().is_empty() {
         cfg.discord_app_id = DEFAULT_DISCORD_APP_ID.to_owned();
-    }
-    if cfg.hotkey_toggle_recording.trim().is_empty()
-        || cfg.hotkey_toggle_recording.eq_ignore_ascii_case("none")
-    {
-        cfg.hotkey_toggle_recording = default_hotkey_toggle_recording();
     }
     if cfg.clips_folder.trim().is_empty() {
         cfg.clips_folder = default_clips_folder().to_string_lossy().into_owned();
     }
+    keep_clips_out_of_exports(&mut cfg, reserved_exports_dir().as_deref());
     if cfg.max_storage_gb != 0 && cfg.max_storage_gb < 10 {
         cfg.max_storage_gb = 10;
     }
@@ -1487,6 +1832,12 @@ pub fn normalize_loaded_config(mut cfg: AppConfig) -> AppConfig {
         cfg.music_app = cfg.music_app.trim().to_owned();
     }
     cfg.music_audio_volume = cfg.music_audio_volume.min(100);
+    cfg.custom_audio_tracks.truncate(MAX_CUSTOM_AUDIO_TRACKS);
+    for track in &mut cfg.custom_audio_tracks {
+        track.name = clean_track_name(&track.name);
+        track.app = track.target_app().unwrap_or_default().to_owned();
+        track.volume = track.volume.min(100);
+    }
     let mut dedup_excluded = Vec::with_capacity(cfg.excluded_apps.len());
     for raw in cfg.excluded_apps.drain(..) {
         let t = raw.trim();
@@ -1501,10 +1852,12 @@ pub fn normalize_loaded_config(mut cfg: AppConfig) -> AppConfig {
         }
     }
     cfg.excluded_apps = dedup_excluded;
-    cfg.cqp_qp = cfg.cqp_qp.clamp(12, 32);
+    cfg.cqp_qp = cfg.cqp_qp.clamp(10, 32);
+    cfg.set_effective_fps(cfg.effective_fps());
     cfg.custom_export_cap_mb = cfg.custom_export_cap_mb.clamp(5, 500);
     cfg.auto_clip.cooldown_secs = cfg.auto_clip.cooldown_secs.clamp(5, 120);
-    cfg.auto_clip.merge_window_secs = cfg.auto_clip.merge_window_secs.clamp(3, 30);
+    cfg.auto_clip.min_kills_to_clip = cfg.auto_clip.min_kills_to_clip.clamp(1, 5);
+    cfg.auto_clip.merge_window_secs = cfg.auto_clip.merge_window_secs.clamp(3, 60);
     let preset_key = cfg.last_export_preset.trim().to_ascii_lowercase();
     cfg.last_export_preset = if matches!(
         preset_key.as_str(),
@@ -1529,11 +1882,27 @@ pub fn normalize_loaded_config(mut cfg: AppConfig) -> AppConfig {
     cfg.custom_sound_bookmark_volume = cfg.custom_sound_bookmark_volume.min(100);
     cfg.custom_sound_replay = cfg.custom_sound_replay.trim().to_owned();
     cfg.custom_sound_replay_volume = cfg.custom_sound_replay_volume.min(100);
-    cfg.snip_hotkey = if cfg.snip_hotkey.trim().is_empty() {
-        "None".to_owned()
-    } else {
-        cfg.snip_hotkey.trim().to_owned()
+    for hotkey in [
+        &mut cfg.hotkey_toggle_app,
+        &mut cfg.hotkey_save_clip,
+        &mut cfg.hotkey_toggle_mic,
+        &mut cfg.hotkey_add_bookmark,
+        &mut cfg.hotkey_toggle_recording,
+        &mut cfg.hotkey_toggle_replay,
+        &mut cfg.hotkey_push_to_talk,
+        &mut cfg.snip_hotkey,
+    ] {
+        *hotkey = match hotkey.trim() {
+            "" => "None".to_owned(),
+            combo if combo.eq_ignore_ascii_case("none") => "None".to_owned(),
+            combo => combo.to_owned(),
+        };
+    }
+    cfg.hotkey_save_clip_secondary = match cfg.hotkey_save_clip_secondary.trim() {
+        combo if combo.eq_ignore_ascii_case("none") => String::new(),
+        combo => combo.to_owned(),
     };
+    cfg.replay_length_secondary_secs = clamp_secondary_length(cfg.replay_length_secondary_secs);
     cfg.snip_folder = cfg.snip_folder.trim().to_owned();
     cfg.overlay = cfg.overlay.normalized();
     cfg
@@ -1556,6 +1925,29 @@ fn is_cargo_test_exe(exe: &Path) -> bool {
 }
 
 impl AppConfig {
+    pub fn effective_fps(&self) -> u32 {
+        self.custom_fps
+            .map(|fps| fps.clamp(MIN_FPS, MAX_FPS))
+            .filter(|&fps| FrameRate::nearest(fps) == self.fps)
+            .unwrap_or(self.fps.as_u32())
+    }
+
+    pub fn set_effective_fps(&mut self, fps: u32) {
+        let fps = fps.clamp(MIN_FPS, MAX_FPS);
+        self.fps = FrameRate::nearest(fps);
+        self.custom_fps = (self.fps.as_u32() != fps).then_some(fps);
+    }
+
+    pub fn h264_fps_blocked(&self) -> bool {
+        self.codec == VideoCodec::H264
+            && self.effective_fps() > FASTEST_UNPROBED_H264_FPS
+            && !self.h264_speed_known()
+    }
+
+    pub fn h264_speed_known(&self) -> bool {
+        self.h264_120fps_ok || self.encode_budgets.h264 > 0
+    }
+
     pub fn effective_overlay_config(&self) -> OverlayConfig {
         let mut ov = self.overlay.clone().normalized();
         ov.medal_style = self.ui_theme == UiTheme::Medal;
@@ -1573,6 +1965,9 @@ impl AppConfig {
         if let Ok(exe) = std::env::current_exe() {
             if cfg!(debug_assertions) && is_cargo_test_exe(&exe) {
                 return std::env::temp_dir().join("rewind-tests");
+            }
+            if let Some(dir) = crate::win_ffi::package_local_state_dir() {
+                return dir;
             }
             if let Some(dir) = exe.parent() {
                 if dir.join("portable.flag").exists() {
@@ -1596,6 +1991,7 @@ impl AppConfig {
     }
 
     pub fn load_from_dir(dir: &Path) -> Self {
+        let import_pending = import_pending(dir);
         let toml_path = dir.join("config.toml");
         let mut toml_err: Option<String> = None;
         match fs::read_to_string(&toml_path) {
@@ -1658,7 +2054,9 @@ impl AppConfig {
         }
 
         let cfg = salvaged.map_or_else(Self::default, normalize_loaded_config);
-        let _ = cfg.save_to_dir(dir);
+        if !import_pending {
+            let _ = cfg.save_to_dir(dir);
+        }
         cfg
     }
 
@@ -1691,19 +2089,15 @@ impl AppConfig {
                         (px / (1920.0 * 1080.0)).clamp(0.45, 3.0)
                     }
                 };
-                let fps_scale = match self.fps {
-                    FrameRate::Fps30 => 0.65,
-                    FrameRate::Fps60 => 1.0,
-                    FrameRate::Fps120 => 1.55,
-                };
+                let fps_scale = size_factor_of_fps(self.effective_fps());
                 let codec_scale = match self.codec {
                     VideoCodec::Hevc => 1.0,
                     VideoCodec::Av1 => 0.80,
                     VideoCodec::H264 => 1.35,
                 };
-                let qp = self.cqp_qp.clamp(14, 28) as f32;
+                let qp = self.cqp_qp.clamp(10, 28) as f32;
                 let qp_scale = 2.0_f32.powf((20.0 - qp) / 6.0);
-                (18.0 * res_scale * fps_scale * codec_scale * qp_scale).clamp(4.0, 120.0)
+                (18.0 * res_scale * fps_scale * codec_scale * qp_scale).clamp(4.0, 240.0)
             }
             RateControl::Cbr => self.bitrate_mbps as f32,
         };
@@ -1711,19 +2105,36 @@ impl AppConfig {
         ((effective_mbps * total_secs) / 8.0).round() as u32
     }
 
+    pub fn secondary_save_hotkey(&self) -> Option<(u32, u32)> {
+        let combo = crate::win_ffi::parse_hotkey_combo(&self.hotkey_save_clip_secondary)?;
+        (crate::win_ffi::parse_hotkey_combo(&self.hotkey_save_clip) != Some(combo)).then_some(combo)
+    }
+
+    pub fn clip_secs(&self, secondary: bool) -> u32 {
+        if secondary {
+            clamp_secondary_length(self.replay_length_secondary_secs)
+        } else {
+            self.clip_length.seconds()
+        }
+    }
+
     pub fn total_replay_window_secs(&self) -> u32 {
+        self.replay_window_secs(false)
+    }
+
+    pub fn replay_window_secs(&self, secondary: bool) -> u32 {
         let post = match self.clip_post_buffer_secs {
             5 | 10 | 15 => self.clip_post_buffer_secs,
             _ => 0,
         };
-        self.clip_length.seconds().saturating_add(post)
+        self.clip_secs(secondary).saturating_add(post)
     }
 
     /// Extra ring-buffer retention so a multi-kill burst (which waits for the merge
     /// window before saving) still has the lead-up to its first event.
     pub fn auto_clip_retention_slack_secs(&self) -> u32 {
-        if self.auto_clip.enabled {
-            self.auto_clip.merge_window_secs.clamp(3, 45).saturating_add(10)
+        if self.auto_clip.enabled && !self.auto_clip.mark_only {
+            self.auto_clip.merge_window_secs.clamp(3, 60).saturating_add(10)
         } else {
             0
         }
@@ -1733,11 +2144,25 @@ impl AppConfig {
     pub fn replay_retention_secs(&self) -> u32 {
         let base = self
             .total_replay_window_secs()
+            .max(self.secondary_save_hotkey().map_or(0, |_| self.replay_window_secs(true)))
             .saturating_add(self.auto_clip_retention_slack_secs());
-        if self.auto_clip.screen_kills_on("valorant") {
+        if self.auto_clip.screen_kills_on("valorant") && !self.auto_clip.mark_only {
             base.max(SCREEN_DETECTION_RETENTION_SECS)
         } else {
             base
+        }
+    }
+
+    pub fn custom_audio_track_names(&self) -> Vec<String> {
+        self.custom_audio_tracks.iter().enumerate().map(|(slot, t)| t.display_name(slot)).collect()
+    }
+
+    pub fn recorded_custom_tracks(&self) -> usize {
+        let recorded = |t: &&CustomAudioTrack| t.enabled && t.target_app().is_some();
+        if self.separate_audio_tracks {
+            self.custom_audio_tracks.iter().take(MAX_CUSTOM_AUDIO_TRACKS).filter(recorded).count()
+        } else {
+            0
         }
     }
 
@@ -1747,7 +2172,8 @@ impl AppConfig {
 
     pub fn ring_buffer_budget_bytes_for(&self, source: (u32, u32)) -> usize {
         let clip_mb = self.estimated_clip_mb_for(source) as u64;
-        let audio_mb = (self.replay_retention_secs() as u64 * 384) / 1024;
+        let audio_kb_per_sec = 384 + 192 * self.recorded_custom_tracks() as u64;
+        let audio_mb = (self.replay_retention_secs() as u64 * audio_kb_per_sec) / 1024;
         let headroom_pct = match self.rate_control {
             RateControl::Cqp => 300,
             RateControl::Cbr => 180,
@@ -1756,23 +2182,19 @@ impl AppConfig {
         with_headroom.clamp(48, 4096) as usize * 1024 * 1024
     }
 
-    pub fn top_bar_quality_label(&self) -> String {
-        format!("{} {}", self.resolution.label(), self.fps.compact_label())
-    }
-
     pub fn fits_encode_budget(&self, budget_pixels_per_sec: u64) -> bool {
         self.fits_encode_budget_for((1920, 1080), budget_pixels_per_sec)
     }
 
     pub fn fits_encode_budget_for(&self, source: (u32, u32), budget_pixels_per_sec: u64) -> bool {
         crate::config::fits_encode_budget(
-            self.fps.pixel_rate_for(self.resolution, source),
+            self.resolution.resolved_pixel_count(source) * self.effective_fps() as u64,
             budget_pixels_per_sec,
         )
     }
 
     pub fn downgrade_to_encode_budget(&mut self, budget_pixels_per_sec: u64) -> bool {
-        let h264_120_ok = self.h264_120fps_ok || budget_pixels_per_sec == 0;
+        let h264_120_ok = self.h264_speed_known() || budget_pixels_per_sec == 0;
         self.downgrade_to_encode_budget_for((1920, 1080), budget_pixels_per_sec, h264_120_ok)
     }
 
@@ -1782,51 +2204,30 @@ impl AppConfig {
         budget_pixels_per_sec: u64,
         h264_120_ok: bool,
     ) -> bool {
-        let mut changed = false;
-        if self.codec == VideoCodec::H264 && self.fps == FrameRate::Fps120 && !h264_120_ok {
-            self.fps = FrameRate::Fps60;
-            changed = true;
+        if self.strict_native_60 {
+            return false;
         }
-        if budget_pixels_per_sec > 0 && !self.fits_encode_budget_for(source, budget_pixels_per_sec) {
-            let max_px = self.resolution.resolved_pixel_count(source);
-            let candidates: &[(Resolution, FrameRate)] = if self.fps == FrameRate::Fps120 {
-                &[
-                    (Resolution::P1080, FrameRate::Fps120),
-                    (Resolution::P720, FrameRate::Fps120),
-                    (Resolution::P1440, FrameRate::Fps60),
-                    (Resolution::P1080, FrameRate::Fps60),
-                    (Resolution::P720, FrameRate::Fps60),
-                    (Resolution::P1080, FrameRate::Fps30),
-                    (Resolution::P720, FrameRate::Fps30),
-                ]
-            } else {
-                &[
-                    (Resolution::P1440, FrameRate::Fps60),
-                    (Resolution::P1080, FrameRate::Fps60),
-                    (Resolution::P720, FrameRate::Fps60),
-                    (Resolution::P1080, FrameRate::Fps30),
-                    (Resolution::P720, FrameRate::Fps30),
-                ]
-            };
-            let picked = candidates
-                .iter()
-                .copied()
-                .find(|&(res, fps)| {
-                    res.pixel_count() <= max_px
-                        && !(self.codec == VideoCodec::H264 && fps == FrameRate::Fps120 && !h264_120_ok)
-                        && crate::config::fits_encode_budget(
-                            fps.pixel_rate(res),
-                            budget_pixels_per_sec,
-                        )
-                })
-                .unwrap_or((Resolution::P720, FrameRate::Fps30));
-            if picked != (self.resolution, self.fps) {
-                self.resolution = picked.0;
-                self.fps = picked.1;
-                changed = true;
-            }
-        }
-        changed
+        let before = (self.resolution, self.effective_fps());
+        let h264_too_fast =
+            |fps| self.codec == VideoCodec::H264 && fps > FASTEST_UNPROBED_H264_FPS && !h264_120_ok;
+        let wanted = if h264_too_fast(before.1) { FASTEST_UNPROBED_H264_FPS } else { before.1 };
+        let max_px = self.resolution.resolved_pixel_count(source);
+        let fits = |pixels: u64, fps: u32| {
+            crate::config::fits_encode_budget(pixels * fps as u64, budget_pixels_per_sec)
+        };
+        let picked = if fits(max_px, wanted) {
+            (self.resolution, wanted)
+        } else {
+            std::iter::once(wanted)
+                .chain([120, 60, 30].into_iter().filter(|&fps| fps < wanted && !h264_too_fast(fps)))
+                .flat_map(|fps| [Resolution::P1440, Resolution::P1080, Resolution::P720].map(|res| (res, fps)))
+                .filter(|&(res, fps)| res.pixel_count() <= max_px && (fps <= 120 || res != Resolution::P720))
+                .find(|&(res, fps)| fits(res.pixel_count(), fps))
+                .unwrap_or((Resolution::P720, wanted.min(30)))
+        };
+        self.resolution = picked.0;
+        self.set_effective_fps(picked.1);
+        picked != before
     }
 
     pub fn effective_accent_rgb(&self) -> [u8; 3] {
@@ -1862,6 +2263,255 @@ impl AppConfig {
         } else {
             self.custom_accent_rgb = rgb;
         }
+    }
+}
+
+fn classic_data_dir() -> Option<PathBuf> {
+    std::env::var_os("APPDATA").map(|dir| PathBuf::from(dir).join("Rewind"))
+}
+
+const CLASSIC_FILES: [&str; 3] = ["config.toml", "clips.db", "clips.db-wal"];
+const DESKTOP_FILES: [&str; 4] = ["config.toml", "config.json", "clips.db", "clips.db-wal"];
+
+fn staged_import_dir(dir: &Path) -> PathBuf {
+    dir.join("desktop-import")
+}
+
+fn needs_classic_import(classic: &Path, dir: &Path) -> bool {
+    staged_import_dir(dir).join("ready").exists()
+        || (classic.join("config.toml").exists()
+            && !dir.join("config.toml").exists()
+            && !dir.join("clips.db").exists())
+}
+
+fn stage_classic_data(classic: &Path, dir: &Path) -> std::io::Result<()> {
+    let staged = staged_import_dir(dir);
+    if staged.exists() {
+        fs::remove_dir_all(&staged)?;
+    }
+    fs::create_dir_all(&staged)?;
+    copy_data_files(classic, &staged, &CLASSIC_FILES)?;
+    fs::File::create(staged.join("ready"))?.sync_all()
+}
+
+fn copy_data_files(from: &Path, to: &Path, names: &[&str]) -> std::io::Result<()> {
+    fs::create_dir_all(to)?;
+    for name in names {
+        if from.join(name).exists() {
+            fs::copy(from.join(name), to.join(name))?;
+            fs::OpenOptions::new().write(true).open(to.join(name))?.sync_all()?;
+        }
+    }
+    Ok(())
+}
+
+fn publish_staged_data(dir: &Path) -> std::io::Result<()> {
+    let staged = staged_import_dir(dir);
+    for name in CLASSIC_FILES {
+        if staged.join(name).exists() {
+            fs::rename(staged.join(name), dir.join(name))?;
+        }
+    }
+    if staged.join("previous").exists() {
+        fs::rename(staged.join("previous"), backup_dir(dir, "desktop"))?;
+    }
+    fs::remove_file(staged.join("ready"))?;
+    let _ = fs::remove_dir_all(staged);
+    Ok(())
+}
+
+fn run_classic_import(classic: &Path, dir: &Path) -> std::io::Result<()> {
+    if !staged_import_dir(dir).join("ready").exists() {
+        stage_classic_data(classic, dir)?;
+    }
+    publish_staged_data(dir)
+}
+
+const STORE_FAMILY_NAME: &str = "Biobuch.Rewind-GameClipper_24bswqhywsp5g";
+const STORE_ANSWERED: &str = "store-import.done";
+
+fn store_data_dir(dir: &Path) -> Option<PathBuf> {
+    if crate::win_ffi::is_packaged() || classic_data_dir().as_deref() != Some(dir) {
+        return None;
+    }
+    let local = std::env::var_os("LOCALAPPDATA")?;
+    Some(PathBuf::from(local).join("Packages").join(STORE_FAMILY_NAME).join("LocalState"))
+}
+
+fn has_own_data(dir: &Path) -> bool {
+    ["config.toml", "config.json", "clips.db"].iter().any(|name| dir.join(name).exists())
+}
+
+fn has_new_store_data(store: &Path, dir: &Path) -> bool {
+    store.join("config.toml").exists()
+        && store.join("clips.db").exists()
+        && !staged_import_dir(store).join("ready").exists()
+        && !staged_import_dir(dir).join("ready").exists()
+        && !dir.join(STORE_ANSWERED).exists()
+}
+
+fn needs_store_import(store: &Path, dir: &Path) -> bool {
+    staged_import_dir(dir).join("ready").exists()
+        || (has_new_store_data(store, dir) && !has_own_data(dir))
+}
+
+fn backup_dir(dir: &Path, version: &str) -> PathBuf {
+    dir.join(format!("backup-{version}-{}", crate::win_ffi::unix_now_secs()))
+}
+
+fn copy_store_data(store: &Path, to: &Path) -> std::io::Result<()> {
+    let had_log = store.join("clips.db-wal").exists();
+    copy_data_files(store, to, &CLASSIC_FILES)?;
+    let complete = |dir: &Path| {
+        dir.join("config.toml").exists()
+            && dir.join("clips.db").exists()
+            && dir.join("clips.db-wal").exists() == had_log
+    };
+    if complete(to) && complete(store) {
+        return Ok(());
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::NotFound,
+        "The files of the Microsoft Store version are no longer complete.",
+    ))
+}
+
+fn stage_store_data(store: &Path, dir: &Path) -> std::io::Result<()> {
+    let staged = staged_import_dir(dir);
+    if staged.exists() {
+        fs::remove_dir_all(&staged)?;
+    }
+    if has_own_data(dir) {
+        copy_data_files(dir, &staged.join("previous"), &DESKTOP_FILES)?;
+    }
+    copy_store_data(store, &staged)?;
+    if !staged.join("clips.db-wal").exists() {
+        fs::File::create(staged.join("clips.db-wal"))?.sync_all()?;
+    }
+    fs::File::create(staged.join("ready"))?.sync_all()
+}
+
+fn run_store_import(store: &Path, dir: &Path) -> std::io::Result<bool> {
+    if staged_import_dir(dir).join("undo").exists() {
+        undo_store_import(dir)?;
+        return Ok(false);
+    }
+    if !staged_import_dir(dir).join("ready").exists() {
+        stage_store_data(store, dir)?;
+    }
+    fs::write(dir.join(STORE_ANSWERED), "")?;
+    publish_staged_data(dir)?;
+    Ok(true)
+}
+
+fn undo_store_import(dir: &Path) -> std::io::Result<()> {
+    let staged = staged_import_dir(dir);
+    let previous = staged.join("previous");
+    if staged.join("ready").exists() {
+        let undoing = staged.join("undo").exists();
+        if !undoing && !previous.exists() && CLASSIC_FILES.iter().all(|name| !staged.join(name).exists()) {
+            return fs::remove_dir_all(staged);
+        }
+        if !undoing {
+            fs::File::create(staged.join("undo"))?.sync_all()?;
+        }
+        if previous.exists() {
+            copy_data_files(&previous, dir, &DESKTOP_FILES)?;
+        }
+        for name in DESKTOP_FILES {
+            if !previous.join(name).exists() && dir.join(name).exists() {
+                fs::remove_file(dir.join(name))?;
+            }
+        }
+        if dir.join(STORE_ANSWERED).exists() {
+            fs::remove_file(dir.join(STORE_ANSWERED))?;
+        }
+        fs::remove_file(staged.join("ready"))?;
+    }
+    if staged.exists() {
+        fs::remove_dir_all(staged)?;
+    }
+    Ok(())
+}
+
+fn decline_store_data(store: &Path, dir: &Path) -> std::io::Result<()> {
+    copy_store_data(store, &backup_dir(dir, "store"))?;
+    fs::write(dir.join(STORE_ANSWERED), "")
+}
+
+pub fn must_choose_store_data(dir: &Path) -> bool {
+    store_data_dir(dir).is_some_and(|store| has_new_store_data(&store, dir) && has_own_data(dir))
+}
+
+pub fn import_store_data(dir: &Path) -> std::io::Result<bool> {
+    let Some(store) = store_data_dir(dir) else {
+        return Ok(false);
+    };
+    let imported = run_store_import(&store, dir)?;
+    if imported {
+        crate::log::info("config", "copied settings and clip list from the Microsoft Store version");
+    }
+    Ok(imported)
+}
+
+pub fn keep_desktop_data(dir: &Path) -> std::io::Result<()> {
+    store_data_dir(dir).map_or(Ok(()), |store| decline_store_data(&store, dir))
+}
+
+pub fn import_pending(dir: &Path) -> bool {
+    if crate::win_ffi::is_packaged() {
+        classic_data_dir().is_some_and(|classic| needs_classic_import(&classic, dir))
+    } else {
+        store_data_dir(dir).is_some_and(|store| needs_store_import(&store, dir))
+    }
+}
+
+pub fn import_other_version(dir: &Path) -> std::io::Result<bool> {
+    if !import_pending(dir) {
+        return Ok(false);
+    }
+    if !crate::win_ffi::is_packaged() {
+        return import_store_data(dir);
+    }
+    let Some(classic) = classic_data_dir() else {
+        return Ok(false);
+    };
+    run_classic_import(&classic, dir)?;
+    crate::log::info("config", "copied settings and clip list from the desktop version");
+    Ok(true)
+}
+
+pub fn skip_import(dir: &Path) -> std::io::Result<()> {
+    if !crate::win_ffi::is_packaged() {
+        return undo_store_import(dir);
+    }
+    let staged = staged_import_dir(dir);
+    if staged.exists() {
+        fs::remove_dir_all(staged)?;
+    }
+    AppConfig::default().save_to_dir(dir)
+}
+
+pub fn store_exports_dir() -> PathBuf {
+    default_clips_folder().with_file_name("Rewind Exports")
+}
+
+pub fn reserved_exports_dir() -> Option<PathBuf> {
+    crate::win_ffi::is_packaged().then(store_exports_dir)
+}
+
+pub fn is_inside_exports(path: &Path, exports: Option<&Path>) -> bool {
+    let comparable = |path: &Path| {
+        let full = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let text = full.to_string_lossy().replace('/', "\\").to_lowercase();
+        PathBuf::from(text.strip_prefix(r"\\?\").unwrap_or(&text))
+    };
+    exports.is_some_and(|exports| comparable(path).starts_with(comparable(exports)))
+}
+
+fn keep_clips_out_of_exports(cfg: &mut AppConfig, exports: Option<&Path>) {
+    if is_inside_exports(Path::new(&cfg.clips_folder), exports) {
+        cfg.clips_folder = default_clips_folder().to_string_lossy().into_owned();
     }
 }
 
@@ -1923,6 +2573,40 @@ mod tests {
     use super::*;
 
     #[test]
+    fn an_older_playstation_choice_still_loads() {
+        let style = |name: &str| serde_json::from_str::<ControllerLabelStyle>(&format!("\"{name}\"")).unwrap();
+        assert_eq!(style("PlayStation"), ControllerLabelStyle::Ps5);
+        for kept in ControllerLabelStyle::ALL {
+            assert_eq!(style(&format!("{kept:?}")), kept);
+        }
+    }
+
+    #[test]
+    fn the_cloud_is_off_at_first_and_only_later_clips_are_sent_on_their_own() {
+        let old: AppConfig = toml::from_str("replay_on = true").unwrap_or_default();
+        assert_eq!(old.cloud, CloudConfig::default());
+        assert!(!old.cloud.enabled && !old.cloud.auto_upload && old.cloud.local_delete_after_days.is_none());
+        let mut cfg = AppConfig::default();
+        cfg.cloud.local_delete_after_days = Some(0);
+        cfg.cloud.gdrive_client_id = "own-id".to_owned();
+        let text = toml::to_string_pretty(&cfg).unwrap();
+        assert_eq!(toml::from_str::<AppConfig>(&text).unwrap().cloud, cfg.cloud);
+        for old in ["provider = \"S3\"\ns3_bucket = \"clips\"", "provider = \"Dropbox\"\ndropbox_app_key = \"key\""] {
+            let removed = text.replace("provider = \"GoogleDrive\"", old);
+            assert_ne!(removed, text);
+            assert_eq!(toml::from_str::<AppConfig>(&removed).unwrap().cloud, cfg.cloud);
+        }
+
+        let off = CloudConfig { enabled: true, ..Default::default() };
+        let mut on = CloudConfig { auto_upload: true, ..off.clone() };
+        on.follow(&off, 100);
+        assert_eq!(on.auto_upload_since_unix, 100);
+        let mut stale = CloudConfig { auto_upload_since_unix: 0, ..on.clone() };
+        stale.follow(&on, 200);
+        assert_eq!(stale.auto_upload_since_unix, 100);
+    }
+
+    #[test]
     fn downgrade_4k60_at_250_mpix_budget() {
         let mut cfg = AppConfig {
             codec: VideoCodec::Hevc,
@@ -1933,6 +2617,32 @@ mod tests {
         assert!(cfg.downgrade_to_encode_budget(250_000_000));
         assert_eq!(cfg.resolution, Resolution::P1440);
         assert_eq!(cfg.fps, FrameRate::Fps60);
+    }
+
+    #[test]
+    fn strict_native_60_never_lowers_resolution_or_frame_rate() {
+        let mut cfg = AppConfig {
+            codec: VideoCodec::Hevc,
+            resolution: Resolution::Native,
+            fps: FrameRate::Fps60,
+            strict_native_60: true,
+            ..AppConfig::default()
+        };
+        let before = (cfg.resolution, cfg.effective_fps());
+        assert!(!cfg.downgrade_to_encode_budget_for((2560, 1600), 10_000_000, false));
+        assert_eq!((cfg.resolution, cfg.effective_fps()), before);
+        assert!(!cfg.downgrade_to_encode_budget(1_000_000));
+        assert_eq!((cfg.resolution, cfg.effective_fps()), before);
+
+        let mut normal = AppConfig { strict_native_60: false, ..cfg.clone() };
+        assert!(normal.downgrade_to_encode_budget_for((2560, 1600), 10_000_000, false));
+        assert_ne!((normal.resolution, normal.effective_fps()), before);
+
+        let mut older = AppConfig::default();
+        assert!(!older.strict_native_60);
+        older.strict_native_60 = true;
+        let text = toml::to_string_pretty(&older).unwrap();
+        assert!(toml::from_str::<AppConfig>(&text).unwrap().strict_native_60);
     }
 
     #[test]
@@ -1968,7 +2678,7 @@ mod tests {
             ..AppConfig::default()
         };
         assert!(cfg_no.downgrade_to_encode_budget(280_000_000));
-        assert_eq!(cfg_no.fps, FrameRate::Fps60);
+        assert_eq!(cfg_no.fps, FrameRate::Fps90);
 
         let loaded = normalize_loaded_config(AppConfig {
             codec: VideoCodec::H264,
@@ -1976,6 +2686,161 @@ mod tests {
             ..AppConfig::default()
         });
         assert_eq!(loaded.fps, FrameRate::Fps120);
+    }
+
+    #[test]
+    fn ninety_fps_is_a_real_choice_and_works_with_h264() {
+        assert_eq!(FrameRate::ALL.map(FrameRate::as_u32), [30, 60, 90, 120]);
+        assert_eq!((FrameRate::Fps90.label(), FrameRate::Fps90.compact_label()), ("90 fps", "90fps"));
+        let cfg = |resolution, fps| AppConfig { codec: VideoCodec::H264, resolution, fps, ..AppConfig::default() };
+        let mut fits = cfg(Resolution::P1080, FrameRate::Fps90);
+        assert!(!fits.downgrade_to_encode_budget(200_000_000));
+        assert_eq!(fits.fps, FrameRate::Fps90);
+        let mut smaller = cfg(Resolution::K4, FrameRate::Fps90);
+        assert!(smaller.downgrade_to_encode_budget(200_000_000));
+        assert_eq!((smaller.resolution, smaller.fps), (Resolution::P1080, FrameRate::Fps90));
+        let mut slower = cfg(Resolution::P720, FrameRate::Fps90);
+        assert!(slower.downgrade_to_encode_budget(60_000_000));
+        assert_eq!((slower.resolution, slower.fps), (Resolution::P720, FrameRate::Fps60));
+        let mb = |fps| cfg(Resolution::P1080, fps).estimated_clip_mb_for((1920, 1080));
+        assert!(mb(FrameRate::Fps60) < mb(FrameRate::Fps90) && mb(FrameRate::Fps90) < mb(FrameRate::Fps120));
+        let text = toml::to_string(&fits).unwrap();
+        assert_eq!(toml::from_str::<AppConfig>(&text).unwrap().fps, FrameRate::Fps90);
+    }
+
+    #[test]
+    fn any_frame_rate_from_15_to_240_can_be_chosen_and_an_older_rewind_still_reads_the_file() {
+        let mut cfg = AppConfig::default();
+        for (asked, fps, preset, custom) in [
+            (15, 15, FrameRate::Fps30, Some(15)),
+            (60, 60, FrameRate::Fps60, None),
+            (75, 75, FrameRate::Fps60, Some(75)),
+            (144, 144, FrameRate::Fps120, Some(144)),
+            (240, 240, FrameRate::Fps120, Some(240)),
+            (1, 15, FrameRate::Fps30, Some(15)),
+            (999, 240, FrameRate::Fps120, Some(240)),
+            (120, 120, FrameRate::Fps120, None),
+        ] {
+            cfg.set_effective_fps(asked);
+            assert_eq!((cfg.effective_fps(), cfg.fps, cfg.custom_fps), (fps, preset, custom), "{asked}");
+            let text = toml::to_string_pretty(&cfg).unwrap();
+            assert_eq!(toml::from_str::<AppConfig>(&text).unwrap().effective_fps(), fps);
+            let table: toml::Table = toml::from_str(&text).unwrap();
+            let old: FrameRate = table["fps"].clone().try_into().unwrap();
+            assert_eq!((old, table.contains_key("custom_fps")), (preset, custom.is_some()));
+        }
+        cfg.set_effective_fps(144);
+        cfg.fps = FrameRate::Fps60;
+        assert_eq!(cfg.effective_fps(), 60);
+        assert_eq!(normalize_loaded_config(cfg).custom_fps, None);
+        let read = |text: &str| normalize_loaded_config(toml::from_str(text).unwrap());
+        let odd = read("fps = \"Fps120\"\ncustom_fps = 5000\ncqp_qp = 3\n");
+        assert_eq!((odd.effective_fps(), odd.cqp_qp), (240, 10));
+    }
+
+    #[test]
+    fn a_custom_frame_rate_obeys_the_same_limits_as_a_preset() {
+        let after = |codec, resolution, fps, budget: u64, h264_ok| {
+            let mut cfg = AppConfig { codec, resolution, ..AppConfig::default() };
+            cfg.set_effective_fps(fps);
+            let changed = cfg.downgrade_to_encode_budget_for((1920, 1080), budget * 1_000_000, h264_ok);
+            assert_eq!(changed, (cfg.resolution, cfg.effective_fps()) != (resolution, fps));
+            (cfg.resolution, cfg.effective_fps())
+        };
+        use Resolution::*;
+        use VideoCodec::*;
+        assert_eq!(after(H264, P1080, 144, 0, false), (P1080, 90));
+        assert_eq!(after(H264, P1080, 100, 900, false), (P1080, 90));
+        assert_eq!(after(H264, P1080, 144, 900, true), (P1080, 144));
+        assert_eq!(after(Hevc, P1080, 240, 900, false), (P1080, 240));
+        assert_eq!(after(Hevc, P1080, 240, 250, false), (P1080, 120));
+        assert_eq!(after(Hevc, P1080, 165, 250, false), (P1080, 120));
+        assert_eq!(after(Hevc, P1080, 240, 130, false), (P720, 120));
+        assert_eq!(after(Hevc, K4, 30, 150, false), (P1440, 30));
+        assert_eq!(after(Hevc, K4, 24, 210, false), (K4, 24));
+        assert_eq!(after(Hevc, P1080, 24, 20, false), (P720, 24));
+        assert_eq!(after(Hevc, P720, 15, 1, false), (P720, 15));
+        let mut fast = AppConfig { codec: H264, ..AppConfig::default() };
+        fast.set_effective_fps(144);
+        assert!(fast.h264_fps_blocked());
+        fast.h264_120fps_ok = true;
+        assert!(!fast.h264_fps_blocked());
+    }
+
+    #[test]
+    fn each_codec_keeps_its_own_measured_speed_and_older_files_still_load() {
+        let mut cfg = AppConfig { codec: VideoCodec::H264, encode_budget_pixels_per_sec: 246, ..AppConfig::default() };
+        cfg.set_effective_fps(144);
+        assert!(cfg.h264_fps_blocked());
+        for (codec, speed) in [(VideoCodec::H264, 250), (VideoCodec::Hevc, 380), (VideoCodec::Av1, 500)] {
+            cfg.encode_budgets.set(codec, speed);
+            assert_eq!(cfg.encode_budgets.get(codec), speed);
+        }
+        assert!(!cfg.h264_fps_blocked());
+        let text = toml::to_string_pretty(&cfg).unwrap();
+        assert_eq!(toml::from_str::<AppConfig>(&text).unwrap().encode_budgets, cfg.encode_budgets);
+        let mut older: toml::Table = toml::from_str(&text).unwrap();
+        older.remove("encode_budgets").unwrap();
+        let older: AppConfig = older.try_into().unwrap();
+        assert_eq!((older.encode_budgets.measured(), older.encode_budget_pixels_per_sec), (false, 246));
+    }
+
+    #[test]
+    fn a_rate_above_120_never_makes_the_native_picture_smaller() {
+        let size = |fps, speed: u64| Resolution::native_size_for((1920, 1080), fps, speed * 1_000_000);
+        assert_eq!([120, 144, 240].map(|fps| size(fps, 250)), [(1920, 1080); 3]);
+        assert_eq!([120, 240].map(|fps| size(fps, 130)), [(1280, 720); 2]);
+    }
+
+    #[test]
+    fn the_size_estimate_follows_quality_and_every_frame_rate() {
+        let mb = |qp, fps| {
+            let mut cfg = AppConfig { cqp_qp: qp, codec: VideoCodec::Hevc, ..AppConfig::default() };
+            cfg.set_effective_fps(fps);
+            (cfg.estimated_clip_mb_for((1920, 1080)), cfg.ring_buffer_budget_bytes_for((1920, 1080)))
+        };
+        let sizes = |all: [(u32, usize); 6]| assert!(all.windows(2).all(|w| w[0] < w[1]), "{all:?}");
+        sizes([15, 24, 30, 60, 144, 240].map(|fps| mb(20, fps)));
+        sizes([20, 14, 13, 12, 11, 10].map(|qp| mb(qp, 60)));
+        assert_eq!([30, 60, 90, 120].map(size_factor_of_fps), [0.65, 1.0, 1.3, 1.55]);
+    }
+
+    #[test]
+    fn an_older_config_keeps_both_new_clip_switches_off() {
+        let old: AppConfig = toml::from_str("replay_on = true\n[auto_clip]\nenabled = true\n").unwrap();
+        assert!(!old.allow_overlapping_clips);
+        assert!(old.auto_clip.enabled && !old.auto_clip.mark_only);
+    }
+
+    #[test]
+    fn marking_kills_needs_no_longer_replay_and_also_runs_while_recording() {
+        let mut cfg = AppConfig::default();
+        let plain = cfg.replay_retention_secs();
+        cfg.auto_clip.enabled = true;
+        cfg.auto_clip.screen_detection_enabled = true;
+        assert!(cfg.replay_retention_secs() > plain);
+        assert!(cfg.auto_clip.watching(true, false) && !cfg.auto_clip.watching(false, true));
+        cfg.auto_clip.mark_only = true;
+        assert_eq!(cfg.replay_retention_secs(), plain);
+        assert!(cfg.auto_clip.watching(true, false) && cfg.auto_clip.watching(false, true));
+        assert!(!cfg.auto_clip.watching(false, false));
+        cfg.auto_clip.enabled = false;
+        assert!(!cfg.auto_clip.watching(true, true));
+    }
+
+    #[test]
+    fn a_native_picture_never_asks_for_more_than_the_encoder_can_do() {
+        let size = |w, h, fps, budget: u64| Resolution::native_size_for((w, h), fps, budget * 1_000_000);
+        assert_eq!(size(1920, 1080, 60, 243), (1920, 1080));
+        assert_eq!(size(2560, 1440, 60, 243), (2560, 1440));
+        assert_eq!(size(2560, 1440, 120, 243), (1920, 1080));
+        assert_eq!(size(2560, 1440, 60, 160), (1920, 1080));
+        assert_eq!(size(2560, 1440, 120, 0), (2560, 1440));
+        assert_eq!(size(3840, 2160, 60, 243), (2560, 1440));
+        assert_eq!(size(1280, 720, 120, 10), (1280, 720));
+        let (w, h) = size(3440, 1440, 120, 243);
+        assert!((w as f64 / h as f64 - 3440.0 / 1440.0).abs() < 0.01, "{w}x{h}");
+        assert!(w % 2 == 0 && h % 2 == 0 && w * h <= 1920 * 1080, "{w}x{h}");
     }
 
     #[test]
@@ -2195,7 +3060,7 @@ mod tests {
             .collect();
         assert_eq!(
             soon,
-            ["fortnite", "apex", "overwatch2", "r6_siege", "cod", "rust", "pubg", "gta5"]
+            ["rocket_league", "fortnite", "apex", "overwatch2", "r6_siege", "cod", "rust", "pubg", "gta5"]
         );
         let mut cfg = AutoClipConfig::default();
         for game_id in soon {
@@ -2250,7 +3115,7 @@ mod tests {
             .iter()
             .filter(|spec| spec.supports_game_events())
             .count();
-        assert_eq!(event_games, 5);
+        assert_eq!(event_games, 4);
 
         let mut rule = AutoClipGameRule::default();
         AutoClipRuleFlag::Kills.set(&mut rule, false);
@@ -2326,6 +3191,62 @@ mod tests {
         assert_eq!(norm.custom_sound_mic_mute_volume, 100);
         assert_eq!(norm.custom_sound_bookmark, "C:\\Sounds\\bm.wav");
         assert_eq!(norm.custom_sound_bookmark_volume, 65);
+    }
+
+    #[test]
+    fn a_config_without_push_to_talk_keeps_an_open_microphone() {
+        let old: String = toml::to_string(&AppConfig { mic_volume: 61, ..AppConfig::default() })
+            .unwrap()
+            .lines()
+            .filter(|l| !l.starts_with("mic_input_mode") && !l.starts_with("hotkey_push_to_talk"))
+            .map(|l| format!("{l}\n"))
+            .collect();
+        let mut cfg = normalize_loaded_config(toml::from_str(&old).unwrap());
+        assert_eq!((cfg.mic_input_mode, cfg.mic_volume), (MicInputMode::OpenMic, 61));
+        assert_eq!(cfg.hotkey_push_to_talk, "Mouse 4");
+
+        cfg.mic_input_mode = MicInputMode::PushToTalk;
+        for (typed, kept) in [("None", "None"), ("  ", "None"), (" Ctrl+Mouse 5 ", "Ctrl+Mouse 5")] {
+            cfg.hotkey_push_to_talk = typed.to_owned();
+            let raw = toml::to_string(&cfg).unwrap();
+            let loaded = normalize_loaded_config(toml::from_str(&raw).unwrap());
+            assert_eq!(loaded.mic_input_mode, MicInputMode::PushToTalk);
+            assert_eq!(loaded.hotkey_push_to_talk, kept);
+        }
+    }
+
+    #[test]
+    fn disabled_toggle_recording_and_other_hotkeys_stay_disabled_after_reload() {
+        let old: String = toml::to_string(&AppConfig::default())
+            .unwrap()
+            .lines()
+            .filter(|l| !l.starts_with("hotkey_toggle_recording"))
+            .map(|l| format!("{l}\n"))
+            .collect();
+        let migrated = normalize_loaded_config(toml::from_str(&old).unwrap());
+        assert_eq!(migrated.hotkey_toggle_recording, "F10");
+
+        for (typed, kept) in [("None", "None"), ("none", "None"), ("  ", "None"), (" F11 ", "F11")] {
+            let cfg = AppConfig {
+                hotkey_save_clip: typed.to_owned(),
+                hotkey_toggle_mic: typed.to_owned(),
+                hotkey_add_bookmark: typed.to_owned(),
+                hotkey_toggle_recording: typed.to_owned(),
+                hotkey_toggle_replay: typed.to_owned(),
+                hotkey_push_to_talk: typed.to_owned(),
+                snip_hotkey: typed.to_owned(),
+                ..AppConfig::default()
+            };
+            let raw = toml::to_string(&cfg).unwrap();
+            let loaded = normalize_loaded_config(toml::from_str(&raw).unwrap());
+            assert_eq!(loaded.hotkey_save_clip, kept);
+            assert_eq!(loaded.hotkey_toggle_mic, kept);
+            assert_eq!(loaded.hotkey_add_bookmark, kept);
+            assert_eq!(loaded.hotkey_toggle_recording, kept);
+            assert_eq!(loaded.hotkey_toggle_replay, kept);
+            assert_eq!(loaded.hotkey_push_to_talk, kept);
+            assert_eq!(loaded.snip_hotkey, kept);
+        }
     }
 
     #[test]
@@ -2416,5 +3337,503 @@ mod tests {
         let colors = ColorAdjust { hue: -30, contrast: 12, ..ColorAdjust::default() };
         let text = toml::to_string(&AppConfig { colors, ..AppConfig::default() }).expect("write");
         assert_eq!(toml::from_str::<AppConfig>(&text).expect("read").colors, colors);
+    }
+
+    #[test]
+    fn clip_editor_defaults_on_for_upgraded_configs_and_respects_explicit_off() {
+        let legacy: AppConfig = toml::from_str("cqp_qp = 21").expect("legacy");
+        assert!(legacy.clip_editor_enabled);
+        let legacy = normalize_loaded_config(legacy);
+        assert!(legacy.clip_editor_enabled);
+        assert!(legacy.clip_editor_v2_migrated);
+
+        let upgraded: AppConfig =
+            toml::from_str("cqp_qp = 21\nclip_editor_enabled = false\n").expect("v2.0.0 file");
+        let migrated = normalize_loaded_config(upgraded);
+        assert!(migrated.clip_editor_enabled);
+        assert!(migrated.clip_editor_v2_migrated);
+
+        let explicit_off: AppConfig = toml::from_str(
+            "cqp_qp = 21\nclip_editor_enabled = false\nclip_editor_v2_migrated = true\n",
+        )
+        .expect("explicit off");
+        let kept = normalize_loaded_config(explicit_off);
+        assert!(!kept.clip_editor_enabled);
+        assert!(kept.clip_editor_v2_migrated);
+    }
+
+    #[test]
+    fn custom_audio_tracks_are_cleaned_named_and_kept_in_the_file() {
+        let old: AppConfig = toml::from_str("cqp_qp = 21").expect("older file");
+        assert!(normalize_loaded_config(old).custom_audio_tracks.is_empty());
+
+        let sparse: AppConfig = toml::from_str("[[custom_audio_tracks]]\napp = \"chrome.exe\"\n").expect("sparse");
+        let chrome = CustomAudioTrack { app: "chrome.exe".to_owned(), ..Default::default() };
+        assert_eq!(sparse.custom_audio_tracks, [chrome]);
+        assert!(sparse.custom_audio_tracks[0].enabled && sparse.custom_audio_tracks[0].volume == 100);
+
+        let track = |name: &str, app: &str, volume| CustomAudioTrack {
+            name: name.to_owned(),
+            app: app.to_owned(),
+            enabled: true,
+            volume,
+        };
+        let cfg = normalize_loaded_config(AppConfig {
+            custom_audio_tracks: vec![
+                track("  Mu\0sik \u{1f3b5}\r\n ", " Spotify.exe ", 250),
+                track("\t", "OBS.Studio.EXE", 0),
+                track("", "None", 7),
+                track(&"\u{e4}".repeat(80), "", 100),
+                track("fifth", "a.exe", 100),
+            ],
+            ..AppConfig::default()
+        });
+        let long = "\u{e4}".repeat(MAX_TRACK_NAME_CHARS);
+        assert_eq!(cfg.custom_audio_track_names(), ["Musik \u{1f3b5}", "OBS.Studio", "Custom Track 3", long.as_str()]);
+        assert_eq!(cfg.custom_audio_tracks[0], track("Musik \u{1f3b5}", "Spotify.exe", 100));
+        assert_eq!(cfg.custom_audio_tracks[2].app, "");
+        assert_eq!(track("", "foobar.2000", 1).display_name(0), "foobar.2000");
+        assert_eq!(track("Rewind", "", 1).display_name(0), "Rewind");
+
+        let toml = toml::to_string(&cfg).expect("write toml");
+        let again = normalize_loaded_config(toml::from_str(&toml).expect("read toml"));
+        assert_eq!(again.custom_audio_tracks, cfg.custom_audio_tracks);
+        let json = serde_json::to_string(&cfg).expect("write json");
+        let again: AppConfig = serde_json::from_str(&json).expect("read json");
+        assert_eq!(again.custom_audio_tracks, cfg.custom_audio_tracks);
+
+        let broken = toml.replacen("\nvolume = 100", "\nvolume = \"loud\"", 1);
+        assert!(toml::from_str::<AppConfig>(&broken).is_err());
+        let salvaged = salvage_config(&broken).expect("the other settings survive");
+        assert!(salvaged.custom_audio_tracks.is_empty());
+        assert_eq!(salvaged.cqp_qp, cfg.cqp_qp);
+    }
+
+    #[test]
+    fn the_replay_memory_grows_with_every_recorded_custom_track() {
+        let track = |app: &str, enabled| CustomAudioTrack { app: app.to_owned(), enabled, ..Default::default() };
+        let mut cfg = AppConfig {
+            custom_audio_tracks: vec![track("a.exe", true), track("b.exe", true), track("", true), track("c.exe", false)],
+            ..AppConfig::default()
+        };
+        assert_eq!(cfg.recorded_custom_tracks(), 0);
+        let before = cfg.ring_buffer_budget_bytes();
+        cfg.separate_audio_tracks = true;
+        assert_eq!(cfg.recorded_custom_tracks(), 2);
+        let secs = cfg.replay_retention_secs() as usize;
+        let more = cfg.ring_buffer_budget_bytes() - before;
+        assert!(more + (2 << 20) > secs * 2 * 192_000, "{more} more bytes for {secs} s");
+    }
+
+    #[test]
+    fn imported_settings_cannot_keep_clips_in_the_exports_folder() {
+        let exports = store_exports_dir();
+        let folder_after = |folder: &Path, exports: Option<&Path>| {
+            let mut cfg = AppConfig {
+                clips_folder: folder.to_string_lossy().into_owned(),
+                ..AppConfig::default()
+            };
+            keep_clips_out_of_exports(&mut cfg, exports);
+            PathBuf::from(cfg.clips_folder)
+        };
+        let typed = PathBuf::from(exports.to_string_lossy().to_uppercase().replace('\\', "/"));
+        for folder in [exports.clone(), exports.join("Valorant"), typed] {
+            assert_eq!(folder_after(&folder, Some(&exports)), default_clips_folder());
+            assert_eq!(folder_after(&folder, None), folder);
+        }
+        for folder in [default_clips_folder(), exports.with_file_name("Rewind Exports 2")] {
+            assert_eq!(folder_after(&folder, Some(&exports)), folder);
+        }
+    }
+
+    #[test]
+    fn a_second_save_key_is_off_by_default_and_only_then_costs_nothing() {
+        let old: String = toml::to_string(&AppConfig::default())
+            .unwrap()
+            .lines()
+            .filter(|line| !line.contains("secondary"))
+            .map(|line| format!("{line}\n"))
+            .collect();
+        let mut cfg = normalize_loaded_config(toml::from_str(&old).unwrap());
+        assert_eq!((cfg.hotkey_save_clip_secondary.as_str(), cfg.replay_length_secondary_secs), ("", 60));
+        cfg.auto_clip.enabled = false;
+        cfg.clip_length = ClipLength::Sec30;
+        cfg.replay_length_secondary_secs = 120;
+        for unused in ["", "None", "F8"] {
+            cfg.hotkey_save_clip_secondary = unused.to_owned();
+            assert_eq!(cfg.replay_retention_secs(), 30, "{unused}");
+        }
+        cfg.hotkey_save_clip_secondary = "LCtrl".to_owned();
+        assert_eq!(cfg.replay_retention_secs(), 120);
+        assert_eq!((cfg.replay_window_secs(false), cfg.replay_window_secs(true)), (30, 120));
+        cfg.clip_post_buffer_secs = 10;
+        assert_eq!((cfg.replay_window_secs(true), cfg.replay_retention_secs()), (130, 130));
+        cfg.clip_length = ClipLength::Min5;
+        assert_eq!(cfg.replay_retention_secs(), 310);
+
+        cfg.hotkey_save_clip_secondary = " none ".to_owned();
+        cfg.replay_length_secondary_secs = 9000;
+        let cfg = normalize_loaded_config(cfg);
+        assert_eq!((cfg.hotkey_save_clip_secondary.as_str(), cfg.replay_length_secondary_secs), ("", 300));
+    }
+
+    fn import_folders(name: &str) -> (PathBuf, PathBuf, PathBuf) {
+        let root = std::env::temp_dir().join(format!("rewind_import_{name}_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let (classic, store) = (root.join("classic"), root.join("store"));
+        fs::create_dir_all(&classic).unwrap();
+        fs::create_dir_all(&store).unwrap();
+        (root, classic, store)
+    }
+
+    fn write_classic_data(classic: &Path) {
+        for name in CLASSIC_FILES {
+            fs::write(classic.join(name), format!("desktop {name}")).unwrap();
+        }
+    }
+
+    fn assert_imported(classic: &Path, store: &Path) {
+        for name in CLASSIC_FILES {
+            assert_eq!(fs::read(classic.join(name)).unwrap(), fs::read(store.join(name)).unwrap());
+        }
+        assert_eq!(fs::read_dir(store).unwrap().count(), CLASSIC_FILES.len());
+        assert!(!needs_classic_import(classic, store));
+    }
+
+    #[test]
+    fn the_store_version_copies_the_desktop_settings_and_clips_once() {
+        let (root, classic, store) = import_folders("once");
+        assert!(!needs_classic_import(&classic, &store));
+        write_classic_data(&classic);
+        assert!(needs_classic_import(&classic, &store));
+        run_classic_import(&classic, &store).unwrap();
+        assert_imported(&classic, &store);
+
+        fs::remove_file(store.join("config.toml")).unwrap();
+        assert!(!needs_classic_import(&classic, &store), "the Store clip list must never be replaced");
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_failed_copy_publishes_nothing_and_is_tried_again() {
+        let (root, classic, store) = import_folders("copy");
+        fs::write(classic.join("config.toml"), "desktop config.toml").unwrap();
+        fs::create_dir(classic.join("clips.db")).unwrap();
+        assert!(run_classic_import(&classic, &store).is_err());
+        assert!(!store.join("config.toml").exists() && !store.join("clips.db").exists());
+        assert!(needs_classic_import(&classic, &store));
+
+        fs::remove_dir(classic.join("clips.db")).unwrap();
+        write_classic_data(&classic);
+        run_classic_import(&classic, &store).unwrap();
+        assert_imported(&classic, &store);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn an_import_stopped_halfway_is_finished_on_the_next_start() {
+        for already_moved in 0..=CLASSIC_FILES.len() {
+            let (root, classic, store) = import_folders(&format!("restart{already_moved}"));
+            write_classic_data(&classic);
+            stage_classic_data(&classic, &store).unwrap();
+            for name in &CLASSIC_FILES[..already_moved] {
+                fs::rename(staged_import_dir(&store).join(name), store.join(name)).unwrap();
+            }
+            assert!(needs_classic_import(&classic, &store), "{already_moved} files moved");
+            run_classic_import(&classic, &store).unwrap();
+            assert_imported(&classic, &store);
+            fs::remove_dir_all(&root).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_put_in_place_keeps_the_import_open() {
+        for blocked in CLASSIC_FILES {
+            let (root, classic, store) = import_folders(&format!("blocked_{blocked}"));
+            write_classic_data(&classic);
+            stage_classic_data(&classic, &store).unwrap();
+            fs::create_dir(store.join(blocked)).unwrap();
+            assert!(run_classic_import(&classic, &store).is_err());
+            assert!(needs_classic_import(&classic, &store), "{blocked}");
+            fs::remove_dir(store.join(blocked)).unwrap();
+            run_classic_import(&classic, &store).unwrap();
+            assert_imported(&classic, &store);
+            fs::remove_dir_all(&root).unwrap();
+        }
+    }
+
+    fn write_data(dir: &Path, owner: &str, names: &[&str]) {
+        for name in names {
+            fs::write(dir.join(name), format!("{owner} {name}")).unwrap();
+        }
+    }
+
+    fn assert_data(dir: &Path, owner: &str) {
+        for name in CLASSIC_FILES {
+            assert_eq!(fs::read_to_string(dir.join(name)).unwrap(), format!("{owner} {name}"));
+        }
+    }
+
+    fn only_backup(dir: &Path, version: &str) -> PathBuf {
+        let mut found = fs::read_dir(dir).unwrap().map(|entry| entry.unwrap().path()).filter(|path| {
+            path.file_name().unwrap().to_string_lossy().starts_with(&format!("backup-{version}-"))
+        });
+        let backup = found.next().expect("a backup folder");
+        assert!(found.next().is_none());
+        backup
+    }
+
+    #[test]
+    fn a_new_desktop_install_takes_over_the_store_data_once() {
+        let (root, desktop, store) = import_folders("back_new");
+        write_data(&store, "store", &["config.toml"]);
+        assert!(!needs_store_import(&store, &desktop), "the Store clip list is missing");
+        write_data(&store, "store", &CLASSIC_FILES);
+        assert!(needs_store_import(&store, &desktop));
+        run_store_import(&store, &desktop).unwrap();
+        assert_data(&desktop, "store");
+        assert_data(&store, "store");
+        assert!(!needs_store_import(&store, &desktop) && !has_new_store_data(&store, &desktop));
+        assert_eq!(fs::read_dir(&desktop).unwrap().count(), CLASSIC_FILES.len() + 1);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn desktop_data_is_never_replaced_without_an_answer_and_is_backed_up() {
+        let (root, desktop, store) = import_folders("back_ask");
+        write_data(&store, "store", &CLASSIC_FILES[..2]);
+        write_data(&desktop, "desktop", &CLASSIC_FILES);
+        assert!(!needs_store_import(&store, &desktop) && has_new_store_data(&store, &desktop));
+        run_store_import(&store, &desktop).unwrap();
+        assert_eq!(fs::read_to_string(desktop.join("clips.db")).unwrap(), "store clips.db");
+        assert_eq!(fs::metadata(desktop.join("clips.db-wal")).unwrap().len(), 0);
+        assert_data(&only_backup(&desktop, "desktop"), "desktop");
+        assert!(!has_new_store_data(&store, &desktop));
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn keeping_the_desktop_data_saves_a_copy_of_the_store_data() {
+        let (root, desktop, store) = import_folders("back_keep");
+        write_data(&store, "store", &CLASSIC_FILES);
+        write_data(&desktop, "desktop", &CLASSIC_FILES);
+        decline_store_data(&store, &desktop).unwrap();
+        assert_data(&desktop, "desktop");
+        assert_data(&only_backup(&desktop, "store"), "store");
+        assert!(!has_new_store_data(&store, &desktop) && !needs_store_import(&store, &desktop));
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_store_import_stopped_halfway_is_finished_or_undone() {
+        for undo in [false, true] {
+            for already_moved in 0..=CLASSIC_FILES.len() {
+                let (root, desktop, store) = import_folders(&format!("back_{undo}_{already_moved}"));
+                write_data(&store, "store", &CLASSIC_FILES);
+                write_data(&desktop, "desktop", &CLASSIC_FILES);
+                stage_store_data(&store, &desktop).unwrap();
+                fs::write(desktop.join(STORE_ANSWERED), "").unwrap();
+                for name in &CLASSIC_FILES[..already_moved] {
+                    fs::rename(staged_import_dir(&desktop).join(name), desktop.join(name)).unwrap();
+                }
+                assert!(needs_store_import(&store, &desktop));
+                if undo {
+                    undo_store_import(&desktop).unwrap();
+                    assert_data(&desktop, "desktop");
+                    assert!(has_new_store_data(&store, &desktop), "it asks again next time");
+                } else {
+                    run_store_import(&store, &desktop).unwrap();
+                    assert_data(&desktop, "store");
+                    assert_data(&only_backup(&desktop, "desktop"), "desktop");
+                }
+                assert!(!needs_store_import(&store, &desktop));
+                assert!(!staged_import_dir(&desktop).exists());
+                fs::remove_dir_all(&root).unwrap();
+            }
+        }
+    }
+
+    fn assert_desktop_is_back(desktop: &Path, store: &Path, had: &[&str]) {
+        for name in DESKTOP_FILES {
+            let expected = had.contains(&name).then(|| format!("desktop {name}"));
+            assert_eq!(fs::read_to_string(desktop.join(name)).ok(), expected, "{name}");
+        }
+        assert!(!needs_store_import(store, desktop) || had.is_empty());
+        assert!(has_new_store_data(store, desktop), "it asks again next time");
+        assert!(!staged_import_dir(desktop).exists());
+    }
+
+    #[test]
+    fn an_undo_stopped_after_any_file_is_finished_on_the_next_start() {
+        for had in [&DESKTOP_FILES[..], &DESKTOP_FILES[1..2], &[]] {
+            for published in 0..=CLASSIC_FILES.len() {
+                for restored in 0..=DESKTOP_FILES.len() {
+                    if had.is_empty() && published == CLASSIC_FILES.len() {
+                        continue;
+                    }
+                    let (root, desktop, store) =
+                        import_folders(&format!("undo_{}_{published}_{restored}", had.len()));
+                    write_data(&store, "store", &CLASSIC_FILES);
+                    write_data(&desktop, "desktop", had);
+                    stage_store_data(&store, &desktop).unwrap();
+                    let staged = staged_import_dir(&desktop);
+                    for name in &CLASSIC_FILES[..published] {
+                        fs::rename(staged.join(name), desktop.join(name)).unwrap();
+                    }
+                    fs::write(staged.join("undo"), "").unwrap();
+                    for name in &DESKTOP_FILES[..restored] {
+                        let _ = fs::remove_file(desktop.join(name));
+                        let _ = fs::copy(staged.join("previous").join(name), desktop.join(name));
+                    }
+                    assert!(needs_store_import(&store, &desktop));
+                    assert!(!run_store_import(&store, &desktop).unwrap());
+                    assert_desktop_is_back(&desktop, &store, had);
+                    fs::remove_dir_all(&root).unwrap();
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn an_undo_that_fails_on_a_file_never_turns_back_into_an_import() {
+        for blocked in DESKTOP_FILES {
+            let (root, desktop, store) = import_folders(&format!("undo_blocked_{blocked}"));
+            write_data(&store, "store", &CLASSIC_FILES);
+            write_data(&desktop, "desktop", &DESKTOP_FILES);
+            stage_store_data(&store, &desktop).unwrap();
+            fs::rename(staged_import_dir(&desktop).join("config.toml"), desktop.join("config.toml")).unwrap();
+            fs::remove_file(desktop.join(blocked)).unwrap();
+            fs::create_dir(desktop.join(blocked)).unwrap();
+            assert!(undo_store_import(&desktop).is_err());
+            assert!(needs_store_import(&store, &desktop), "{blocked}");
+            fs::remove_dir(desktop.join(blocked)).unwrap();
+            assert!(!run_store_import(&store, &desktop).unwrap());
+            assert_desktop_is_back(&desktop, &store, &DESKTOP_FILES);
+            fs::remove_dir_all(&root).unwrap();
+        }
+    }
+
+    #[test]
+    fn store_files_that_are_gone_stop_the_import_before_it_changes_anything() {
+        for missing in [&CLASSIC_FILES[..1], &CLASSIC_FILES[1..2], &CLASSIC_FILES[..]] {
+            let (root, desktop, store) = import_folders(&format!("gone_{}_{}", missing[0], missing.len()));
+            write_data(&store, "store", &CLASSIC_FILES);
+            write_data(&desktop, "desktop", &DESKTOP_FILES);
+            assert!(has_new_store_data(&store, &desktop));
+            for name in missing {
+                fs::remove_file(store.join(name)).unwrap();
+            }
+            assert!(run_store_import(&store, &desktop).is_err());
+            assert!(!staged_import_dir(&desktop).join("ready").exists());
+            assert!(decline_store_data(&store, &desktop).is_err());
+            undo_store_import(&desktop).unwrap();
+            assert_data(&desktop, "desktop");
+            assert!(!desktop.join(STORE_ANSWERED).exists());
+            fs::remove_dir_all(&root).unwrap();
+        }
+    }
+
+    #[test]
+    fn old_json_settings_are_in_the_backup() {
+        let (root, desktop, store) = import_folders("back_json");
+        write_data(&store, "store", &CLASSIC_FILES);
+        write_data(&desktop, "desktop", &["config.json"]);
+        assert!(!needs_store_import(&store, &desktop));
+        assert!(run_store_import(&store, &desktop).unwrap());
+        assert_data(&desktop, "store");
+        let backup = only_backup(&desktop, "desktop");
+        assert_eq!(fs::read_to_string(backup.join("config.json")).unwrap(), "desktop config.json");
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn undo_keeps_an_import_that_was_already_complete() {
+        let (root, desktop, store) = import_folders("back_complete");
+        write_data(&store, "store", &CLASSIC_FILES);
+        run_store_import(&store, &desktop).unwrap();
+        fs::create_dir_all(staged_import_dir(&desktop)).unwrap();
+        fs::write(staged_import_dir(&desktop).join("ready"), "").unwrap();
+        undo_store_import(&desktop).unwrap();
+        assert_data(&desktop, "store");
+        assert!(!needs_store_import(&store, &desktop) && !has_new_store_data(&store, &desktop));
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_failed_copy_from_the_store_leaves_the_desktop_data_alone() {
+        let (root, desktop, store) = import_folders("back_fail");
+        write_data(&desktop, "desktop", &CLASSIC_FILES);
+        write_data(&store, "store", &["config.toml"]);
+        fs::create_dir(store.join("clips.db")).unwrap();
+        assert!(run_store_import(&store, &desktop).is_err());
+        assert_data(&desktop, "desktop");
+        undo_store_import(&desktop).unwrap();
+        assert_data(&desktop, "desktop");
+        assert!(!needs_store_import(&store, &desktop) && has_new_store_data(&store, &desktop));
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn only_the_installed_desktop_version_looks_for_store_data() {
+        let classic = classic_data_dir().unwrap();
+        let store = store_data_dir(&classic).unwrap();
+        assert!(store.ends_with(Path::new("Packages").join(STORE_FAMILY_NAME).join("LocalState")));
+        assert_eq!(store_data_dir(Path::new("D:\\Rewind\\data")), None);
+        let manifest = fs::read_to_string("packaging/msix/AppxManifest.xml").unwrap_or_default();
+        let name = STORE_FAMILY_NAME.split('_').next().unwrap();
+        assert!(manifest.is_empty() || manifest.contains(&format!("Name=\"{name}\"")));
+    }
+
+    #[cfg(feature = "db")]
+    #[test]
+    fn the_replaced_clip_list_does_not_mix_with_the_old_log() {
+        let (root, desktop, store) = import_folders("back_wal");
+        let fill = |dir: &Path, title: &str| {
+            write_data(dir, title, &["config.toml"]);
+            let db = rusqlite::Connection::open(dir.join("clips.db")).unwrap();
+            db.execute_batch(&format!(
+                "PRAGMA journal_mode = WAL; CREATE TABLE clips (title TEXT); INSERT INTO clips VALUES ('{title}');"
+            ))
+            .unwrap();
+            db
+        };
+        drop(fill(&store, "store"));
+        assert!(!store.join("clips.db-wal").exists());
+        let live = fill(&desktop, "desktop");
+        let (kept, old_log) = (root.join("kept"), desktop.join("clips.db-wal"));
+        copy_data_files(&desktop, &kept, &CLASSIC_FILES).unwrap();
+        drop(live);
+        fs::copy(kept.join("clips.db"), desktop.join("clips.db")).unwrap();
+        fs::copy(kept.join("clips.db-wal"), &old_log).unwrap();
+        assert!(fs::metadata(&old_log).unwrap().len() > 0);
+        run_store_import(&store, &desktop).unwrap();
+        let title = |dir: &Path| -> String {
+            let db = rusqlite::Connection::open(dir.join("clips.db")).unwrap();
+            db.query_row("SELECT title FROM clips", [], |row| row.get(0)).unwrap()
+        };
+        assert_eq!(title(&desktop), "store");
+        assert_eq!(title(&only_backup(&desktop, "desktop")), "desktop");
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[cfg(feature = "db")]
+    #[test]
+    fn clips_not_yet_merged_into_the_database_file_are_copied_too() {
+        let root = std::env::temp_dir().join(format!("rewind_store_wal_{}", std::process::id()));
+        let (classic, store) = (root.join("classic"), root.join("store"));
+        fs::create_dir_all(&classic).unwrap();
+        fs::write(classic.join("config.toml"), "settings").unwrap();
+        let open = rusqlite::Connection::open(classic.join("clips.db")).unwrap();
+        open.execute_batch(
+            "PRAGMA journal_mode = WAL; CREATE TABLE clips (title TEXT); INSERT INTO clips VALUES ('ace');",
+        )
+        .unwrap();
+        assert!(fs::metadata(classic.join("clips.db-wal")).unwrap().len() > 0);
+        run_classic_import(&classic, &store).unwrap();
+        let copy = rusqlite::Connection::open(store.join("clips.db")).unwrap();
+        let title: String = copy.query_row("SELECT title FROM clips", [], |row| row.get(0)).unwrap();
+        assert_eq!(title, "ace");
+        drop((open, copy));
+        fs::remove_dir_all(&root).unwrap();
     }
 }

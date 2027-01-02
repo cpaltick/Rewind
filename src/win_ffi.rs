@@ -1,11 +1,12 @@
 use std::os::windows::ffi::OsStrExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use windows::core::{PCWSTR, PWSTR};
+use windows::core::{HSTRING, PCWSTR, PWSTR};
+use windows::ApplicationModel::{StartupTask, StartupTaskState};
 use windows::Win32::Foundation::{
     CloseHandle, BOOL, FALSE, HANDLE, HWND, LPARAM, POINT, RECT, TRUE, WPARAM,
 };
@@ -36,17 +37,19 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_DELETE, VK_DIVIDE, VK_DOWN, VK_END, VK_ESCAPE, VK_F1, VK_F10, VK_F11, VK_F12, VK_F13,
     VK_F14, VK_F15, VK_F16, VK_F17, VK_F18, VK_F19, VK_F2, VK_F20, VK_F21, VK_F22, VK_F23,
     VK_F24, VK_F3, VK_F4, VK_F5, VK_F6, VK_F7, VK_F8, VK_F9, VK_HOME, VK_INSERT, VK_LEFT,
-    VK_MENU, VK_MULTIPLY, VK_NEXT, VK_NUMLOCK, VK_NUMPAD0, VK_NUMPAD1, VK_NUMPAD2, VK_NUMPAD3,
+    VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_MBUTTON, VK_MENU, VK_MULTIPLY, VK_NEXT, VK_NUMLOCK, VK_NUMPAD0, VK_NUMPAD1, VK_NUMPAD2, VK_NUMPAD3,
     VK_NUMPAD4, VK_NUMPAD5, VK_NUMPAD6, VK_NUMPAD7, VK_NUMPAD8, VK_NUMPAD9, VK_OEM_1, VK_OEM_102,
     VK_OEM_2, VK_OEM_3, VK_OEM_4, VK_OEM_5, VK_OEM_6, VK_OEM_7, VK_OEM_8, VK_OEM_COMMA,
     VK_OEM_MINUS, VK_OEM_PERIOD, VK_OEM_PLUS, VK_PAUSE, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SCROLL,
-    VK_SHIFT, VK_SNAPSHOT, VK_SPACE, VK_SUBTRACT, VK_TAB, VK_UP,
+    VK_SHIFT, VK_SNAPSHOT, VK_SPACE, VK_SUBTRACT, VK_TAB, VK_UP, VK_XBUTTON1,
+    VK_XBUTTON2,
 };
 use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
 use windows::Win32::UI::Shell::{
-    FileOpenDialog, IFileOpenDialog, ILFree, SHFileOperationW, SHOpenFolderAndSelectItems,
-    SHParseDisplayName, DROPFILES, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT,
-    FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS, FO_DELETE, SHFILEOPSTRUCTW, SIGDN_FILESYSPATH,
+    FileOpenDialog, FileSaveDialog, IFileOpenDialog, IFileSaveDialog, ILFree, SHFileOperationW,
+    SHOpenFolderAndSelectItems, SHParseDisplayName, DROPFILES, FOF_ALLOWUNDO, FOF_NOCONFIRMATION,
+    FOF_NOERRORUI, FOF_SILENT, FOS_FORCEFILESYSTEM, FOS_OVERWRITEPROMPT, FOS_PICKFOLDERS,
+    FO_DELETE, SHFILEOPSTRUCTW, SIGDN_FILESYSPATH,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GetClientRect, GetWindowRect, IsIconic, IsZoomed, SetWindowPos, ShowWindow, SystemParametersInfoW,
@@ -139,6 +142,8 @@ pub fn trim_working_set() {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ProcessMemoryStats {
     pub working_set_mb: f32,
+    pub peak_working_set_mb: f32,
+    pub private_bytes_mb: f32,
     pub commit_mb: f32,
 }
 
@@ -159,6 +164,8 @@ pub fn current_process_memory_stats() -> ProcessMemoryStats {
     if ok != 0 {
         ProcessMemoryStats {
             working_set_mb: pmc.working_set_size as f32 / (1024.0 * 1024.0),
+            peak_working_set_mb: pmc.peak_working_set_size as f32 / (1024.0 * 1024.0),
+            private_bytes_mb: pmc.pagefile_usage as f32 / (1024.0 * 1024.0),
             commit_mb: pmc.pagefile_usage as f32 / (1024.0 * 1024.0),
         }
     } else {
@@ -175,6 +182,7 @@ enum DialogFilter {
     None,
     Exe,
     Audio,
+    ThemeBundle,
 }
 
 fn pick_path_dialog(
@@ -182,6 +190,7 @@ fn pick_path_dialog(
     title_str: &str,
     filter: DialogFilter,
 ) -> Option<String> {
+    use crate::i18n::native;
     unsafe {
         let init_hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         let did_init = init_hr.is_ok();
@@ -195,14 +204,15 @@ fn pick_path_dialog(
             dialog.SetOptions(opts)?;
             if !pick_folder {
                 let pair = match filter {
-                    DialogFilter::Exe => Some(("Executable Files (*.exe)", "*.exe")),
-                    DialogFilter::Audio => Some(("Audio Files (*.wav;*.mp3;*.ogg;*.flac)", "*.wav;*.mp3;*.ogg;*.flac")),
+                    DialogFilter::Exe => Some((native("Executable Files (*.exe)"), "*.exe")),
+                    DialogFilter::Audio => Some((native("Audio Files (*.wav;*.mp3;*.ogg;*.flac)"), "*.wav;*.mp3;*.ogg;*.flac")),
+                    DialogFilter::ThemeBundle => Some((native("Rewind Theme (*.rewindtheme)"), "*.rewindtheme")),
                     DialogFilter::None => None,
                 };
                 if let Some((label, pat)) = pair {
                     let n1 = to_wide_null(label);
                     let p1 = to_wide_null(pat);
-                    let n2 = to_wide_null("All Files (*.*)");
+                    let n2 = to_wide_null(native("All Files (*.*)"));
                     let p2 = to_wide_null("*.*");
                     let specs = [
                         COMDLG_FILTERSPEC {
@@ -218,7 +228,7 @@ fn pick_path_dialog(
                     let _ = dialog.SetFileTypeIndex(1);
                 }
             }
-            let title = to_wide_null(title_str);
+            let title = to_wide_null(native(title_str));
             dialog.SetTitle(PCWSTR(title.as_ptr()))?;
             dialog.Show(HWND(std::ptr::null_mut()))?;
             let item = dialog.GetResult()?;
@@ -474,6 +484,47 @@ pub fn pick_audio_file_dialog() -> Option<String> {
     pick_path_dialog(false, "Select Custom Keybind Sound", DialogFilter::Audio)
 }
 
+pub fn pick_theme_bundle_dialog() -> Option<String> {
+    pick_path_dialog(false, "Import Rewind Theme", DialogFilter::ThemeBundle)
+}
+
+pub fn save_theme_bundle_dialog() -> Option<String> {
+    use crate::i18n::native;
+    unsafe {
+        let init_hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let did_init = init_hr.is_ok();
+        let result = (|| -> windows::core::Result<String> {
+            let dialog: IFileSaveDialog = CoCreateInstance(&FileSaveDialog, None, CLSCTX_ALL)?;
+            let opts = dialog.GetOptions()? | FOS_FORCEFILESYSTEM | FOS_OVERWRITEPROMPT;
+            dialog.SetOptions(opts)?;
+            let n1 = to_wide_null(native("Rewind Theme (*.rewindtheme)"));
+            let p1 = to_wide_null("*.rewindtheme");
+            let specs = [COMDLG_FILTERSPEC {
+                pszName: PCWSTR(n1.as_ptr()),
+                pszSpec: PCWSTR(p1.as_ptr()),
+            }];
+            let _ = dialog.SetFileTypes(&specs);
+            let _ = dialog.SetFileTypeIndex(1);
+            let ext = to_wide_null("rewindtheme");
+            let _ = dialog.SetDefaultExtension(PCWSTR(ext.as_ptr()));
+            let default_name = to_wide_null("RewindTheme.rewindtheme");
+            let _ = dialog.SetFileName(PCWSTR(default_name.as_ptr()));
+            let title = to_wide_null(native("Export Rewind Theme"));
+            dialog.SetTitle(PCWSTR(title.as_ptr()))?;
+            dialog.Show(HWND(std::ptr::null_mut()))?;
+            let item = dialog.GetResult()?;
+            let pwstr: PWSTR = item.GetDisplayName(SIGDN_FILESYSPATH)?;
+            let path = pwstr.to_string().unwrap_or_default();
+            CoTaskMemFree(Some(pwstr.0 as *const _));
+            Ok(path)
+        })();
+        if did_init {
+            CoUninitialize();
+        }
+        result.ok().filter(|p| !p.is_empty())
+    }
+}
+
 pub fn reveal_in_explorer(file_path: &str) -> bool {
     let p = Path::new(file_path);
     let v_p = verbatim_path(p);
@@ -545,7 +596,54 @@ pub fn parse_hotkey_combo(combo: &str) -> Option<(u32, u32)> {
         }
     }
 
-    main_vk.map(|vk| (mods, vk as u32))
+    main_vk
+        .map(|vk| (mods, vk as u32))
+        .filter(|&(mods, vk)| mods == MOD_NOREPEAT.0 || !is_solo_modifier_vk(vk))
+}
+
+const SOLO_MODIFIERS: [(u16, &str); 6] = [
+    (VK_LCONTROL.0, "LCtrl"),
+    (VK_RCONTROL.0, "RCtrl"),
+    (VK_LSHIFT.0, "LShift"),
+    (VK_RSHIFT.0, "RShift"),
+    (VK_LMENU.0, "LAlt"),
+    (VK_RMENU.0, "RAlt"),
+];
+
+pub fn is_solo_modifier_vk(vk: u32) -> bool {
+    SOLO_MODIFIERS.iter().any(|&(solo, _)| solo as u32 == vk)
+}
+
+#[derive(Default)]
+struct SoloCapture {
+    seen: Vec<&'static str>,
+    polled_ms: u64,
+}
+
+impl SoloCapture {
+    fn poll(&mut self, down: &[&'static str], now_ms: u64) -> Option<&'static str> {
+        if now_ms.saturating_sub(self.polled_ms) > 500 {
+            self.seen.clear();
+        }
+        self.polled_ms = now_ms;
+        for name in down {
+            if !self.seen.contains(name) {
+                self.seen.push(name);
+            }
+        }
+        if !down.is_empty() {
+            return None;
+        }
+        match std::mem::take(&mut self.seen)[..] {
+            [name] => Some(name),
+            ["LCtrl", "RAlt"] | ["RAlt", "LCtrl"] => Some("RAlt"),
+            _ => None,
+        }
+    }
+}
+
+pub fn is_mouse_vk(vk: u32) -> bool {
+    [VK_MBUTTON, VK_XBUTTON1, VK_XBUTTON2].iter().any(|button| button.0 as u32 == vk)
 }
 
 pub fn is_rewind_ui_open() -> bool {
@@ -602,6 +700,214 @@ pub fn is_hwnd_process_exe(hwnd: HWND, exe_name: &str) -> bool {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ActivateResult {
+    Focused,
+    UserSwitched,
+    TimedOut,
+}
+
+pub fn window_has_focus(hwnd: HWND) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::*;
+    if hwnd.0.is_null() {
+        return false;
+    }
+    unsafe {
+        if !IsWindow(hwnd).as_bool()
+            || IsIconic(hwnd).as_bool()
+            || !IsWindowVisible(hwnd).as_bool()
+            || GetForegroundWindow() != hwnd
+        {
+            return false;
+        }
+        let tid = GetWindowThreadProcessId(hwnd, None);
+        if tid == 0 {
+            return false;
+        }
+        let mut info = GUITHREADINFO {
+            cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+            ..Default::default()
+        };
+        GetGUIThreadInfo(tid, &mut info).is_ok()
+            && (info.hwndFocus == hwnd || IsChild(hwnd, info.hwndFocus).as_bool())
+    }
+}
+
+pub fn window_is_shown(hwnd: HWND) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::*;
+    if hwnd.0.is_null() {
+        return false;
+    }
+    unsafe {
+        if !IsWindow(hwnd).as_bool() || !IsWindowVisible(hwnd).as_bool() {
+            return false;
+        }
+        let mut rc = RECT::default();
+        GetWindowRect(hwnd, &mut rc).is_ok() && rc.right > rc.left && rc.bottom > rc.top
+    }
+}
+
+pub fn activate_window(hwnd: HWND) -> ActivateResult {
+    let start = std::time::Instant::now();
+    let result = bring_to_front(hwnd);
+    crate::log::info(
+        "focus",
+        &format!("Window activation: {result:?} after {} ms", start.elapsed().as_millis()),
+    );
+    result
+}
+
+struct SwitchWatch {
+    from: isize,
+    other: Option<(isize, std::time::Instant)>,
+}
+
+impl SwitchWatch {
+    fn switched(
+        &mut self,
+        current: isize,
+        target: isize,
+        from_alive: bool,
+        now: std::time::Instant,
+    ) -> bool {
+        if current == 0 || current == target || current == self.from {
+            self.other = None;
+            return false;
+        }
+        if self.from == 0 || !from_alive {
+            self.from = current;
+            self.other = None;
+            return false;
+        }
+        match self.other {
+            Some((other, since)) if other == current => {
+                now.duration_since(since) >= std::time::Duration::from_millis(400)
+            }
+            _ => {
+                self.other = Some((current, now));
+                false
+            }
+        }
+    }
+}
+
+fn bring_to_front(hwnd: HWND) -> ActivateResult {
+    use std::time::{Duration, Instant};
+    use windows::Win32::UI::WindowsAndMessaging::*;
+    if hwnd.0.is_null() || !unsafe { IsWindow(hwnd) }.as_bool() {
+        return ActivateResult::TimedOut;
+    }
+    let mut pid = 0u32;
+    let _tid = unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+    let initial_fg = unsafe { GetForegroundWindow() };
+    let mut watch = SwitchWatch {
+        from: if initial_fg == hwnd { 0 } else { initial_fg.0 as isize },
+        other: None,
+    };
+    let mut user_switched = || {
+        let current = unsafe { GetForegroundWindow() };
+        let from = HWND(watch.from as *mut _);
+        let from_alive =
+            unsafe { IsWindowVisible(from).as_bool() && !IsIconic(from).as_bool() };
+        watch.switched(current.0 as isize, hwnd.0 as isize, from_alive, Instant::now())
+    };
+
+    unsafe {
+        let _ = AllowSetForegroundWindow(pid);
+        if IsIconic(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+        }
+    }
+
+    let show_deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < show_deadline {
+        if !unsafe { IsWindow(hwnd) }.as_bool() {
+            return ActivateResult::TimedOut;
+        }
+        if window_is_shown(hwnd) && !unsafe { IsIconic(hwnd) }.as_bool() {
+            break;
+        }
+        if user_switched() {
+            return ActivateResult::UserSwitched;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    let mut attempt: u32 = 0;
+    let mut last_try = Instant::now();
+    let focus_deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < focus_deadline {
+        if !unsafe { IsWindow(hwnd) }.as_bool() {
+            return ActivateResult::TimedOut;
+        }
+        if window_has_focus(hwnd) {
+            return ActivateResult::Focused;
+        }
+        if user_switched() {
+            return ActivateResult::UserSwitched;
+        }
+        if attempt == 0 || last_try.elapsed() >= Duration::from_millis(120) {
+            last_try = Instant::now();
+            unsafe {
+                let _ = AllowSetForegroundWindow(pid);
+                match attempt {
+                    0 => {
+                        let _ = ShowWindow(
+                            hwnd,
+                            if IsIconic(hwnd).as_bool() {
+                                SW_RESTORE
+                            } else {
+                                SW_SHOW
+                            },
+                        );
+                        let _ = SetForegroundWindow(hwnd);
+                    }
+                    n if n % 4 == 1 => {
+                        let _ = ShowWindow(hwnd, SW_MINIMIZE);
+                        std::thread::sleep(Duration::from_millis(15));
+                        let _ = ShowWindow(hwnd, SW_RESTORE);
+                        let _ = SetForegroundWindow(hwnd);
+                    }
+                    _ => {
+                        let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW;
+                        let _ = ShowWindow(
+                            hwnd,
+                            if IsIconic(hwnd).as_bool() {
+                                SW_RESTORE
+                            } else {
+                                SW_SHOW
+                            },
+                        );
+                        let _ = SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, flags);
+                        let _ = SetForegroundWindow(hwnd);
+                        let _ =
+                            SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, flags | SWP_NOACTIVATE);
+                    }
+                }
+            }
+            attempt = attempt.saturating_add(1);
+            if window_has_focus(hwnd) {
+                return ActivateResult::Focused;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    if window_has_focus(hwnd) {
+        ActivateResult::Focused
+    } else {
+        ActivateResult::TimedOut
+    }
+}
+
+pub fn activate_own_window_async() {
+    if let Some(hwnd) = find_own_main_hwnd() {
+        let raw = hwnd.0 as isize;
+        std::thread::spawn(move || {
+            let _ = activate_window(HWND(raw as *mut _));
+        });
+    }
+}
+
 pub fn acquire_ui_single_instance_or_focus() -> Option<isize> {
     unsafe {
         let name = to_wide_null("Local\\RewindUiSingleInstance");
@@ -616,17 +922,21 @@ pub fn acquire_ui_single_instance_or_focus() -> Option<isize> {
         if already {
             let _ = windows::Win32::Foundation::CloseHandle(h);
             let title = to_wide_null("Rewind");
-            let hwnd = windows::Win32::UI::WindowsAndMessaging::FindWindowW(
-                PCWSTR::null(),
-                PCWSTR(title.as_ptr()),
-            )
-            .unwrap_or_default();
-            if !hwnd.0.is_null() && is_hwnd_process_exe(hwnd, "rewind.exe") {
-                let _ = windows::Win32::UI::WindowsAndMessaging::ShowWindow(
-                    hwnd,
-                    windows::Win32::UI::WindowsAndMessaging::SW_RESTORE,
-                );
-                let _ = windows::Win32::UI::WindowsAndMessaging::SetForegroundWindow(hwnd);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            loop {
+                let hwnd = windows::Win32::UI::WindowsAndMessaging::FindWindowW(
+                    PCWSTR::null(),
+                    PCWSTR(title.as_ptr()),
+                )
+                .unwrap_or_default();
+                if !hwnd.0.is_null() && is_hwnd_process_exe(hwnd, "rewind.exe") {
+                    let _ = activate_window(hwnd);
+                    break;
+                }
+                if std::time::Instant::now() >= deadline {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
             }
             return None;
         }
@@ -673,6 +983,13 @@ pub fn harden_dll_search_order() {
     }
 }
 
+pub fn harden_dll_search_order_gpu_safe() {
+    unsafe {
+        let empty = [0_u16];
+        let _ = windows::Win32::System::LibraryLoader::SetDllDirectoryW(PCWSTR(empty.as_ptr()));
+    }
+}
+
 pub fn enable_per_monitor_dpi_awareness() {
     #[link(name = "user32")]
     extern "system" {
@@ -682,6 +999,136 @@ pub fn enable_per_monitor_dpi_awareness() {
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
+}
+
+pub fn is_packaged() -> bool {
+    use windows::Win32::Foundation::ERROR_INSUFFICIENT_BUFFER;
+    use windows::Win32::Storage::Packaging::Appx::GetCurrentPackageFullName;
+    static PACKAGED: OnceLock<bool> = OnceLock::new();
+    *PACKAGED.get_or_init(|| {
+        let mut len = 0_u32;
+        unsafe { GetCurrentPackageFullName(&mut len, PWSTR::null()) == ERROR_INSUFFICIENT_BUFFER }
+    })
+}
+
+pub fn package_local_state_dir() -> Option<PathBuf> {
+    use windows::Win32::Foundation::ERROR_SUCCESS;
+    use windows::Win32::Storage::Packaging::Appx::GetCurrentPackageFamilyName;
+    static DIR: OnceLock<Option<PathBuf>> = OnceLock::new();
+    DIR.get_or_init(|| {
+        let mut name = [0_u16; 128];
+        let mut len = name.len() as u32;
+        let found = unsafe { GetCurrentPackageFamilyName(&mut len, PWSTR(name.as_mut_ptr())) };
+        if found != ERROR_SUCCESS {
+            return None;
+        }
+        let family = String::from_utf16_lossy(&name[..(len as usize).saturating_sub(1)]);
+        let local = std::env::var_os("LOCALAPPDATA")?;
+        Some(PathBuf::from(local).join("Packages").join(family).join("LocalState"))
+    })
+    .clone()
+}
+
+pub fn spawn_rewind_program(exe: &Path) -> std::io::Result<u32> {
+    if is_packaged() {
+        spawn_inside_package(exe)
+    } else {
+        Command::new(exe).spawn().map(|child| child.id())
+    }
+}
+
+fn spawn_inside_package(exe: &Path) -> std::io::Result<u32> {
+    use windows::Win32::System::Threading::{
+        CreateProcessW, DeleteProcThreadAttributeList, InitializeProcThreadAttributeList,
+        UpdateProcThreadAttribute, CREATE_NO_WINDOW, EXTENDED_STARTUPINFO_PRESENT,
+        LPPROC_THREAD_ATTRIBUTE_LIST, PROCESS_INFORMATION, PROC_THREAD_ATTRIBUTE_DESKTOP_APP_POLICY,
+        STARTUPINFOEXW,
+    };
+    const RUN_INSIDE_PACKAGE: u32 = 0x04;
+
+    let path = to_wide_null(&exe.to_string_lossy());
+    let mut command_line = to_wide_null(&startup_command_line(exe));
+    let policy = RUN_INSIDE_PACKAGE;
+    unsafe {
+        let mut size = 0_usize;
+        let _ = InitializeProcThreadAttributeList(
+            LPPROC_THREAD_ATTRIBUTE_LIST::default(),
+            1,
+            0,
+            &mut size,
+        );
+        let mut buffer = vec![0_usize; size.div_ceil(std::mem::size_of::<usize>())];
+        let attributes = LPPROC_THREAD_ATTRIBUTE_LIST(buffer.as_mut_ptr().cast());
+        InitializeProcThreadAttributeList(attributes, 1, 0, &mut size)?;
+        let mut startup = STARTUPINFOEXW::default();
+        startup.StartupInfo.cb = std::mem::size_of::<STARTUPINFOEXW>() as u32;
+        startup.lpAttributeList = attributes;
+        let mut process = PROCESS_INFORMATION::default();
+        let started = UpdateProcThreadAttribute(
+            attributes,
+            0,
+            PROC_THREAD_ATTRIBUTE_DESKTOP_APP_POLICY as usize,
+            Some((&policy as *const u32).cast()),
+            std::mem::size_of::<u32>(),
+            None,
+            None,
+        )
+        .and_then(|()| {
+            CreateProcessW(
+                PCWSTR(path.as_ptr()),
+                PWSTR(command_line.as_mut_ptr()),
+                None,
+                None,
+                false,
+                EXTENDED_STARTUPINFO_PRESENT | CREATE_NO_WINDOW,
+                None,
+                PCWSTR::null(),
+                &startup.StartupInfo,
+                &mut process,
+            )
+        });
+        DeleteProcThreadAttributeList(attributes);
+        started?;
+        let _ = CloseHandle(process.hThread);
+        let _ = CloseHandle(process.hProcess);
+        Ok(process.dwProcessId)
+    }
+}
+
+const PACKAGE_STARTUP_TASK_ID: &str = "RewindDaemonStartup";
+
+fn startup_state_is_on(state: StartupTaskState) -> bool {
+    matches!(state, StartupTaskState::Enabled | StartupTaskState::EnabledByPolicy)
+}
+
+fn startup_enable_result(state: StartupTaskState) -> Result<(), String> {
+    if startup_state_is_on(state) {
+        return Ok(());
+    }
+    Err(match state {
+        StartupTaskState::DisabledByUser => {
+            "Startup is turned off for Rewind in Windows. Turn it on in Task Manager, under Startup apps."
+        }
+        StartupTaskState::DisabledByPolicy => "Your organization does not let Rewind start with Windows.",
+        _ => "Windows did not turn on startup for Rewind.",
+    }
+    .to_owned())
+}
+
+fn with_package_startup_task<T: Send>(
+    action: impl FnOnce(StartupTask) -> windows::core::Result<T> + Send,
+) -> Result<T, String> {
+    std::thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                StartupTask::GetAsync(&HSTRING::from(PACKAGE_STARTUP_TASK_ID))
+                    .and_then(|task| task.get())
+                    .and_then(action)
+                    .map_err(|e| format!("Windows startup setting failed: {e}"))
+            })
+            .join()
+            .unwrap_or_else(|_| Err("Windows startup setting failed".to_owned()))
+    })
 }
 
 fn run_hidden(program: &str, args: &[&str]) -> bool {
@@ -721,12 +1168,23 @@ pub fn startup_command_line(daemon_exe: &Path) -> String {
 }
 
 pub fn is_start_with_windows_enabled() -> bool {
+    if is_packaged() {
+        return with_package_startup_task(|task| task.State()).is_ok_and(startup_state_is_on);
+    }
     run_entry_exists() || legacy_startup_task_exists()
 }
 
 /// Registers Rewind to start with Windows at the user's normal integrity level
 /// via the per-user Run key. No scheduled task or administrator rights needed.
 pub fn set_start_with_windows(enabled: bool, daemon_exe: &Path) -> Result<(), String> {
+    if is_packaged() {
+        return if enabled {
+            with_package_startup_task(|task| task.RequestEnableAsync()?.get())
+                .and_then(startup_enable_result)
+        } else {
+            with_package_startup_task(|task| task.Disable())
+        };
+    }
     let legacy_removed = remove_legacy_startup_task();
     if !enabled {
         delete_run_value();
@@ -872,6 +1330,9 @@ const DISABLED_HOTKEYS_REG_VAL: &str = "DisabledHotkeys";
 /// Enables or disables Windows Explorer's built-in `Win+Shift+S` hotkey via
 /// `HKCU\...\Explorer\Advanced\DisabledHotkeys`, preserving any other letters.
 pub fn set_win_shift_s_disabled(disabled: bool) -> Result<(), String> {
+    if is_packaged() {
+        return Ok(());
+    }
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -1040,37 +1501,47 @@ pub fn own_client_size() -> Option<(i32, i32)> {
     }
 }
 
-pub fn display_refresh_hz() -> u32 {
+pub fn own_monitor_logical_height() -> Option<f32> {
     unsafe {
-        use windows::Win32::Graphics::Gdi::{
-            EnumDisplaySettingsW, DEVMODEW, ENUM_CURRENT_SETTINGS, MONITORINFOEXW,
-        };
-        let mut dm = DEVMODEW {
-            dmSize: std::mem::size_of::<DEVMODEW>() as u16,
+        let hwnd = find_own_main_hwnd()?;
+        let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
             ..Default::default()
         };
-        let mut got = false;
-        if let Some(hwnd) = find_own_main_hwnd() {
-            let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
-            let mut mi = MONITORINFOEXW::default();
-            mi.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
-            if GetMonitorInfoW(mon, &mut mi.monitorInfo as *mut _).as_bool() {
-                got = EnumDisplaySettingsW(
-                    PCWSTR(mi.szDevice.as_ptr()),
-                    ENUM_CURRENT_SETTINGS,
-                    &mut dm,
-                )
-                .as_bool();
-            }
+        if !GetMonitorInfoW(mon, &mut mi).as_bool() {
+            return None;
         }
-        if !got {
-            got = EnumDisplaySettingsW(PCWSTR::null(), ENUM_CURRENT_SETTINGS, &mut dm).as_bool();
-        }
-        if got && dm.dmDisplayFrequency >= 24 && dm.dmDisplayFrequency <= 1000 {
-            dm.dmDisplayFrequency
-        } else {
-            60
-        }
+        let h_px = (mi.rcMonitor.bottom - mi.rcMonitor.top).max(0) as f32;
+        let scale = (query_monitor_dpi(mon) as f32 / 96.0).max(0.5);
+        (h_px > 0.0).then_some(h_px / scale)
+    }
+}
+
+pub fn monitor_refresh_hz(monitor: windows::Win32::Graphics::Gdi::HMONITOR) -> Option<u32> {
+    use windows::Win32::Graphics::Gdi::MONITORINFOEXW;
+    let mut mi = MONITORINFOEXW::default();
+    mi.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+    unsafe {
+        GetMonitorInfoW(monitor, &mut mi.monitorInfo as *mut _)
+            .as_bool()
+            .then(|| current_refresh_hz(PCWSTR(mi.szDevice.as_ptr())))?
+    }
+}
+
+unsafe fn current_refresh_hz(device: PCWSTR) -> Option<u32> {
+    use windows::Win32::Graphics::Gdi::{EnumDisplaySettingsW, DEVMODEW, ENUM_CURRENT_SETTINGS};
+    let mut dm = DEVMODEW { dmSize: std::mem::size_of::<DEVMODEW>() as u16, ..Default::default() };
+    let got = EnumDisplaySettingsW(device, ENUM_CURRENT_SETTINGS, &mut dm).as_bool();
+    Some(dm.dmDisplayFrequency).filter(|hz| got && (24..=1000).contains(hz))
+}
+
+pub fn display_refresh_hz() -> u32 {
+    unsafe {
+        find_own_main_hwnd()
+            .and_then(|hwnd| monitor_refresh_hz(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)))
+            .or_else(|| current_refresh_hz(PCWSTR::null()))
+            .unwrap_or(60)
     }
 }
 
@@ -1182,7 +1653,13 @@ fn vk_from_layout_char(ch: char, fallback: u16) -> u16 {
 }
 
 fn vk_to_token(vk: u16) -> Option<String> {
+    if let Some((_, name)) = SOLO_MODIFIERS.iter().find(|&&(solo, _)| solo == vk) {
+        return Some((*name).to_owned());
+    }
     let s = match vk {
+        x if x == VK_MBUTTON.0 => "Mouse 3",
+        x if x == VK_XBUTTON1.0 => "Mouse 4",
+        x if x == VK_XBUTTON2.0 => "Mouse 5",
         x if x == VK_F1.0 => "F1",
         x if x == VK_F2.0 => "F2",
         x if x == VK_F3.0 => "F3",
@@ -1261,6 +1738,10 @@ fn vk_to_token(vk: u16) -> Option<String> {
 }
 
 pub fn poll_pressed_hotkey_combo() -> Option<String> {
+    static STARTED: OnceLock<std::time::Instant> = OnceLock::new();
+    static SOLO: std::sync::Mutex<Option<SoloCapture>> = std::sync::Mutex::new(None);
+    let mut solo = SOLO.lock().unwrap_or_else(|e| e.into_inner());
+    let solo = solo.get_or_insert_with(SoloCapture::default);
     unsafe {
         if find_own_main_hwnd()
             != Some(windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow())
@@ -1277,7 +1758,10 @@ pub fn poll_pressed_hotkey_combo() -> Option<String> {
         {
             return Some("None".to_owned());
         }
-        for vk in 0x08_u16..=0xFE {
+        for vk in [VK_MBUTTON.0, VK_XBUTTON1.0, VK_XBUTTON2.0]
+            .into_iter()
+            .chain(0x08_u16..=0xFE)
+        {
             if matches!(
                 vk,
                 0x0A..=0x0B
@@ -1311,10 +1795,17 @@ pub fn poll_pressed_hotkey_combo() -> Option<String> {
                     parts.push("Shift".to_owned());
                 }
                 parts.push(token);
+                solo.seen.clear();
                 return Some(parts.join("+"));
             }
         }
-        None
+        let down: Vec<&'static str> = SOLO_MODIFIERS
+            .iter()
+            .filter(|(vk, _)| GetAsyncKeyState(*vk as i32) < 0)
+            .map(|&(_, name)| name)
+            .collect();
+        let now_ms = STARTED.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64;
+        solo.poll(&down, now_ms).map(str::to_owned)
     }
 }
 
@@ -1380,6 +1871,9 @@ pub fn hotkey_display_label(combo: &str) -> String {
 }
 
 fn parse_vk(name: &str) -> Option<u16> {
+    if let Some((vk, _)) = SOLO_MODIFIERS.iter().find(|(_, solo)| solo.eq_ignore_ascii_case(name)) {
+        return Some(*vk);
+    }
     match name {
         "F1" => Some(VK_F1.0),
         "F2" => Some(VK_F2.0),
@@ -1405,6 +1899,9 @@ fn parse_vk(name: &str) -> Option<u16> {
         "F22" => Some(VK_F22.0),
         "F23" => Some(VK_F23.0),
         "F24" => Some(VK_F24.0),
+        "MOUSE 3" | "MOUSE3" | "MBUTTON" | "MIDDLE" | "MB3" | "M3" => Some(VK_MBUTTON.0),
+        "MOUSE 4" | "MOUSE4" | "XBUTTON1" | "MB4" | "M4" => Some(VK_XBUTTON1.0),
+        "MOUSE 5" | "MOUSE5" | "XBUTTON2" | "MB5" | "M5" => Some(VK_XBUTTON2.0),
         "SPACE" => Some(VK_SPACE.0),
         "TAB" => Some(VK_TAB.0),
         "ENTER" | "RETURN" => Some(VK_RETURN.0),
@@ -1775,8 +2272,33 @@ pub fn logical_cpu_count() -> usize {
 }
 
 pub fn open_or_create_clip_updated_event() -> Option<isize> {
+    auto_event("Local\\RewindClipUpdated")
+}
+
+pub fn hotkey_event(pause: bool, signal: bool) -> bool {
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::System::Threading::SetEvent;
+    static PAUSE: std::sync::OnceLock<isize> = std::sync::OnceLock::new();
+    static CLOSE: std::sync::OnceLock<isize> = std::sync::OnceLock::new();
+    let (slot, name) = if pause {
+        (&PAUSE, "Local\\RewindPausePad")
+    } else {
+        (&CLOSE, "Local\\RewindCloseUi")
+    };
+    let handle = *slot.get_or_init(|| auto_event(name).unwrap_or_default());
+    if handle == 0 {
+        return false;
+    }
+    if signal {
+        unsafe { SetEvent(HANDLE(handle as *mut _)).is_ok() }
+    } else {
+        wait_clip_updated_event(handle, 0)
+    }
+}
+
+fn auto_event(name: &str) -> Option<isize> {
     use windows::Win32::System::Threading::CreateEventW;
-    let name = to_wide_null("Local\\RewindClipUpdated");
+    let name = to_wide_null(name);
     unsafe {
         CreateEventW(None, false, false, PCWSTR(name.as_ptr()))
             .ok()
@@ -1817,12 +2339,16 @@ unsafe impl Sync for MappedFile {}
 
 impl MappedFile {
     pub fn open(path: &Path) -> Result<Self, String> {
+        let file = std::fs::File::open(path).map_err(|e| format!("open for mapping failed: {e}"))?;
+        Self::of_file(&file)
+    }
+
+    pub fn of_file(file: &std::fs::File) -> Result<Self, String> {
         use std::os::windows::io::AsRawHandle;
         use windows::Win32::System::Memory::{
             CreateFileMappingW, MapViewOfFile, FILE_MAP_READ, PAGE_READONLY,
         };
 
-        let file = std::fs::File::open(path).map_err(|e| format!("open for mapping failed: {e}"))?;
         let len = file
             .metadata()
             .map_err(|e| format!("stat for mapping failed: {e}"))?
@@ -1865,9 +2391,146 @@ impl Drop for MappedFile {
     }
 }
 
+pub fn primary_monitor_scale() -> f32 {
+    let primary = unsafe {
+        windows::Win32::Graphics::Gdi::MonitorFromPoint(
+            windows::Win32::Foundation::POINT { x: 0, y: 0 },
+            windows::Win32::Graphics::Gdi::MONITOR_DEFAULTTOPRIMARY,
+        )
+    };
+    query_monitor_dpi(primary) as f32 / 96.0
+}
+
+pub(crate) fn query_monitor_dpi(hmon: windows::Win32::Graphics::Gdi::HMONITOR) -> u32 {
+    #[link(name = "shcore")]
+    extern "system" {
+        fn GetDpiForMonitor(
+            hmonitor: windows::Win32::Graphics::Gdi::HMONITOR,
+            dpi_type: i32,
+            dpi_x: *mut u32,
+            dpi_y: *mut u32,
+        ) -> i32;
+    }
+    let mut dx = 96_u32;
+    let mut dy = 96_u32;
+    unsafe {
+        if GetDpiForMonitor(hmon, 0, &mut dx, &mut dy) == 0 && dx >= 72 {
+            return dx;
+        }
+    }
+    96
+}
+
+pub fn work_area_near(corner: (i32, i32), size: (i32, i32)) -> Option<(f32, f32, f32, f32)> {
+    use windows::Win32::Graphics::Gdi::MonitorFromRect;
+    let window = RECT {
+        left: corner.0,
+        top: corner.1,
+        right: corner.0.saturating_add(size.0),
+        bottom: corner.1.saturating_add(size.1),
+    };
+    let mut mi = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    let found = unsafe {
+        GetMonitorInfoW(MonitorFromRect(&window, MONITOR_DEFAULTTONEAREST), &mut mi).as_bool()
+    };
+    let work = mi.rcWork;
+    found.then_some((work.left as f32, work.top as f32, work.right as f32, work.bottom as f32))
+}
+
+pub fn default_window_size(
+    screen: (f32, f32),
+    scale: f32,
+    app_size_pct: u32,
+    medal_theme: bool,
+) -> (f32, f32) {
+    let scale = scale.max(0.5);
+    let mon_w = screen.0 / scale;
+    let mon_h = screen.1 / scale;
+    let zoom_pct = if medal_theme {
+        100
+    } else if app_size_pct == 0 {
+        if mon_h >= 1600.0 {
+            150
+        } else if mon_h >= 1300.0 {
+            125
+        } else {
+            100
+        }
+    } else {
+        app_size_pct.clamp(100, 150)
+    };
+    let zoom = zoom_pct as f32 / 100.0;
+    let max_w = (mon_w - 64.0).max(960.0);
+    let max_h = (mon_h - 96.0).max(600.0);
+    ((1280.0 * zoom).min(max_w), (800.0 * zoom).min(max_h))
+}
+
+pub fn restored_window_size(
+    saved: Option<(i32, i32)>,
+    screen: (f32, f32),
+    scale: f32,
+) -> Option<(f32, f32)> {
+    let (w, h) = saved.filter(|&(w, h)| w > 961 || h > 601)?;
+    let (w, h) = (w as f32, h as f32);
+    if w >= screen.0 - 40.0 && h >= screen.1 - 60.0 {
+        return None;
+    }
+    let (w, h) = (w / scale, h / scale);
+    Some((w.clamp(960.0, 3840.0), h.clamp(600.0, 2160.0)))
+}
+
+pub fn restored_window_corner(
+    saved: (i32, i32),
+    size: (f32, f32),
+    area: (f32, f32, f32, f32),
+    scale: f32,
+) -> Option<[f32; 2]> {
+    let (x, y) = (saved.0 as f32 / scale, saved.1 as f32 / scale);
+    let [left, top, right, bottom] = [area.0, area.1, area.2, area.3].map(|edge| edge / scale);
+    if y < top || y + 46.0 > bottom || x + size.0 - 40.0 < left {
+        return None;
+    }
+    Some([
+        x.clamp(left, (right - size.0).max(left)),
+        y.clamp(top, (bottom - size.1).max(top)),
+    ])
+}
+
+pub fn raise_ui_thread_priority() {
+    use windows::Win32::System::Threading::{
+        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
+    };
+    unsafe {
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_lasting_switch_to_another_window_stops_the_activation() {
+        let start = std::time::Instant::now();
+        let at = |ms| start + std::time::Duration::from_millis(ms);
+        let mut watch = SwitchWatch { from: 1, other: None };
+        assert!(!watch.switched(3, 2, true, at(0)));
+        assert!(!watch.switched(3, 2, true, at(300)));
+        assert!(!watch.switched(1, 2, true, at(350)));
+        assert!(!watch.switched(3, 2, true, at(500)));
+        assert!(!watch.switched(4, 2, true, at(850)));
+        assert!(!watch.switched(4, 2, true, at(1200)));
+        assert!(watch.switched(4, 2, true, at(1250)));
+
+        let mut closed = SwitchWatch { from: 1, other: None };
+        assert!(!closed.switched(3, 2, false, at(0)));
+        assert!(!closed.switched(3, 2, true, at(900)));
+        assert!(!closed.switched(0, 2, true, at(950)));
+        assert!(!closed.switched(2, 2, true, at(960)));
+    }
 
     #[test]
     fn startup_command_line_quotes_daemon_path() {
@@ -1876,5 +2539,158 @@ mod tests {
             startup_command_line(path),
             "\"C:\\Users\\Test User\\AppData\\Local\\Programs\\Rewind\\rewind-daemon.exe\""
         );
+    }
+
+    #[test]
+    fn mouse_buttons_can_be_hotkeys_but_never_left_or_right_click() {
+        let names = [
+            (0x04, ["Mouse 3", "Mouse3", "MButton", "Middle", "MB3", "m3"]),
+            (0x05, ["Mouse 4", "Mouse4", "XButton1", "xbutton1", "MB4", "M4"]),
+            (0x06, ["Mouse 5", "Mouse5", "XButton2", "mouse 5", "MB5", "M5"]),
+        ];
+        for (vk, names) in names {
+            assert!(is_mouse_vk(vk));
+            for name in names {
+                assert_eq!(parse_hotkey_combo(name), Some((MOD_NOREPEAT.0, vk)), "{name}");
+                let mods = MOD_NOREPEAT.0 | MOD_CONTROL.0 | MOD_SHIFT.0;
+                assert_eq!(parse_hotkey_combo(&format!("Ctrl+Shift+{name}")), Some((mods, vk)), "{name}");
+            }
+        }
+        for name in [
+            "Mouse 1", "Mouse1", "MB1", "M1", "LButton", "VK_0x01", "Mouse 2", "Mouse2", "MB2", "M2", "RButton",
+            "VK_0x02", "Ctrl+Mouse 1", "Mouse", "Mouse 6",
+        ] {
+            assert_eq!(parse_hotkey_combo(name), None, "{name}");
+        }
+        assert!([0, 1, 2, 3, 7, 0x77].iter().all(|vk| !is_mouse_vk(*vk)));
+        assert_eq!(hotkey_display_label("Ctrl+Mouse 4"), "Ctrl+Mouse 4");
+        for (vk, want) in [(0x04_u16, "Mouse 3"), (0x05, "Mouse 4"), (0x06, "Mouse 5")] {
+            let tok = vk_to_token(vk).unwrap();
+            assert_eq!(tok, want);
+            assert_eq!(parse_hotkey_combo(&tok), Some((MOD_NOREPEAT.0, vk as u32)));
+        }
+    }
+
+    #[test]
+    fn a_left_or_right_modifier_is_a_hotkey_only_on_its_own() {
+        for (vk, name) in SOLO_MODIFIERS {
+            assert_eq!(parse_hotkey_combo(name), Some((MOD_NOREPEAT.0, vk as u32)));
+            assert_eq!(parse_hotkey_combo(&name.to_lowercase()), Some((MOD_NOREPEAT.0, vk as u32)));
+            assert_eq!(vk_to_token(vk).as_deref(), Some(name));
+            assert_eq!(hotkey_display_label(name), name);
+            assert_eq!(parse_hotkey_combo(&format!("Shift+{name}")), None);
+        }
+        for name in ["Ctrl", "Shift", "Alt", "Ctrl+Shift"] {
+            assert_eq!(parse_hotkey_combo(name), None, "{name}");
+        }
+        assert_eq!(parse_hotkey_combo("Ctrl+F8"), Some((MOD_NOREPEAT.0 | MOD_CONTROL.0, VK_F8.0 as u32)));
+    }
+
+    #[test]
+    fn choosing_a_hotkey_takes_a_lone_modifier_when_it_is_let_go() {
+        let mut solo = SoloCapture::default();
+        assert_eq!(solo.poll(&[], 1000), None);
+        assert_eq!(solo.poll(&["LCtrl"], 1016), None);
+        assert_eq!(solo.poll(&[], 1032), Some("LCtrl"));
+        assert_eq!(solo.poll(&[], 1048), None);
+        for down in [&["LCtrl"][..], &["LCtrl", "LShift"], &["LShift"]] {
+            assert_eq!(solo.poll(down, 1100), None);
+        }
+        assert_eq!(solo.poll(&[], 1116), None);
+        assert_eq!(solo.poll(&["LCtrl", "RAlt"], 1200), None);
+        assert_eq!(solo.poll(&[], 1216), Some("RAlt"));
+        assert_eq!(solo.poll(&["RShift"], 1300), None);
+        assert_eq!(solo.poll(&[], 9000), None);
+    }
+
+    #[test]
+    fn the_window_keeps_its_size_and_place_at_every_display_scale() {
+        for (screen, scale) in [
+            ((1920.0, 1080.0), 1.0),
+            ((2560.0, 1440.0), 1.0),
+            ((2560.0, 1440.0), 1.25),
+            ((2560.0, 1440.0), 1.5),
+            ((3840.0, 2160.0), 2.0),
+        ] {
+            let area = (0.0, 0.0, screen.0, screen.1 - 48.0 * scale);
+            let first = ((1280.0 * scale) as i32, (800.0 * scale) as i32);
+            let place = (200, 40);
+            let (mut size, mut corner) = (first, place);
+            for start in 0..5 {
+                let points = restored_window_size(Some(size), screen, scale).unwrap();
+                let at = restored_window_corner(corner, points, area, scale).unwrap();
+                size = ((points.0 * scale) as i32, (points.1 * scale) as i32);
+                corner = ((at[0] * scale) as i32, (at[1] * scale) as i32);
+                assert_eq!((size, corner), (first, place), "{screen:?} at {scale}, start {start}");
+            }
+            let points = restored_window_size(Some(first), screen, scale).unwrap();
+            let far = restored_window_corner((5000, 40), points, area, scale).unwrap();
+            assert!((far[0] + points.0) * scale <= screen.0 + 1.0, "{screen:?} at {scale}: {far:?}");
+        }
+        assert_eq!(restored_window_size(None, (2560.0, 1440.0), 1.25), None);
+        assert_eq!(restored_window_size(Some((960, 600)), (2560.0, 1440.0), 1.25), None);
+        assert_eq!(restored_window_size(Some((2560, 1400)), (2560.0, 1440.0), 1.25), None);
+    }
+
+    #[test]
+    fn a_saved_window_is_put_back_on_the_monitor_it_was_on() {
+        use windows::Win32::Graphics::Gdi::{EnumDisplayMonitors, HMONITOR};
+        unsafe extern "system" fn keep(m: HMONITOR, _: HDC, _: *mut RECT, list: LPARAM) -> BOOL {
+            let mut mi = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            if GetMonitorInfoW(m, &mut mi).as_bool() {
+                (*(list.0 as *mut Vec<RECT>)).push(mi.rcWork);
+            }
+            true.into()
+        }
+        let mut monitors: Vec<RECT> = Vec::new();
+        let list = LPARAM(&mut monitors as *mut Vec<RECT> as isize);
+        let _ = unsafe { EnumDisplayMonitors(None, None, Some(keep), list) };
+        for work in monitors {
+            let area = work_area_near((work.left + 50, work.top + 50), (800, 500));
+            let wanted = (work.left as f32, work.top as f32, work.right as f32, work.bottom as f32);
+            assert_eq!(area, Some(wanted));
+        }
+        let left_monitor = (-1920.0, 0.0, 0.0, 1040.0);
+        assert_eq!(
+            restored_window_corner((-1500, 100), (1200.0, 700.0), left_monitor, 1.0),
+            Some([-1500.0, 100.0])
+        );
+    }
+
+    #[test]
+    fn default_window_size_scales_with_auto_zoom_and_fits_monitor() {
+        assert_eq!(default_window_size((1920.0, 1080.0), 1.0, 0, false), (1280.0, 800.0));
+        assert_eq!(default_window_size((2560.0, 1440.0), 1.0, 0, false), (1600.0, 1000.0));
+        assert_eq!(default_window_size((3840.0, 2160.0), 1.0, 0, false), (1920.0, 1200.0));
+        assert_eq!(default_window_size((3840.0, 2160.0), 1.5, 0, false), (1600.0, 1000.0));
+        assert_eq!(default_window_size((3840.0, 2160.0), 2.0, 0, false), (1280.0, 800.0));
+        assert_eq!(default_window_size((3840.0, 2160.0), 1.0, 0, true), (1280.0, 800.0));
+        assert_eq!(default_window_size((1920.0, 1080.0), 1.0, 150, false), (1856.0, 984.0));
+    }
+
+    #[test]
+    fn a_normal_build_is_not_a_store_package() {
+        assert!(!is_packaged());
+        assert_eq!(package_local_state_dir(), None);
+    }
+
+    #[test]
+    fn windows_decides_whether_startup_is_on() {
+        for on in [StartupTaskState::Enabled, StartupTaskState::EnabledByPolicy] {
+            assert!(startup_state_is_on(on));
+            assert_eq!(startup_enable_result(on), Ok(()));
+        }
+        assert!(startup_enable_result(StartupTaskState::DisabledByUser).unwrap_err().contains("Task Manager"));
+        assert!(startup_enable_result(StartupTaskState::DisabledByPolicy).is_err());
+        assert!(startup_enable_result(StartupTaskState::Disabled).is_err());
+    }
+
+    #[test]
+    fn a_program_starts_with_the_package_setting() {
+        assert!(spawn_inside_package(&system_exe("where.exe")).unwrap() > 0);
+        assert!(spawn_inside_package(Path::new(r"C:\no such folder\rewind-daemon.exe")).is_err());
     }
 }

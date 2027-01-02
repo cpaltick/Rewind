@@ -1,11 +1,11 @@
 use serde::{Deserialize, Serialize};
-use std::process::Command;
+use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::Duration;
 
 use windows::core::{PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
-    CloseHandle, GetLastError, LocalFree, ERROR_IO_PENDING, ERROR_PIPE_CONNECTED, HANDLE, HLOCAL,
+    CloseHandle, GetLastError, LocalFree, ERROR_ACCESS_DENIED, ERROR_IO_PENDING, ERROR_PIPE_CONNECTED, HANDLE, HLOCAL,
     INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
 };
 use windows::Win32::Security::Authorization::{
@@ -20,6 +20,9 @@ use windows::Win32::Storage::FileSystem::{
     FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
     FILE_SHARE_NONE, OPEN_EXISTING, PIPE_ACCESS_DUPLEX,
 };
+use windows::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
+};
 use windows::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, GetNamedPipeClientProcessId,
     WaitNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE,
@@ -33,8 +36,8 @@ use windows::Win32::System::Threading::{
 use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 
 use crate::capture::HardwareInfo;
-use crate::config::AppConfig;
-use crate::library::{ClipRecord, ExternalClipSource};
+use crate::config::{AppConfig, VideoCodec};
+use crate::library::{ClipMarker, ClipRecord, ExternalClipSource};
 use crate::win_ffi::to_wide_null;
 
 pub const PIPE_NAME: &str = r"\\.\pipe\RewindCaptureDaemonPipe";
@@ -43,6 +46,66 @@ pub const PIPE_NAME: &str = r"\\.\pipe\RewindCaptureDaemonPipe";
 pub struct DaemonEvent {
     pub message: String,
     pub unix_secs: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum EncoderFpsState {
+    Reduced,
+    Kept,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EncoderFpsStatus {
+    pub state: EncoderFpsState,
+    pub episode: u64,
+    pub requested_fps: u32,
+    pub active_fps: u32,
+    pub retry_in_secs: Option<u32>,
+    pub codec: VideoCodec,
+    pub can_try_h264: bool,
+}
+
+/// Measured memory and capture-pipeline diagnostics.
+///
+/// System RAM values come from the Windows process memory counters. GPU values
+/// are calculated from the NV12 surfaces the capture pipeline actually allocated
+/// (surface count times NV12 surface size); they are GPU memory, not system RAM.
+/// The ring buffer budget is only a configured estimate and is never reported as
+/// allocated memory.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MemoryDiagnostics {
+    // System RAM (daemon process).
+    pub working_set_mb: f32,
+    pub private_bytes_mb: f32,
+    pub peak_working_set_mb: f32,
+    // Ring buffer: actual payload bytes and actual metadata allocation.
+    pub ring_buffer_used_bytes: u64,
+    pub ring_buffer_allocated_bytes: u64,
+    pub ring_buffer_metadata_allocated_bytes: u64,
+    pub ring_buffer_packets: usize,
+    pub ring_buffer_packet_capacity: usize,
+    /// Configured budget estimate only, not an actual allocation.
+    pub ring_buffer_budget_bytes: u64,
+    // GPU memory: NV12 surface pool.
+    pub nv12_surfaces_allocated: usize,
+    pub nv12_surfaces_max: usize,
+    pub nv12_surface_bytes: u64,
+    pub nv12_pool_allocated_bytes: u64,
+    // Encoder queue and frame counters.
+    pub encoder_queue_depth: usize,
+    pub encoder_queue_high_water: usize,
+    pub encoder_queue_capacity: usize,
+    pub dropped_frames: u64,
+    pub encoded_frames: u64,
+    pub capture_fps: f32,
+    pub output_fps: f32,
+    pub capture_width: u32,
+    pub capture_height: u32,
+    pub encoder_width: u32,
+    pub encoder_height: u32,
+    pub strict_native_60: bool,
+    pub overloaded: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -83,6 +146,24 @@ pub struct DaemonSnapshot {
     pub auto_clip_status: Option<String>,
     #[serde(default)]
     pub auto_clip_diag: Option<String>,
+    #[serde(default)]
+    pub encoder_fps: Option<EncoderFpsStatus>,
+    #[serde(default)]
+    pub mic_ptt_active: bool,
+    #[serde(default)]
+    pub capture_monitor_hz: u32,
+    #[serde(default)]
+    pub cloud_connected: bool,
+    #[serde(default)]
+    pub cloud_uploading_clip: Option<i64>,
+    #[serde(default)]
+    pub cloud_upload_percent: u8,
+    #[serde(default)]
+    pub cloud_last_error: Option<String>,
+    #[serde(default)]
+    pub all_clips_missing_count: usize,
+    #[serde(default)]
+    pub memory: MemoryDiagnostics,
 }
 
 #[allow(clippy::large_enum_variant)]
@@ -90,6 +171,7 @@ pub struct DaemonSnapshot {
 #[serde(tag = "cmd", content = "payload")]
 pub enum IpcRequest {
     GetSnapshot,
+    GetMicLevel,
     SetReplay(bool),
     SetMicEnabled(bool),
     SetAutoClipEnabled(bool),
@@ -101,6 +183,7 @@ pub enum IpcRequest {
     ToggleFavorite { id: i64 },
     RenameClip { id: i64, title: String },
     SetCollection { id: i64, collection: Option<String> },
+    SetClipMarkers { id: i64, markers: Vec<ClipMarker> },
     DeleteClip { id: i64 },
     UndoDelete { id: i64 },
     TrimClip {
@@ -123,11 +206,20 @@ pub enum IpcRequest {
     },
     PickFolder,
     SyncLibrary,
+    PruneMissingClips,
     ScanExternalClips,
     ReprobeEncoder,
     ImportExternalClips { folders: Vec<String>, move_files: bool },
     LaunchSnip,
     TestOverlayToast,
+    GetProblemReport,
+    RetryEncoderFps,
+    KeepEncoderFps,
+    UploadClip { id: i64 },
+    RemoveCloudCopy { id: i64, last_copy: bool },
+    CloudConnect,
+    CloudDisconnect,
+    CloudSetGoogleSecret { secret: String },
     ShutdownDaemon,
 }
 
@@ -141,6 +233,10 @@ pub struct IpcResponse {
     pub restarting: bool,
     #[serde(default)]
     pub external_sources: Option<Vec<ExternalClipSource>>,
+    #[serde(default)]
+    pub problem_report: Option<String>,
+    #[serde(default)]
+    pub mic_level: Option<f32>,
 }
 
 impl IpcResponse {
@@ -152,6 +248,30 @@ impl IpcResponse {
             snapshot: Some(snapshot),
             restarting: false,
             external_sources: None,
+            problem_report: None,
+            mic_level: None,
+        }
+    }
+
+    pub fn ok_mic_level(mic_level: f32) -> Self {
+        Self {
+            ok: true,
+            message: None,
+            picked_folder: None,
+            snapshot: None,
+            restarting: false,
+            external_sources: None,
+            problem_report: None,
+            mic_level: Some(mic_level),
+        }
+    }
+
+    pub fn ok_problem_report(report: String) -> Self {
+        Self {
+            ok: true,
+            problem_report: Some(report),
+            message: None,
+            ..Self::err("")
         }
     }
 
@@ -163,6 +283,8 @@ impl IpcResponse {
             snapshot: None,
             restarting: false,
             external_sources: None,
+            problem_report: None,
+            mic_level: None,
         }
     }
 }
@@ -244,6 +366,23 @@ pub fn try_get_snapshot_once() -> (bool, Option<DaemonSnapshot>) {
     }
 }
 
+pub fn daemon_is_running() -> bool {
+    let mutex_name = to_wide_null("Local\\RewindCaptureDaemonSingleton");
+    unsafe {
+        match OpenMutexW(
+            SYNCHRONIZATION_ACCESS_RIGHTS(0x0010_0000),
+            false,
+            PCWSTR(mutex_name.as_ptr()),
+        ) {
+            Ok(h) => {
+                let _ = CloseHandle(h);
+                true
+            }
+            Err(e) => e.code() == ERROR_ACCESS_DENIED.to_hresult(),
+        }
+    }
+}
+
 pub fn ensure_daemon_running_with_snapshot() -> (bool, Option<DaemonSnapshot>) {
     let sibling_daemon = std::env::current_exe()
         .ok()
@@ -270,25 +409,12 @@ pub fn ensure_daemon_running_with_snapshot() -> (bool, Option<DaemonSnapshot>) {
         }
     }
 
-    let mutex_name = to_wide_null("Local\\RewindCaptureDaemonSingleton");
-    let already_running = unsafe {
-        match OpenMutexW(
-            SYNCHRONIZATION_ACCESS_RIGHTS(0x0010_0000),
-            false,
-            PCWSTR(mutex_name.as_ptr()),
-        ) {
-            Ok(h) => {
-                let _ = CloseHandle(h);
-                true
-            }
-            Err(_) => false,
+    if daemon_is_running() {
+        if foreign_daemon().is_some() {
+            return (false, None);
         }
-    };
-
-    if !already_running {
-        if let Some(daemon_exe) = &sibling_daemon {
-            let _ = Command::new(daemon_exe).spawn();
-        }
+    } else if let Some(daemon_exe) = &sibling_daemon {
+        let _ = crate::win_ffi::spawn_rewind_program(daemon_exe);
     }
 
     for _ in 0..150 {
@@ -376,15 +502,9 @@ impl Drop for PipeSecurity {
     }
 }
 
-fn is_trusted_pipe_client(handle: HANDLE) -> bool {
-    let mut pid = 0_u32;
+fn process_path(pid: u32) -> Option<PathBuf> {
     unsafe {
-        if GetNamedPipeClientProcessId(handle, &mut pid).is_err() || pid == 0 {
-            return false;
-        }
-        let Ok(proc_h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
-            return false;
-        };
+        let proc_h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
         let mut buf = [0_u16; 512];
         let mut len = buf.len() as u32;
         let ok = QueryFullProcessImageNameW(
@@ -395,37 +515,101 @@ fn is_trusted_pipe_client(handle: HANDLE) -> bool {
         )
         .is_ok();
         let _ = CloseHandle(proc_h);
-        if !ok || len == 0 {
-            return false;
+        (ok && len > 0).then(|| PathBuf::from(String::from_utf16_lossy(&buf[..len as usize])))
+    }
+}
+
+fn is_in_folder_of(path: &Path, exe: &Path) -> bool {
+    let canonical = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    exe.parent()
+        .is_some_and(|dir| canonical(path).parent() == Some(canonical(dir).as_path()))
+}
+
+fn daemon_from_another_folder(
+    running: impl IntoIterator<Item = PathBuf>,
+    my_exe: &Path,
+) -> Option<PathBuf> {
+    running.into_iter().find(|path| !is_in_folder_of(path, my_exe))
+}
+
+pub fn foreign_daemon() -> Option<PathBuf> {
+    let my_exe = std::env::current_exe().ok()?;
+    let mut running = Vec::new();
+    unsafe {
+        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0).ok()?;
+        let mut entry = PROCESSENTRY32W {
+            dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
+        let mut found = Process32FirstW(snapshot, &mut entry).is_ok();
+        while found {
+            let len = entry.szExeFile.iter().position(|&c| c == 0).unwrap_or(entry.szExeFile.len());
+            if String::from_utf16_lossy(&entry.szExeFile[..len]).eq_ignore_ascii_case("rewind-daemon.exe") {
+                running.extend(process_path(entry.th32ProcessID));
+            }
+            found = Process32NextW(snapshot, &mut entry).is_ok();
         }
-        let path_str = String::from_utf16_lossy(&buf[..len as usize]);
-        let client_path = std::path::Path::new(&path_str);
+        let _ = CloseHandle(snapshot);
+    }
+    daemon_from_another_folder(running, &my_exe)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Access {
+    None,
+    ShutdownOnly,
+    Full,
+}
+
+impl Access {
+    fn allows(self, request: &IpcRequest) -> bool {
+        match self {
+            Self::None => false,
+            Self::ShutdownOnly => matches!(request, IpcRequest::ShutdownDaemon),
+            Self::Full => true,
+        }
+    }
+}
+
+fn pipe_client_access(handle: HANDLE) -> Access {
+    let mut pid = 0_u32;
+    unsafe {
+        if GetNamedPipeClientProcessId(handle, &mut pid).is_err() || pid == 0 {
+            return Access::None;
+        }
+        let Some(client_path) = process_path(pid) else {
+            return Access::None;
+        };
         let name = client_path
             .file_name()
             .and_then(|s| s.to_str())
             .unwrap_or("")
             .to_ascii_lowercase();
-        let client_canon =
-            std::fs::canonicalize(client_path).unwrap_or_else(|_| client_path.to_path_buf());
-        let same_dir = std::env::current_exe()
-            .ok()
-            .and_then(|me| {
-                me.parent()
-                    .map(|p| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()))
-            })
-            .is_some_and(|my_dir| client_canon.parent() == Some(my_dir.as_path()));
-        if same_dir {
-            matches!(
-                name.as_str(),
-                "rewind.exe"
-                    | "rewind-daemon.exe"
-                    | "rewind-setup.exe"
-                    | "rewind-setup-x64.exe"
-                    | "rewind-uninstall.exe"
-            )
-        } else {
-            matches!(name.as_str(), "rewind-setup.exe" | "rewind-setup-x64.exe")
-        }
+        let same_dir = std::env::current_exe().is_ok_and(|me| is_in_folder_of(&client_path, &me));
+        access_of(&name, same_dir)
+    }
+}
+
+fn access_of(name: &str, same_dir: bool) -> Access {
+    if same_dir && matches!(name, "rewind.exe" | "rewind-daemon.exe") {
+        Access::Full
+    } else if (name.starts_with("rewind-setup") && name.ends_with(".exe"))
+        || (same_dir && name == "rewind-uninstall.exe")
+    {
+        Access::ShutdownOnly
+    } else {
+        Access::None
+    }
+}
+
+fn answer_client(access: Access, line: &str, handler: &dyn Fn(IpcRequest) -> IpcResponse) -> IpcResponse {
+    if line.trim().is_empty() {
+        return IpcResponse::err("Empty IPC request");
+    }
+    match serde_json::from_str::<IpcRequest>(line.trim()) {
+        Ok(request) if access.allows(&request) => handler(request),
+        Ok(_) => IpcResponse::err("This program may only close Rewind"),
+        Err(e) => IpcResponse::err(format!("Invalid IPC JSON: {e}")),
     }
 }
 
@@ -525,17 +709,11 @@ where
                 scope.spawn(move || {
                     let _client_guard = PipeClientGuard;
                     let h = HANDLE(h_raw as *mut std::ffi::c_void);
-                    if is_trusted_pipe_client(h) {
+                    let access = pipe_client_access(h);
+                    if access != Access::None {
                         let mut reader = PipeLineReader::new(h);
                         while let Some(line) = reader.next_line(5000) {
-                            let resp = if line.trim().is_empty() {
-                                IpcResponse::err("Empty IPC request")
-                            } else {
-                                match serde_json::from_str::<IpcRequest>(line.trim()) {
-                                    Ok(req) => h_ref(req),
-                                    Err(e) => IpcResponse::err(format!("Invalid IPC JSON: {e}")),
-                                }
-                            };
+                            let resp = answer_client(access, &line, h_ref);
                             if let Ok(mut json) = serde_json::to_string(&resp) {
                                 json.push('\n');
                                 if !write_pipe_all(h, json.as_bytes()) {
@@ -700,4 +878,68 @@ fn write_pipe_all(handle: HANDLE, mut data: &[u8]) -> bool {
         }
     }
     ok_all
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_downloaded_installer_may_only_close_the_daemon() {
+        for name in [
+            "Rewind-Setup.exe",
+            "Rewind-Setup-x64.exe",
+            "Rewind-Setup-2.0.9-1234.exe",
+            "Rewind-Setup-x64 (1).exe",
+        ] {
+            let name = name.to_ascii_lowercase();
+            assert_eq!([access_of(&name, false), access_of(&name, true)], [Access::ShutdownOnly; 2], "{name}");
+        }
+        for (name, access) in [
+            ("rewind.exe", Access::Full),
+            ("rewind-daemon.exe", Access::Full),
+            ("rewind-uninstall.exe", Access::ShutdownOnly),
+        ] {
+            assert_eq!([access_of(name, true), access_of(name, false)], [access, Access::None], "{name}");
+        }
+        for name in ["", "evil.exe", "my-rewind-setup.exe", "rewind-setup.exe.scr", "rewind-setup", "rewind-snip.exe"] {
+            assert_eq!(access_of(name, true), Access::None, "{name}");
+        }
+        let handled = std::cell::Cell::new(0);
+        let handler = |_: IpcRequest| {
+            handled.set(handled.get() + 1);
+            IpcResponse { ok: true, ..IpcResponse::err("") }
+        };
+        let ask = |access, request: &IpcRequest| {
+            answer_client(access, &serde_json::to_string(request).unwrap(), &handler).ok
+        };
+        for request in [
+            IpcRequest::GetSnapshot,
+            IpcRequest::DeleteClip { id: 1 },
+            IpcRequest::PruneMissingClips,
+            IpcRequest::UploadClip { id: 1 },
+            IpcRequest::RemoveCloudCopy { id: 1, last_copy: true },
+            IpcRequest::CloudConnect,
+            IpcRequest::CloudDisconnect,
+            IpcRequest::CloudSetGoogleSecret { secret: "x".to_owned() },
+            IpcRequest::UpdateConfig(AppConfig::default()),
+        ] {
+            assert!(!ask(Access::ShutdownOnly, &request) && !ask(Access::None, &request), "{request:?}");
+            assert_eq!(handled.take(), 0, "{request:?}");
+            assert!(ask(Access::Full, &request), "{request:?}");
+            assert_eq!(handled.take(), 1);
+        }
+        assert!(ask(Access::ShutdownOnly, &IpcRequest::ShutdownDaemon));
+        assert!(!ask(Access::None, &IpcRequest::ShutdownDaemon));
+    }
+
+    #[test]
+    fn only_a_daemon_from_another_folder_is_reported() {
+        let me = std::env::current_exe().unwrap();
+        let mine = me.clone();
+        let other = PathBuf::from(r"C:\Other\Rewind\rewind-daemon.exe");
+        assert_eq!(daemon_from_another_folder([], &me), None);
+        assert_eq!(daemon_from_another_folder([mine.clone()], &me), None);
+        assert_eq!(daemon_from_another_folder([mine, other.clone()], &me), Some(other));
+    }
 }

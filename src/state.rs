@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::thread;
 
 use egui::{Color32, ColorImage, IconData, TextureHandle, TextureOptions, ViewportCommand};
@@ -28,7 +28,7 @@ use rewind::win_ffi::{
     set_active_window_icons_rgba, unix_now_secs, MonitorInfo,
 };
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum NavTab {
     Home,
     AllClips,
@@ -49,7 +49,7 @@ impl NavTab {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum FilterPill {
     AllClips,
     Favorites,
@@ -57,7 +57,7 @@ pub enum FilterPill {
     Game(String),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SortOrder {
     Newest,
     Oldest,
@@ -128,6 +128,7 @@ pub enum ActivePopup {
     Profile,
     SortMenu,
     SettingsClipLength,
+    SettingsSecondaryClipLength,
     SettingsPostClipTail,
     SettingsResolution,
     SettingsFps,
@@ -139,24 +140,49 @@ pub enum ActivePopup {
     SettingsMicDevice,
     SettingsVoiceApp,
     SettingsMusicApp,
+    SettingsCustomAudioApp(usize),
     SettingsCustomGameApp,
     SettingsIgnoredGameApp,
-    SettingsLanguage,
     SettingsOverlayMode,
     SettingsOverlayPosition,
     SettingsKeystrokeCorner,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RebindTarget {
-    None,
-    SaveClip,
-    ToggleMic,
-    AddBookmark,
-    ToggleRecording,
-    ToggleReplay,
-    Snip,
+impl ActivePopup {
+    pub fn anim_key(self) -> u64 {
+        match self {
+            Self::None => 0,
+            Self::Recorder => 1,
+            Self::CaptureSource => 2,
+            Self::ClipLength => 3,
+            Self::VideoQuality => 4,
+            Self::Notifications => 5,
+            Self::Profile => 6,
+            Self::SortMenu => 7,
+            Self::SettingsClipLength => 8,
+            Self::SettingsPostClipTail => 9,
+            Self::SettingsResolution => 10,
+            Self::SettingsFps => 11,
+            Self::SettingsCodec => 12,
+            Self::SettingsEncoder => 13,
+            Self::SettingsRateControl => 14,
+            Self::SettingsContainer => 15,
+            Self::SettingsGameAudio => 16,
+            Self::SettingsMicDevice => 17,
+            Self::SettingsVoiceApp => 18,
+            Self::SettingsMusicApp => 19,
+            Self::SettingsCustomGameApp => 20,
+            Self::SettingsIgnoredGameApp => 21,
+            Self::SettingsOverlayMode => 23,
+            Self::SettingsOverlayPosition => 24,
+            Self::SettingsKeystrokeCorner => 25,
+            Self::SettingsSecondaryClipLength => 26,
+            Self::SettingsCustomAudioApp(slot) => 100 + slot as u64,
+        }
+    }
 }
+
+pub use rewind::controller_hotkeys::Action as RebindTarget;
 
 #[derive(Debug, Clone)]
 pub struct GameDeckSummary {
@@ -200,13 +226,14 @@ pub enum SettingsCategory {
     Storage,
     Personalization,
     Discord,
+    Share,
     System,
     Updates,
     Info,
 }
 
 impl SettingsCategory {
-    pub const ALL: [Self; 14] = [
+    pub const ALL: [Self; 15] = [
         Self::Capture,
         Self::Clipping,
         Self::Snipping,
@@ -218,6 +245,7 @@ impl SettingsCategory {
         Self::Storage,
         Self::Personalization,
         Self::Discord,
+        Self::Share,
         Self::System,
         Self::Updates,
         Self::Info,
@@ -236,11 +264,170 @@ impl SettingsCategory {
             Self::Storage => "Storage",
             Self::Personalization => "Personalization",
             Self::Discord => "Discord Rich Presence",
+            Self::Share => "Share Settings",
             Self::System => "System & Startup",
             Self::Updates => "Updates",
             Self::Info => "Info",
         }
     }
+}
+
+pub enum ShareWorkerResult {
+    Import(Result<Box<rewind::share_code::SharePayload>, String>),
+}
+
+#[derive(Default)]
+pub struct ShareUiState {
+    pub flags: rewind::share_code::ShareFlags,
+    pub code_input: String,
+    pub pending_code: Option<rewind::share_code::SharePayload>,
+    pub pending_bundle_path: Option<PathBuf>,
+    pub preview: Option<rewind::share_code::SharePreview>,
+    pub undo_config: Option<AppConfig>,
+    pub status: Option<(String, bool)>,
+    pub busy: bool,
+    pub worker_rx: Option<Receiver<ShareWorkerResult>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ControllerCardSlot {
+    pub id: egui::Id,
+    pub clip_id: i64,
+    pub idx: usize,
+}
+
+#[derive(Default)]
+pub struct PadBindingInput {
+    pub held: u16,
+    pub suppressed: u16,
+    pub waiting: bool,
+    pub chord: Vec<u16>,
+    pub error: String,
+    pub next_pause: f64,
+}
+
+pub struct ControllerNavState {
+    pub binding: PadBindingInput,
+    pub active: bool,
+    pub kind: rewind::overlay::controller::ControllerKind,
+    pub is_ps4: bool,
+    pub connected: bool,
+    pub seen_initial_poll: bool,
+    pub wake_registered: bool,
+    pub prev_buttons: u16,
+    pub prev_lt: bool,
+    pub prev_rt: bool,
+    pub prev_dir: (i8, i8),
+    pub last_dir_secs: f64,
+    pub dir_repeating: bool,
+    pub focused_clip_idx: usize,
+    pub scroll_to_focused: bool,
+    pub grid_cols: usize,
+    pub cards: Vec<ControllerCardSlot>,
+    pub was_focused: bool,
+    pub last_filter_sig: u64,
+    pub focused_id: Option<egui::Id>,
+    pub focus_since_secs: f64,
+    pub focus_rect: Option<egui::Rect>,
+    pub focus_ring_rect: Option<egui::Rect>,
+    pub focus_ring_from: Option<egui::Rect>,
+    pub focus_ring_at: f64,
+    pub focus_label: String,
+    pub return_stack: Vec<egui::Id>,
+    pub holding_enter: bool,
+    pub editing_text: bool,
+    pub player_controls_focus: bool,
+    pub strip_height: f32,
+    pub last_input_secs: f64,
+    pub last_frame_secs: f64,
+    pub pending_scroll_rect: Option<egui::Rect>,
+    pub pending_scroll_delta: f32,
+    pub synthetic_keys: bool,
+    pub modal_was_open: bool,
+    pub needs_initial_focus: bool,
+    pub needs_initial_focus_frames: u8,
+    pub preferred_x: Option<f32>,
+    pub focus_ring_fade_at: f64,
+    pub last_pointer_pos: Option<egui::Pos2>,
+    pub focus_in_settings_list: bool,
+    pub focus_can_enter_sections: bool,
+    pub pending_scroll_edge: Option<i8>,
+}
+
+impl Default for ControllerNavState {
+    fn default() -> Self {
+        Self {
+            active: false,
+            kind: rewind::overlay::controller::ControllerKind::Xbox,
+            is_ps4: false,
+            connected: false,
+            seen_initial_poll: false,
+            wake_registered: false,
+            binding: Default::default(),
+            prev_buttons: 0,
+            prev_lt: false,
+            prev_rt: false,
+            prev_dir: (0, 0),
+            last_dir_secs: 0.0,
+            dir_repeating: false,
+            focused_clip_idx: 0,
+            scroll_to_focused: false,
+            grid_cols: 3,
+            cards: Vec::new(),
+            was_focused: false,
+            last_filter_sig: 0,
+            focused_id: None,
+            focus_since_secs: 0.0,
+            focus_rect: None,
+            focus_ring_rect: None,
+            focus_ring_from: None,
+            focus_ring_at: 0.0,
+            focus_label: String::new(),
+            return_stack: Vec::new(),
+            holding_enter: false,
+            editing_text: false,
+            player_controls_focus: false,
+            strip_height: 0.0,
+            last_input_secs: 0.0,
+            last_frame_secs: 0.0,
+            pending_scroll_rect: None,
+            pending_scroll_delta: 0.0,
+            synthetic_keys: false,
+            modal_was_open: false,
+            needs_initial_focus: false,
+            needs_initial_focus_frames: 0,
+            preferred_x: None,
+            focus_ring_fade_at: 0.0,
+            last_pointer_pos: None,
+            focus_in_settings_list: false,
+            focus_can_enter_sections: false,
+            pending_scroll_edge: None,
+        }
+    }
+}
+
+pub enum CloudWorkerResult {
+    Connect(Result<String, String>),
+    Upload(i64, Result<String, String>),
+    Remove(Result<(), String>),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct CloudDelete {
+    pub ids: Vec<i64>,
+    pub choose: bool,
+    pub clips_too: bool,
+    pub from_drive: bool,
+    pub next_clip: Option<i64>,
+}
+
+#[derive(Default)]
+pub struct CloudUiState {
+    pub gdrive_secret_draft: String,
+    pub busy: bool,
+    pub uploading_clip_id: Option<i64>,
+    pub status: Option<(String, bool)>,
+    pub worker_rx: Option<Receiver<CloudWorkerResult>>,
 }
 
 #[derive(Clone)]
@@ -432,13 +619,19 @@ fn enqueue_game_art_fetch(
 pub struct RewindUiState {
     pub snapshot: DaemonSnapshot,
     pub daemon_connected: bool,
+    pub store_build: bool,
+    pub foreign_daemon: Arc<OnceLock<PathBuf>>,
     pub snapshot_loaded: bool,
     pub daemon_connecting_since: Option<f64>,
     pub last_poll_secs: f64,
+    pub mic_level: f32,
+    last_meter_poll_secs: f64,
+    meter_inflight: Arc<AtomicBool>,
 
     pub active_tab: NavTab,
     pub history: Vec<NavTab>,
     pub history_idx: usize,
+    library_views: HashMap<NavTab, (FilterPill, String, SortOrder, ViewMode)>,
 
     pub search_open: bool,
     pub search_query: String,
@@ -446,7 +639,6 @@ pub struct RewindUiState {
     pub sort_order: SortOrder,
     pub view_mode: ViewMode,
     pub active_popup: ActivePopup,
-    pub recorder_mic_dropdown_open: bool,
     pub recorder_monitors: Vec<MonitorInfo>,
     pub recorder_monitor_thumbs: Vec<Option<TextureHandle>>,
     pub recorder_monitors_refresh_at: f64,
@@ -466,6 +658,7 @@ pub struct RewindUiState {
     pub reveal_tx: Sender<bool>,
 
     pub selected_clip_id: Option<i64>,
+    pub last_watched_clip_id: Option<i64>,
     pub modal_opened_at: f64,
     pub memory_trim_due: bool,
     pub modal_fullscreen: bool,
@@ -477,6 +670,7 @@ pub struct RewindUiState {
     pub selected_clips: Vec<i64>,
     pub clip_select_anchor: Option<usize>,
     pub bulk_delete_confirm: bool,
+    pub missing_clips_prompt_dismissed: bool,
     pub bulk_export_rx: Option<Receiver<(usize, usize)>>,
     pub bulk_label_buf: String,
     pub show_close_recording_notice: bool,
@@ -487,11 +681,10 @@ pub struct RewindUiState {
     pub player_texture: Option<TextureHandle>,
     pub player_zero_copy: Option<rewind::player::ZeroCopyFrame>,
     pub player_nv12: Option<rewind::player::Nv12Frame>,
-    pub player_warmup_zc: Option<rewind::player::ZeroCopyFrame>,
     pub player_zc_supported: Arc<AtomicBool>,
     pub player_last_target_dims: (u32, u32),
     pub player_texture_nearest: bool,
-    pub player_frame_seq: u64,
+    pub player_open_gen: u64,
     pub player_ambient_tex: Option<TextureHandle>,
     pub player_ambient_seq: u64,
     pub last_player_frame: Option<Arc<ColorImage>>,
@@ -516,7 +709,6 @@ pub struct RewindUiState {
     pub player_speed: f32,
     pub player_volume: f32,
     pub player_muted: bool,
-    pub player_last_tick: f64,
     pub trim_start_secs: f32,
     pub trim_end_secs: f32,
     pub trim_vertical_9_16: bool,
@@ -537,6 +729,7 @@ pub struct RewindUiState {
     pub edit_selected_aud_seg: Option<(usize, f32, f32)>,
     pub edit_discard_prompt_open: bool,
     pub trim_replace_confirm: Option<i64>,
+    pub cloud_delete: Option<CloudDelete>,
 
     pub bg_cache_key: Option<(String, u32)>,
     pub bg_inflight_key: Option<(String, u32)>,
@@ -589,11 +782,13 @@ pub struct RewindUiState {
 
     pub update_status: UpdateStatus,
     pub manual_update_check: bool,
+    filtered_clips_cache: Option<(usize, u64, Arc<Vec<ClipRecord>>)>,
     update_rx: Option<Receiver<Result<Option<ReleaseInfo>, String>>>,
     install_rx: Option<Receiver<Result<(), String>>>,
     pub export_progress: Option<Arc<AtomicU32>>,
     pub export_cancel: Option<Arc<AtomicBool>>,
     export_rx: Option<Receiver<Result<(PathBuf, u64), String>>>,
+    pub copy_video_rx: Option<Receiver<Result<(), String>>>,
     pub export_active_kind: Option<ExportPresetKind>,
     /// Clip id whose export-preset popover is open, if any.
     pub export_preset_menu_clip: Option<i64>,
@@ -610,24 +805,37 @@ pub struct RewindUiState {
     pub external_scan_done: bool,
     pub show_import_modal: bool,
     pub external_preview_idx: Option<usize>,
+    pub ui_renderer: &'static str,
+    pub dismissed_fps_episode: Option<u64>,
+    pub share: ShareUiState,
+    pub controller_nav: ControllerNavState,
+    pub cloud: CloudUiState,
 
     ipc_tx: Sender<IpcRequest>,
     ipc_rx: Receiver<Result<IpcResponse, String>>,
     pub snapshot_inflight: Arc<AtomicBool>,
+    pub import_active: Arc<AtomicBool>,
     pub ipc_mutations_inflight: Arc<AtomicU32>,
 }
 
 impl RewindUiState {
     pub fn connect_and_init() -> Self {
         let (connected, initial_snap) = rewind::ipc::try_get_snapshot_once();
+        let foreign_daemon = Arc::new(OnceLock::new());
         if !connected {
-            thread::spawn(|| {
-                let _ = ensure_daemon_running_with_snapshot();
+            let found = Arc::clone(&foreign_daemon);
+            thread::spawn(move || {
+                if !ensure_daemon_running_with_snapshot().0 {
+                    if let Some(path) = rewind::ipc::foreign_daemon() {
+                        let _ = found.set(path);
+                    }
+                }
             });
         }
         let snapshot_loaded = connected && initial_snap.is_some();
         let snapshot = initial_snap.unwrap_or_else(empty_snapshot);
         let mut state = Self::from_initial_snapshot(connected, snapshot, true);
+        state.foreign_daemon = foreign_daemon;
         state.snapshot_loaded = snapshot_loaded;
         state.trigger_update_check(false);
         state
@@ -636,6 +844,21 @@ impl RewindUiState {
     #[cfg(test)]
     pub fn for_tests() -> Self {
         Self::from_initial_snapshot(true, empty_snapshot(), false)
+    }
+
+    #[cfg(test)]
+    pub fn for_tests_with_ipc() -> (
+        Self,
+        Receiver<IpcRequest>,
+        Sender<Result<IpcResponse, String>>,
+    ) {
+        let mut state = Self::from_initial_snapshot(true, empty_snapshot(), false);
+        state.snapshot_loaded = true;
+        let (req_tx, req_rx) = mpsc::channel::<IpcRequest>();
+        let (res_tx, res_rx) = mpsc::channel::<Result<IpcResponse, String>>();
+        state.ipc_tx = req_tx;
+        state.ipc_rx = res_rx;
+        (state, req_rx, res_tx)
     }
 
     fn from_initial_snapshot(
@@ -656,13 +879,19 @@ impl RewindUiState {
         let (avatar_tx, avatar_rx) = mpsc::channel::<(String, Option<ColorImage>)>();
         let (reveal_tx, reveal_rx) = mpsc::channel::<bool>();
         let snapshot_inflight = Arc::new(AtomicBool::new(false));
+        let meter_inflight = Arc::new(AtomicBool::new(false));
+        let import_active = Arc::new(AtomicBool::new(false));
+        let import_worker = import_active.clone();
         let ipc_mutations_inflight = Arc::new(AtomicU32::new(0));
         if spawn_ipc_worker {
             let inflight_bg = Arc::clone(&snapshot_inflight);
+            let meter_bg = Arc::clone(&meter_inflight);
             let mutations_bg = Arc::clone(&ipc_mutations_inflight);
             struct IpcFlagGuard {
                 is_snap: bool,
+                is_meter: bool,
                 inflight: Arc<AtomicBool>,
+                meter: Arc<AtomicBool>,
                 mutations: Arc<AtomicU32>,
                 armed: bool,
             }
@@ -671,6 +900,8 @@ impl RewindUiState {
                     if self.armed {
                         if self.is_snap {
                             self.inflight.store(false, Ordering::Release);
+                        } else if self.is_meter {
+                            self.meter.store(false, Ordering::Release);
                         } else {
                             self.mutations.fetch_sub(1, Ordering::AcqRel);
                         }
@@ -680,26 +911,34 @@ impl RewindUiState {
             thread::spawn(move || {
                 while let Ok(req) = req_rx.recv() {
                     let is_snap = matches!(req, IpcRequest::GetSnapshot);
+                    let is_meter = matches!(req, IpcRequest::GetMicLevel);
                     let mut guard = IpcFlagGuard {
                         is_snap,
+                        is_meter,
                         inflight: Arc::clone(&inflight_bg),
+                        meter: Arc::clone(&meter_bg),
                         mutations: Arc::clone(&mutations_bg),
                         armed: true,
                     };
                     let res = match &req {
                         IpcRequest::ImportExternalClips { .. } => {
-                            send_request_with_timeout(&req, 60_000)
+                            let res=send_request_with_timeout(&req, 60_000);
+                            import_worker.store(false,Ordering::Release);
+                            res
                         }
                         IpcRequest::TrimClip { .. } => send_request_with_timeout(&req, 180_000),
                         IpcRequest::ReprobeEncoder | IpcRequest::UpdateConfig(_) => {
                             send_request_with_timeout(&req, 15_000)
                         }
                         IpcRequest::PickFolder => send_request_with_timeout(&req, 120_000),
+                        IpcRequest::GetProblemReport => send_request_with_timeout(&req, 5_000),
                         _ => send_request(&req),
                     };
                     guard.armed = false;
                     if is_snap {
                         inflight_bg.store(false, Ordering::Release);
+                    } else if is_meter {
+                        meter_bg.store(false, Ordering::Release);
                     } else {
                         mutations_bg.fetch_sub(1, Ordering::AcqRel);
                     }
@@ -714,14 +953,21 @@ impl RewindUiState {
         Self {
             snapshot,
             daemon_connected: connected,
+            store_build: rewind::win_ffi::is_packaged(),
+            foreign_daemon: Arc::new(OnceLock::new()),
             snapshot_loaded: false,
             last_poll_secs: 0.0,
+            mic_level: 0.0,
+            last_meter_poll_secs: 0.0,
+            meter_inflight,
             snapshot_inflight,
+            import_active,
             ipc_mutations_inflight,
 
             active_tab: init_tab,
             history: vec![init_tab],
             history_idx: 0,
+            library_views: HashMap::new(),
 
             search_open: false,
             search_query: String::new(),
@@ -729,7 +975,6 @@ impl RewindUiState {
             sort_order: SortOrder::Newest,
             view_mode: ViewMode::Grid,
             active_popup: ActivePopup::None,
-            recorder_mic_dropdown_open: false,
             recorder_monitors: Vec::new(),
             recorder_monitor_thumbs: Vec::new(),
             recorder_monitors_refresh_at: 0.0,
@@ -749,6 +994,7 @@ impl RewindUiState {
             reveal_tx,
 
             selected_clip_id: None,
+            last_watched_clip_id: None,
             modal_opened_at: 0.0,
             memory_trim_due: false,
             modal_fullscreen: false,
@@ -758,6 +1004,7 @@ impl RewindUiState {
             selected_clips: Vec::new(),
             clip_select_anchor: None,
             bulk_delete_confirm: false,
+            missing_clips_prompt_dismissed: false,
             bulk_export_rx: None,
             bulk_label_buf: String::new(),
             show_close_recording_notice: false,
@@ -768,11 +1015,10 @@ impl RewindUiState {
             player_texture: None,
             player_zero_copy: None,
             player_nv12: None,
-            player_warmup_zc: None,
             player_zc_supported: Arc::new(AtomicBool::new(true)),
             player_last_target_dims: (0, 0),
             player_texture_nearest: false,
-            player_frame_seq: 0,
+            player_open_gen: 0,
             player_ambient_tex: None,
             player_ambient_seq: 0,
             last_player_frame: None,
@@ -797,7 +1043,6 @@ impl RewindUiState {
             player_speed: 1.0,
             player_volume: 0.85,
             player_muted: false,
-            player_last_tick: 0.0,
             trim_start_secs: 0.0,
             trim_end_secs: 1.0,
             trim_vertical_9_16: false,
@@ -818,6 +1063,7 @@ impl RewindUiState {
             edit_selected_aud_seg: None,
             edit_discard_prompt_open: false,
             trim_replace_confirm: None,
+            cloud_delete: None,
             modal_blur_tex: None,
             modal_blur_requested_at: None,
 
@@ -870,11 +1116,13 @@ impl RewindUiState {
             status_banner: None,
             update_status: UpdateStatus::Idle,
             manual_update_check: false,
+            filtered_clips_cache: None,
             update_rx: None,
             install_rx: None,
             export_progress: None,
             export_cancel: None,
             export_rx: None,
+            copy_video_rx: None,
             export_active_kind: None,
             export_preset_menu_clip: None,
             onboarding_step: 0,
@@ -890,6 +1138,11 @@ impl RewindUiState {
             external_scan_done: false,
             show_import_modal: false,
             external_preview_idx: None,
+            ui_renderer: "OpenGL",
+            dismissed_fps_episode: None,
+            share: ShareUiState::default(),
+            controller_nav: ControllerNavState::default(),
+            cloud: CloudUiState::default(),
             ipc_tx: req_tx,
             ipc_rx: res_rx,
         }
@@ -917,6 +1170,9 @@ impl RewindUiState {
             None
         };
         self.snapshot = snap;
+        if !self.snapshot.hardware.has_hevc_decoder {
+            self.snapshot.hardware.has_hevc_decoder = rewind::capture::has_hevc_decoder();
+        }
         if let Some(cfg) = local_cfg {
             self.snapshot.config = cfg;
         } else if !self.voice_phrase_editing {
@@ -925,11 +1181,18 @@ impl RewindUiState {
     }
 
     pub fn send_async(&self, req: IpcRequest) {
-        let is_mutation = !matches!(req, IpcRequest::GetSnapshot);
+        let importing = matches!(req, IpcRequest::ImportExternalClips { .. });
+        if importing {
+            self.import_active.store(true, Ordering::Release);
+        }
+        let is_mutation = !matches!(req, IpcRequest::GetSnapshot | IpcRequest::GetMicLevel);
         if is_mutation {
             self.ipc_mutations_inflight.fetch_add(1, Ordering::AcqRel);
         }
         if self.ipc_tx.send(req).is_err() && is_mutation {
+            if importing {
+                self.import_active.store(false, Ordering::Release);
+            }
             self.ipc_mutations_inflight.fetch_sub(1, Ordering::AcqRel);
         }
     }
@@ -942,6 +1205,9 @@ impl RewindUiState {
                 if !*on {
                     self.snapshot.capture_active = false;
                 }
+            }
+            IpcRequest::SetMicEnabled(on) => {
+                self.snapshot.config.mic_enabled = *on;
             }
             IpcRequest::SetAutoClipEnabled(on) => {
                 self.snapshot.config.auto_clip.enabled = *on;
@@ -966,6 +1232,15 @@ impl RewindUiState {
                     }
                 }
             }
+            IpcRequest::SetClipMarkers { id, markers } => {
+                if let Some(clip) = self.snapshot.clips.iter_mut().find(|c| c.id == *id) {
+                    if let Ok(cleaned) =
+                        rewind::library::clean_markers(markers.clone(), clip.duration_secs)
+                    {
+                        clip.markers = cleaned;
+                    }
+                }
+            }
             IpcRequest::DeleteClip { id } => {
                 self.snapshot.clips.retain(|c| c.id != *id);
                 self.snapshot.pending_undo_clip_id = Some(*id);
@@ -986,10 +1261,40 @@ impl RewindUiState {
         !self.selected_clips.is_empty() && !modal_blocking
     }
 
+    pub fn format_problem_report(report: &str, renderer: &str) -> String {
+        let mut out = String::with_capacity(report.len() + 32);
+        let mut inserted = false;
+        for line in report.lines() {
+            out.push_str(line);
+            out.push('\n');
+            if !inserted && line.starts_with("Window:") {
+                out.push_str(&format!("Renderer: {renderer}\n"));
+                inserted = true;
+            }
+        }
+        if !inserted {
+            out.push_str(&format!("Renderer: {renderer}\n"));
+        }
+        out
+    }
+
+    pub fn copy_problem_report_text(&mut self, ctx: &egui::Context, report: &str, now_secs: f64) {
+        let full = Self::format_problem_report(report, self.ui_renderer);
+        ctx.copy_text(full);
+        self.status_banner = Some(("Problem report copied to clipboard".to_owned(), now_secs));
+    }
+
     pub fn clear_clip_selection(&mut self) {
         self.selected_clips.clear();
         self.clip_select_anchor = None;
         self.bulk_delete_confirm = false;
+    }
+
+    pub fn select_all_visible_clips(&mut self) {
+        let clips = self.filtered_clips_arc();
+        self.bulk_delete_confirm = false;
+        self.selected_clips = clips.iter().map(|c| c.id).collect();
+        self.clip_select_anchor = if clips.is_empty() { None } else { Some(0) };
     }
 
     pub fn clip_selected(&self, id: i64) -> bool {
@@ -1019,6 +1324,9 @@ impl RewindUiState {
     }
 
     pub fn trigger_update_check(&mut self, manual: bool) {
+        if self.store_build {
+            return;
+        }
         self.manual_update_check = manual;
         self.update_status = UpdateStatus::Checking;
         let (tx, rx) = mpsc::channel();
@@ -1029,6 +1337,9 @@ impl RewindUiState {
     }
 
     pub fn start_update_install(&mut self, info: ReleaseInfo) {
+        if self.store_build {
+            return;
+        }
         self.update_status = UpdateStatus::Downloading(info.clone());
         let (tx, rx) = mpsc::channel();
         self.install_rx = Some(rx);
@@ -1119,11 +1430,12 @@ impl RewindUiState {
             Some(Ok((ok, fail))) => {
                 self.bulk_export_rx = None;
                 ctx.request_repaint();
+                let lang = self.snapshot.config.language;
                 self.status_banner = Some((
                     if fail == 0 {
-                        format!("Copied {ok} clips to folder")
+                        rewind::i18n::tr_fill(lang, "Copied {} clips to folder", &[&ok.to_string()])
                     } else {
-                        format!("Copied {ok} clips, {fail} failed")
+                        rewind::i18n::tr_fill(lang, "Copied {} clips, {} failed", &[&ok.to_string(), &fail.to_string()])
                     },
                     now_secs,
                 ));
@@ -1158,11 +1470,17 @@ impl RewindUiState {
                             self.apply_snapshot(snap, now_secs);
                         }
                     }
+                    if let Some(level) = resp.mic_level {
+                        self.mic_level = level;
+                    }
                     if let Some(sources) = resp.external_sources {
                         self.external_selected = vec![true; sources.len()];
                         self.external_sources = sources;
                         self.external_scan_done = true;
                         self.external_preview_idx = None;
+                    }
+                    if let Some(report) = resp.problem_report {
+                        self.copy_problem_report_text(ctx, &report, now_secs);
                     }
                     if let Some(msg) = resp.message {
                         if msg.contains("Trimmed")
@@ -1252,6 +1570,7 @@ impl RewindUiState {
                 self.export_rx = None;
                 self.export_progress = None;
                 self.export_cancel = None;
+                let lang = self.snapshot.config.language;
                 match res {
                     Ok((path, bytes)) => {
                         let copied =
@@ -1259,14 +1578,24 @@ impl RewindUiState {
                         let mb = (bytes as f64) / 1_000_000.0;
                         let msg = if copied {
                             if kind == ExportPresetKind::Discord {
-                                format!(
-                                    "Discord clip ready ({mb:.2} MB) — press Ctrl+V in Discord"
+                                rewind::i18n::tr_fill(
+                                    lang,
+                                    "Discord clip ready ({} MB) — press Ctrl+V in Discord",
+                                    &[&format!("{mb:.2}")],
                                 )
                             } else {
-                                format!("Export ready ({mb:.2} MB) — press Ctrl+V")
+                                rewind::i18n::tr_fill(
+                                    lang,
+                                    "Export ready ({} MB) — press Ctrl+V",
+                                    &[&format!("{mb:.2}")],
+                                )
                             }
                         } else {
-                            format!("Export saved ({mb:.2} MB): {}", path.display())
+                            rewind::i18n::tr_fill(
+                                lang,
+                                "Export saved ({} MB): {}",
+                                &[&format!("{mb:.2}"), &path.display().to_string()],
+                            )
                         };
                         self.status_banner = Some((msg, now_secs + 2.5));
                     }
@@ -1274,20 +1603,51 @@ impl RewindUiState {
                         let msg = if e == "Cancelled" {
                             "Export cancelled".to_owned()
                         } else {
-                            format!("Export failed: {e}")
+                            rewind::i18n::tr_fill(lang, "Export failed: {}", &[&e])
                         };
                         self.status_banner = Some((msg, now_secs + 2.0));
                     }
                 }
             }
         }
+        if let Some(rx) = &self.copy_video_rx {
+            match rx.try_recv() {
+                Ok(Ok(())) => {
+                    self.copy_video_rx = None;
+                    let lang = self.snapshot.config.language;
+                    self.status_banner = Some((
+                        rewind::i18n::tr_dyn(lang, "Video copied to clipboard").to_owned(),
+                        now_secs + 1.5,
+                    ));
+                    ctx.request_repaint();
+                }
+                Ok(Err(err)) => {
+                    self.copy_video_rx = None;
+                    let lang = self.snapshot.config.language;
+                    let prefix = rewind::i18n::tr_dyn(lang, "Could not copy edited video");
+                    self.status_banner = Some((format!("{prefix}: {err}"), now_secs + 2.5));
+                    ctx.request_repaint();
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.copy_video_rx = None;
+                    ctx.request_repaint();
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
         let focused = ctx.input(|i| i.focused);
         let minimized = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
+        let push_to_talk = self.snapshot.config.mic_enabled
+            && self.snapshot.config.mic_input_mode == rewind::config::MicInputMode::PushToTalk;
         let poll_interval = if !self.daemon_connected || self.restarting_from_pid.is_some() {
             0.25
         } else if minimized || !focused {
             1.5
-        } else if self.snapshot.recording_active || self.export_rx.is_some() {
+        } else if self.snapshot.recording_active
+            || push_to_talk
+            || self.export_rx.is_some()
+            || self.copy_video_rx.is_some()
+        {
             0.25
         } else {
             1.0
@@ -1317,11 +1677,22 @@ impl RewindUiState {
             self.last_poll_secs = now_secs;
             self.send_async(IpcRequest::GetSnapshot);
         }
+        let meter_visible = self.active_tab == NavTab::Settings
+            && self.settings_category == SettingsCategory::Audio
+            && self.snapshot.capture_active
+            && self.snapshot.config.mic_enabled;
+        if meter_visible
+            && now_secs - self.last_meter_poll_secs >= 0.08
+            && !self.meter_inflight.swap(true, Ordering::AcqRel)
+        {
+            self.last_meter_poll_secs = now_secs;
+            self.send_async(IpcRequest::GetMicLevel);
+        }
         let repaint_ms = if !self.daemon_connected || self.restarting_from_pid.is_some() {
             120
         } else if minimized || !focused {
             1500
-        } else if self.snapshot.recording_active {
+        } else if self.snapshot.recording_active || push_to_talk {
             150
         } else {
             1000
@@ -1484,6 +1855,7 @@ impl RewindUiState {
         self.export_rx = Some(rx);
         self.export_active_kind = Some(preset.kind);
         self.export_preset_menu_clip = None;
+        let lang = self.snapshot.config.language;
         let banner = if !preset.requires_encode() {
             "Saving original quality export...".to_owned()
         } else if let Some(limit) = preset.target_bytes {
@@ -1498,25 +1870,25 @@ impl RewindUiState {
             let reduced = (clip.height > 0 && plan.height < clip.height)
                 || (clip.fps > 0 && plan.fps < clip.fps);
             if seg_dur > 60.5 && reduced {
-                format!(
+                rewind::i18n::tr_fill(
+                    lang,
                     "Exporting under {} MB at {}p{} — longer clip, quality reduced",
-                    limit / 1_000_000,
-                    plan.height,
-                    plan.fps
+                    &[&(limit / 1_000_000).to_string(), &plan.height.to_string(), &plan.fps.to_string()],
                 )
             } else {
-                format!("Encoding for {}...", preset.kind.label())
+                rewind::i18n::tr_fill(lang, "Encoding for {}...", &[rewind::i18n::tr_dyn(lang, preset.kind.label())])
             }
         } else {
-            format!("Encoding for {}...", preset.kind.label())
+            rewind::i18n::tr_fill(lang, "Encoding for {}...", &[rewind::i18n::tr_dyn(lang, preset.kind.label())])
         };
         self.status_banner = Some((banner, now_secs));
 
         if preset.requires_encode() {
             thread::spawn(move || {
+                let work_path = rewind::transcoder::export_work_path(&out_path);
                 let res = rewind::transcoder::encode_for_preset_with_mix(
                     &src_path,
-                    &out_path,
+                    &work_path,
                     preset,
                     trim_range,
                     dur_hint,
@@ -1528,7 +1900,10 @@ impl RewindUiState {
                         audio_mute_ranges: &audio_mute_ranges,
                         speed,
                     },
-                );
+                )
+                .and_then(|(_, size)| {
+                    Ok((rewind::transcoder::finish_export(&work_path, &out_path)?, size))
+                });
                 let _ = tx.send(res);
             });
             return;
@@ -1564,9 +1939,10 @@ impl RewindUiState {
                 speed,
                 cancel: Some(&cancel_w),
             };
-            let res = rewind::remuxer::edit_mp4_lossless(&src_path, &out_path, &spec).map(|_| {
-                let size = std::fs::metadata(&out_path).map(|m| m.len()).unwrap_or(0);
-                (out_path.clone(), size)
+            let work_path = rewind::transcoder::export_work_path(&out_path);
+            let res = rewind::remuxer::edit_mp4_lossless(&src_path, &work_path, &spec).and_then(|_| {
+                let size = std::fs::metadata(&work_path).map(|m| m.len()).unwrap_or(0);
+                Ok((rewind::transcoder::finish_export(&work_path, &out_path)?, size))
             });
             if res.is_ok() {
                 prog_w.store(100, Ordering::Release);
@@ -1586,6 +1962,7 @@ impl RewindUiState {
     }
 
     pub fn push_config_update(&mut self, now_secs: f64) {
+        self.share.undo_config = None;
         let cfg = self.snapshot.config.clone();
         if self.restarting_from_pid.is_some() {
             self.pending_config_update = Some(cfg);
@@ -1595,10 +1972,46 @@ impl RewindUiState {
         self.dispatch_ipc(IpcRequest::UpdateConfig(cfg), now_secs);
     }
 
+    pub fn retry_encoder_fps(&mut self, now_secs: f64) {
+        let target = self
+            .snapshot
+            .encoder_fps
+            .as_ref()
+            .map_or(self.snapshot.config.effective_fps(), |e| e.requested_fps);
+        self.dispatch_ipc(IpcRequest::RetryEncoderFps, now_secs);
+        self.status_banner = Some((format!("Trying {} fps...", target), now_secs));
+    }
+
+    pub fn remember_library_view(&mut self) {
+        if matches!(self.active_tab, NavTab::Settings | NavTab::Folders) {
+            return;
+        }
+        let view = self.library_views.entry(self.active_tab).or_insert_with(|| {
+            (FilterPill::AllClips, String::new(), self.sort_order, self.view_mode)
+        });
+        if view.0 != self.filter_pill {
+            view.0 = self.filter_pill.clone();
+        }
+        view.1.clone_from(&self.search_query);
+        view.2 = self.sort_order;
+        view.3 = self.view_mode;
+    }
+
+    fn restore_history_tab(&mut self) {
+        self.active_tab = self.history[self.history_idx];
+        if let Some(view) = self.library_views.get(&self.active_tab) {
+            (self.filter_pill, self.search_query, self.sort_order, self.view_mode) = view.clone();
+        } else if self.active_tab == NavTab::Home {
+            self.filter_pill = FilterPill::AllClips;
+            self.search_query.clear();
+        }
+    }
+
     pub fn navigate(&mut self, tab: NavTab) {
         self.active_popup = ActivePopup::None;
-        self.recorder_mic_dropdown_open = false;
         if self.active_tab != tab {
+            self.controller_nav.focused_clip_idx = 0;
+            self.controller_nav.scroll_to_focused = true;
             self.color_preview = None;
             self.keystroke_preview = None;
             if !self.recorder_monitor_thumbs.is_empty() {
@@ -1608,7 +2021,11 @@ impl RewindUiState {
             self.history.truncate(self.history_idx + 1);
             self.history.push(tab);
             self.history_idx = self.history.len() - 1;
-            self.active_tab = tab;
+            if tab == NavTab::Home {
+                self.restore_history_tab();
+            } else {
+                self.active_tab = tab;
+            }
         }
     }
 
@@ -1622,31 +2039,25 @@ impl RewindUiState {
 
     pub fn go_back(&mut self) {
         self.active_popup = ActivePopup::None;
-        self.recorder_mic_dropdown_open = false;
         if self.can_go_back() {
             self.history_idx -= 1;
-            self.active_tab = self.history[self.history_idx];
+            self.restore_history_tab();
         }
     }
 
     pub fn go_forward(&mut self) {
         self.active_popup = ActivePopup::None;
-        self.recorder_mic_dropdown_open = false;
         if self.can_go_forward() {
             self.history_idx += 1;
-            self.active_tab = self.history[self.history_idx];
+            self.restore_history_tab();
         }
     }
 
     pub fn toggle_popup(&mut self, popup: ActivePopup) {
         if self.active_popup == popup {
             self.active_popup = ActivePopup::None;
-            self.recorder_mic_dropdown_open = false;
         } else {
             self.active_popup = popup;
-            if popup != ActivePopup::Recorder {
-                self.recorder_mic_dropdown_open = false;
-            }
         }
     }
 
@@ -1744,6 +2155,63 @@ impl RewindUiState {
         out
     }
 
+    pub fn filtered_clips_arc(&mut self) -> Arc<Vec<ClipRecord>> {
+        use std::hash::{Hash, Hasher};
+        let mut fh = std::collections::hash_map::DefaultHasher::new();
+        self.active_tab.hash(&mut fh);
+        self.filter_pill.hash(&mut fh);
+        self.sort_order.hash(&mut fh);
+        self.search_query.trim().hash(&mut fh);
+        let filter_sig = fh.finish();
+        if self.controller_nav.last_filter_sig != 0
+            && self.controller_nav.last_filter_sig != filter_sig
+        {
+            self.controller_nav.focused_clip_idx = 0;
+            self.controller_nav.scroll_to_focused = true;
+        }
+        self.controller_nav.last_filter_sig = filter_sig;
+
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        filter_sig.hash(&mut h);
+        self.snapshot.clips.len().hash(&mut h);
+        for c in &self.snapshot.clips {
+            c.id.hash(&mut h);
+            c.title.hash(&mut h);
+            c.game.hash(&mut h);
+            c.favorite.hash(&mut h);
+            c.auto_clip.hash(&mut h);
+            c.created_at_unix.hash(&mut h);
+            c.duration_secs.to_bits().hash(&mut h);
+            c.size_bytes.hash(&mut h);
+            c.thumb_path.hash(&mut h);
+            c.file_path.hash(&mut h);
+            c.width.hash(&mut h);
+            c.height.hash(&mut h);
+            c.fps.hash(&mut h);
+            c.event_label.hash(&mut h);
+            c.codec.hash(&mut h);
+            c.collection.hash(&mut h);
+            c.cloud_url.hash(&mut h);
+            c.cloud_local_deleted.hash(&mut h);
+            c.markers.len().hash(&mut h);
+            for m in &c.markers {
+                m.time_secs.to_bits().hash(&mut h);
+                (m.kind as u8).hash(&mut h);
+                m.label.hash(&mut h);
+            }
+        }
+        let sig = h.finish();
+        let len = self.snapshot.clips.len();
+        if let Some((cached_len, cached_sig, cached)) = &self.filtered_clips_cache {
+            if *cached_len == len && *cached_sig == sig {
+                return Arc::clone(cached);
+            }
+        }
+        let built = Arc::new(self.filtered_clips().into_iter().cloned().collect::<Vec<_>>());
+        self.filtered_clips_cache = Some((len, sig, Arc::clone(&built)));
+        built
+    }
+
     pub fn color_preview(&mut self, ctx: &egui::Context) -> Option<TextureHandle> {
         let colors = self.snapshot.config.colors;
         let preview = self.color_preview.get_or_insert_with(|| {
@@ -1827,6 +2295,12 @@ impl RewindUiState {
         now_secs: f64,
         ctx_opt: Option<egui::Context>,
     ) {
+        if clip.cloud_local_deleted {
+            if let (Some(ctx), Some(url)) = (ctx_opt.as_ref(), clip.cloud_url.as_deref()) {
+                ctx.open_url(egui::OpenUrl::new_tab(url));
+            }
+            return;
+        }
         let first_open = self.selected_clip_id.is_none();
         if first_open {
             self.modal_blur_tex = None;
@@ -1834,10 +2308,10 @@ impl RewindUiState {
             self.modal_opened_at = now_secs;
         }
         self.selected_clip_id = Some(clip.id);
+        self.last_watched_clip_id = Some(clip.id);
         self.player_pos_secs = 0.0;
         self.player_playing = true;
         self.player_speed = 1.0;
-        self.player_last_tick = now_secs;
         self.trim_start_secs = 0.0;
         self.trim_end_secs = clip.duration_secs.max(0.5);
         self.trim_vertical_9_16 = false;
@@ -1859,10 +2333,9 @@ impl RewindUiState {
         self.player_texture = None;
         self.player_zero_copy = None;
         self.player_nv12 = None;
-        self.player_warmup_zc = None;
         self.player_last_target_dims = (0, 0);
         self.player_texture_nearest = false;
-        self.player_frame_seq = 0;
+        self.player_open_gen = self.player_open_gen.wrapping_add(1);
         self.player_ambient_tex = None;
         self.player_ambient_seq = 0;
         self.last_player_frame = None;
@@ -1903,7 +2376,6 @@ impl RewindUiState {
         self.last_player_frame = None;
         self.player_zero_copy = None;
         self.player_nv12 = None;
-        self.player_warmup_zc = None;
         self.player_last_target_dims = (0, 0);
         self.hover_preview_cache.clear();
         self.hover_preview_cache.shrink_to_fit();
@@ -1923,9 +2395,10 @@ impl RewindUiState {
             std::thread::spawn(move || drop(old));
         }
         self.player_texture = None;
-        self.player_frame_seq = 0;
         self.player_playing = false;
         self.modal_editor_open = false;
+        self.edit_discard_prompt_open = false;
+        self.trim_replace_confirm = None;
         self.modal_fullscreen = false;
         self.modal_blur_tex = None;
         self.modal_blur_requested_at = None;
@@ -2461,9 +2934,18 @@ impl RewindUiState {
 
     pub fn apply_rebind(&mut self, combo: String, now_secs: f64) {
         match self.rebind_target {
+            RebindTarget::ToggleApp => self.snapshot.config.hotkey_toggle_app = combo,
             RebindTarget::SaveClip => self.snapshot.config.hotkey_save_clip = combo,
+            RebindTarget::SaveClipSecondary => {
+                self.snapshot.config.hotkey_save_clip_secondary =
+                    if combo.eq_ignore_ascii_case("None") {
+                        String::new()
+                    } else {
+                        combo
+                    };
+            }
             RebindTarget::ToggleMic => self.snapshot.config.hotkey_toggle_mic = combo,
-            RebindTarget::AddBookmark => self.snapshot.config.hotkey_add_bookmark = combo,
+            RebindTarget::PushToTalk => self.snapshot.config.hotkey_push_to_talk = combo,
             RebindTarget::ToggleRecording => self.snapshot.config.hotkey_toggle_recording = combo,
             RebindTarget::ToggleReplay => self.snapshot.config.hotkey_toggle_replay = combo,
             RebindTarget::Snip => self.snapshot.config.snip_hotkey = combo,
@@ -2471,6 +2953,446 @@ impl RewindUiState {
         }
         self.rebind_target = RebindTarget::None;
         self.push_config_update(now_secs);
+    }
+
+    pub fn poll_share_worker(&mut self, ctx: &egui::Context, now_secs: f64) {
+        let Some(rx) = self.share.worker_rx.as_ref() else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok(ShareWorkerResult::Import(res)) => {
+                self.share.busy = false;
+                self.share.worker_rx = None;
+                match res {
+                    Ok(mut payload) => {
+                        payload.background_url = None;
+                        self.apply_share_payload(*payload, now_secs);
+                    }
+                    Err(e) => {
+                        self.share.status = Some((e, true));
+                    }
+                }
+                ctx.request_repaint();
+            }
+            Err(mpsc::TryRecvError::Empty) => {
+                ctx.request_repaint_after(std::time::Duration::from_millis(50));
+            }
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.share.busy = false;
+                self.share.worker_rx = None;
+            }
+        }
+    }
+
+    fn apply_share_payload(&mut self, payload: rewind::share_code::SharePayload, now_secs: f64) {
+        let prev = self.snapshot.config.clone();
+        rewind::share_code::apply_payload(&mut self.snapshot.config, &payload);
+        self.bg_cache_key = None;
+        self.bg_texture = None;
+        self.bg_ambient_tint = None;
+        self.share.pending_code = None;
+        self.share.pending_bundle_path = None;
+        self.share.preview = None;
+        self.share.status = Some(("Settings applied".to_owned(), false));
+        self.push_config_update(now_secs);
+        self.share.undo_config = Some(prev);
+    }
+
+    pub fn share_copy_code(&mut self, ctx: &egui::Context) {
+        match rewind::share_code::encode_share_code(&self.snapshot.config, self.share.flags) {
+            Ok(code) => {
+                ctx.copy_text(code);
+                self.share.status = Some(("Share code copied to clipboard".to_owned(), false));
+            }
+            Err(e) => {
+                self.share.status = Some((e, true));
+            }
+        }
+    }
+
+    pub fn share_preview_pasted_code(&mut self) {
+        match rewind::share_code::decode_share_code(&self.share.code_input) {
+            Ok(payload) => {
+                let preview = rewind::share_code::preview_payload(&payload);
+                self.share.pending_bundle_path = None;
+                self.share.pending_code = Some(payload);
+                self.share.preview = Some(preview);
+                self.share.status = None;
+            }
+            Err(e) => {
+                self.share.pending_code = None;
+                self.share.preview = None;
+                self.share.status = Some((e, true));
+            }
+        }
+    }
+
+    pub fn share_apply_pending(&mut self, now_secs: f64) {
+        if self.share.busy {
+            return;
+        }
+        if let Some(mut payload) = self.share.pending_code.take() {
+            payload.background_url = None;
+            self.apply_share_payload(payload, now_secs);
+            return;
+        }
+        if let Some(path) = self.share.pending_bundle_path.clone() {
+            let dest = AppConfig::app_data_dir().join("themes");
+            let (tx, rx) = mpsc::channel();
+            self.share.busy = true;
+            self.share.worker_rx = Some(rx);
+            self.share.status = Some(("Importing theme file...".to_owned(), false));
+            thread::spawn(move || {
+                let res = rewind::share_code::import_theme_bundle(&path, &dest).map(Box::new);
+                let _ = tx.send(ShareWorkerResult::Import(res));
+            });
+        }
+    }
+
+    pub fn share_undo(&mut self, now_secs: f64) {
+        if let Some(prev) = self.share.undo_config.take() {
+            self.snapshot.config = prev;
+            self.bg_cache_key = None;
+            self.bg_texture = None;
+            self.bg_ambient_tint = None;
+            self.share.status = Some(("Reverted to previous settings".to_owned(), false));
+            self.push_config_update(now_secs);
+        }
+    }
+
+    pub fn has_unsaved_clip_edits(&self) -> bool {
+        let Some(cid) = self.selected_clip_id else {
+            return false;
+        };
+        let dur = self
+            .snapshot
+            .clips
+            .iter()
+            .find(|c| c.id == cid)
+            .map(|c| c.duration_secs.max(0.5))
+            .unwrap_or(self.trim_end_secs);
+        self.trim_start_secs > 0.05
+            || (dur - self.trim_end_secs) > 0.05
+            || !self.edit_muted_tracks.is_empty()
+            || !self.edit_track_volumes.is_empty()
+            || self.edit_solo_track.is_some()
+            || !self.edit_cut_ranges.is_empty()
+            || !self.edit_audio_mute_ranges.is_empty()
+            || self.saved_speed(cid) != 1.0
+            || !self.edit_split_points.is_empty()
+            || !self.edit_audio_split_points.is_empty()
+    }
+
+    pub fn poll_cloud_worker(&mut self, ctx: &egui::Context, now_secs: f64) {
+        let Some(rx) = self.cloud.worker_rx.as_ref() else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok(CloudWorkerResult::Connect(res)) => {
+                self.cloud.busy = false;
+                self.cloud.worker_rx = None;
+                self.cloud.status = match res {
+                    Ok(_) => None,
+                    Err(e) => Some((e, true)),
+                };
+                self.dispatch_ipc(IpcRequest::GetSnapshot, now_secs);
+                ctx.request_repaint();
+            }
+            Ok(CloudWorkerResult::Upload(_clip_id, res)) => {
+                self.cloud.busy = false;
+                self.cloud.uploading_clip_id = None;
+                self.cloud.worker_rx = None;
+                match res {
+                    Ok(url) => {
+                        if !url.is_empty() {
+                            ctx.copy_text(url);
+                        }
+                        self.cloud.status = Some(("Uploaded & link copied".to_owned(), false));
+                        self.status_banner = Some(("Uploaded & link copied".to_owned(), now_secs));
+                    }
+                    Err(e) => {
+                        self.cloud.status = Some((e.clone(), true));
+                        self.status_banner = Some((e, now_secs));
+                    }
+                }
+                self.dispatch_ipc(IpcRequest::GetSnapshot, now_secs);
+                ctx.request_repaint();
+            }
+            Ok(CloudWorkerResult::Remove(res)) => {
+                self.cloud.busy = false;
+                self.cloud.worker_rx = None;
+                self.cloud.status = res.as_ref().err().map(|e| (e.clone(), true));
+                let text = res.err().unwrap_or_else(|| "Deleted from Google Drive".to_owned());
+                self.status_banner = Some((text, now_secs));
+                self.dispatch_ipc(IpcRequest::GetSnapshot, now_secs);
+                ctx.request_repaint();
+            }
+            Err(mpsc::TryRecvError::Empty) => {
+                ctx.request_repaint_after(std::time::Duration::from_millis(120));
+            }
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.cloud.busy = false;
+                self.cloud.uploading_clip_id = None;
+                self.cloud.worker_rx = None;
+            }
+        }
+    }
+
+    pub fn run_cloud_connect_sequence(
+        mut send: impl FnMut(IpcRequest, u32) -> Result<IpcResponse, String>,
+        cfg: AppConfig,
+    ) -> Result<String, String> {
+        let saved = send(IpcRequest::UpdateConfig(cfg), 10_000)?;
+        if !saved.ok {
+            return Err(saved
+                .message
+                .unwrap_or_else(|| "Failed to save cloud settings".to_owned()));
+        }
+        let connected = send(IpcRequest::CloudConnect, 330_000)?;
+        if connected.ok {
+            Ok(connected.message.unwrap_or_default())
+        } else {
+            Err(connected
+                .message
+                .unwrap_or_else(|| "Cloud connect failed".to_owned()))
+        }
+    }
+
+    pub fn cloud_start_connect(&mut self, now_secs: f64) {
+        if self.cloud.busy {
+            self.status_banner = Some(("Another cloud action is already running".to_owned(), now_secs));
+            return;
+        }
+        self.pending_config_update = None;
+        let cfg = self.snapshot.config.clone();
+        let (tx, rx) = mpsc::channel();
+        self.cloud.busy = true;
+        self.cloud.worker_rx = Some(rx);
+        self.cloud.status = Some(("Connecting...".to_owned(), false));
+        thread::spawn(move || {
+            let res = Self::run_cloud_connect_sequence(
+                |req, timeout_ms| rewind::ipc::send_request_with_timeout(&req, timeout_ms),
+                cfg,
+            );
+            let _ = tx.send(CloudWorkerResult::Connect(res));
+        });
+    }
+
+    pub fn cloud_start_upload(&mut self, clip_id: i64, now_secs: f64) {
+        if self.cloud.busy {
+            self.status_banner = Some(("Another cloud action is already running".to_owned(), now_secs));
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        self.cloud.busy = true;
+        self.cloud.uploading_clip_id = Some(clip_id);
+        self.cloud.worker_rx = Some(rx);
+        self.cloud.status = Some(("Uploading clip...".to_owned(), false));
+        thread::spawn(move || {
+            let res = rewind::ipc::send_request_with_timeout(
+                &IpcRequest::UploadClip { id: clip_id },
+                3_600_000,
+            )
+            .and_then(|r| {
+                if r.ok {
+                    Ok(r.message.unwrap_or_default())
+                } else {
+                    Err(r.message.unwrap_or_else(|| "Upload failed".to_owned()))
+                }
+            });
+            let _ = tx.send(CloudWorkerResult::Upload(clip_id, res));
+        });
+    }
+
+    pub fn has_drive_copy(&self, id: i64) -> bool {
+        let drive = rewind::config::CloudProviderKind::GoogleDrive.id();
+        self.snapshot.cloud_connected
+            && self.snapshot.clips.iter().any(|c| {
+                c.id == id && c.cloud_remote_id.is_some() && c.cloud_provider.as_deref() == Some(drive)
+            })
+    }
+
+    pub fn is_cloud_only(&self, id: i64) -> bool {
+        self.snapshot.clips.iter().any(|c| c.id == id && c.cloud_local_deleted)
+    }
+
+    pub fn request_delete(&mut self, ids: Vec<i64>, next_clip: Option<i64>, now_secs: f64) -> bool {
+        if ids.iter().any(|id| self.has_drive_copy(*id)) {
+            let choose = ids.iter().any(|id| self.has_drive_copy(*id) && !self.is_cloud_only(*id));
+            self.cloud_delete =
+                Some(CloudDelete { ids, choose, clips_too: true, from_drive: false, next_clip });
+            return false;
+        }
+        for id in ids {
+            self.dispatch_ipc(IpcRequest::DeleteClip { id }, now_secs);
+        }
+        true
+    }
+
+    pub fn request_drive_removal(&mut self, id: i64) {
+        self.cloud_delete = Some(CloudDelete {
+            ids: vec![id],
+            choose: false,
+            clips_too: false,
+            from_drive: true,
+            next_clip: None,
+        });
+    }
+
+    pub fn confirm_cloud_delete(&mut self, now_secs: f64) -> bool {
+        let Some(ask) = self.cloud_delete.clone() else {
+            return false;
+        };
+        if ask.from_drive && self.cloud.busy {
+            self.status_banner = Some(("Another cloud action is already running".to_owned(), now_secs));
+            return false;
+        }
+        self.cloud_delete = None;
+        let (on_drive, only_here): (Vec<i64>, Vec<i64>) =
+            ask.ids.iter().partition(|id| ask.from_drive && self.has_drive_copy(**id));
+        let jobs: Vec<(i64, bool)> = on_drive
+            .into_iter()
+            .filter(|id| ask.clips_too || !self.is_cloud_only(*id))
+            .map(|id| (id, ask.clips_too && !self.is_cloud_only(id)))
+            .collect();
+        if ask.clips_too {
+            for id in only_here {
+                self.dispatch_ipc(IpcRequest::DeleteClip { id }, now_secs);
+            }
+        }
+        if jobs.is_empty() {
+            return true;
+        }
+        let (tx, rx) = mpsc::channel();
+        self.cloud.busy = true;
+        self.cloud.worker_rx = Some(rx);
+        self.cloud.status = Some(("Deleting from Google Drive...".to_owned(), false));
+        self.status_banner = Some(("Deleting from Google Drive...".to_owned(), now_secs));
+        thread::spawn(move || {
+            let send = |req, timeout_ms| send_request_with_timeout(&req, timeout_ms);
+            let _ = tx.send(CloudWorkerResult::Remove(Self::run_cloud_delete(send, &jobs, ask.clips_too)));
+        });
+        true
+    }
+
+    pub fn run_cloud_delete(
+        mut send: impl FnMut(IpcRequest, u32) -> Result<IpcResponse, String>,
+        jobs: &[(i64, bool)],
+        last_copy: bool,
+    ) -> Result<(), String> {
+        let mut ask = |request, timeout_ms| {
+            let answer = send(request, timeout_ms)?;
+            if answer.ok { Ok(()) } else { Err(answer.message.unwrap_or_else(|| "Delete failed".to_owned())) }
+        };
+        for (id, clip_too) in jobs {
+            ask(IpcRequest::RemoveCloudCopy { id: *id, last_copy }, 300_000)?;
+            if *clip_too {
+                ask(IpcRequest::DeleteClip { id: *id }, 10_000)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn cloud_status_line(&self) -> Option<(String, bool)> {
+        self.cloud.status.clone().or_else(|| Some((self.snapshot.cloud_last_error.clone()?, true)))
+    }
+
+    pub fn cloud_disconnect(&mut self, now_secs: f64) {
+        self.cloud.status = None;
+        self.dispatch_ipc(IpcRequest::CloudDisconnect, now_secs);
+    }
+
+    pub fn cloud_send_gdrive_secret(&mut self, now_secs: f64) {
+        if self.cloud.gdrive_secret_draft.trim().is_empty() {
+            return;
+        }
+        let secret = std::mem::take(&mut self.cloud.gdrive_secret_draft);
+        self.cloud.status = None;
+        self.dispatch_ipc(IpcRequest::CloudSetGoogleSecret { secret }, now_secs);
+    }
+
+    pub fn manual_bookmark_near(&self, clip_id: i64, at_secs: f32) -> Option<usize> {
+        let clip = self.snapshot.clips.iter().find(|c| c.id == clip_id)?;
+        clip.markers
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| {
+                m.kind == rewind::library::ClipMarkerKind::Manual
+                    && (m.time_secs - at_secs).abs() <= 0.75
+            })
+            .min_by(|(_, a), (_, b)| {
+                (a.time_secs - at_secs)
+                    .abs()
+                    .total_cmp(&(b.time_secs - at_secs).abs())
+            })
+            .map(|(i, _)| i)
+    }
+
+    pub fn toggle_player_bookmark(&mut self, clip_id: i64, at_secs: f32, now_secs: f64) {
+        let Some(clip) = self.snapshot.clips.iter().find(|c| c.id == clip_id) else {
+            return;
+        };
+        let dur = clip.duration_secs.max(0.0);
+        let at_secs = if at_secs.is_finite() {
+            at_secs.clamp(0.0, dur)
+        } else {
+            return;
+        };
+        let lang = self.snapshot.config.language;
+        let mut markers = clip.markers.clone();
+        if let Some(idx) = self.manual_bookmark_near(clip_id, at_secs) {
+            markers.remove(idx);
+            self.dispatch_ipc(IpcRequest::SetClipMarkers { id: clip_id, markers }, now_secs);
+            self.status_banner = Some((
+                rewind::i18n::tr_dyn(lang, "Bookmark removed").to_owned(),
+                now_secs + 1.2,
+            ));
+            return;
+        }
+        if markers.len() >= rewind::library::MAX_CLIP_MARKERS {
+            self.status_banner = Some((
+                rewind::i18n::tr_dyn(lang, "Marker limit reached").to_owned(),
+                now_secs + 1.5,
+            ));
+            return;
+        }
+        markers.push(rewind::library::ClipMarker {
+            time_secs: at_secs,
+            label: "Bookmark".to_owned(),
+            kind: rewind::library::ClipMarkerKind::Manual,
+        });
+        self.dispatch_ipc(IpcRequest::SetClipMarkers { id: clip_id, markers }, now_secs);
+        self.status_banner = Some((
+            rewind::i18n::tr_dyn(lang, "Bookmark added").to_owned(),
+            now_secs + 1.2,
+        ));
+    }
+
+    pub fn remove_clip_marker(&mut self, clip_id: i64, marker_idx: usize, now_secs: f64) {
+        let Some(clip) = self.snapshot.clips.iter().find(|c| c.id == clip_id) else {
+            return;
+        };
+        if marker_idx >= clip.markers.len() {
+            return;
+        }
+        let mut markers = clip.markers.clone();
+        markers.remove(marker_idx);
+        self.dispatch_ipc(IpcRequest::SetClipMarkers { id: clip_id, markers }, now_secs);
+        let lang = self.snapshot.config.language;
+        self.status_banner = Some((
+            rewind::i18n::tr_dyn(lang, "Marker removed").to_owned(),
+            now_secs + 1.2,
+        ));
+    }
+
+    pub fn seek_to_marker(&mut self, at_secs: f32, dur: f32) {
+        let start = self.trim_start_secs.clamp(0.0, dur);
+        let end = self.trim_end_secs.clamp(start, dur);
+        let target = at_secs.clamp(start, end);
+        self.player_pos_secs = target;
+        if let Some(dec) = &self.decoder {
+            dec.seek_to(target as f64, rewind::player::SeekKind::Exact);
+        }
     }
 
     pub fn used_storage_gb(&self) -> f32 {
@@ -2596,6 +3518,15 @@ fn empty_snapshot() -> DaemonSnapshot {
         voice_trigger_status: None,
         auto_clip_status: None,
         auto_clip_diag: None,
+        encoder_fps: None,
+        mic_ptt_active: false,
+        capture_monitor_hz: 0,
+        cloud_connected: false,
+        cloud_uploading_clip: None,
+        cloud_upload_percent: 0,
+        cloud_last_error: None,
+        all_clips_missing_count: 0,
+        memory: Default::default(),
     }
 }
 
@@ -2667,6 +3598,8 @@ mod medal_state_tests {
             collection: None,
             auto_clip: false,
             event_label: None,
+            markers: Vec::new(),
+            ..Default::default()
         }
     }
 
@@ -2730,6 +3663,48 @@ mod medal_state_tests {
         st.apply_snapshot(snap, 13.0);
         assert_eq!(st.clip_flash_start, Some(13.0));
     }
+
+    #[test]
+    fn player_bookmark_toggle_preserves_kill_markers_and_seeks_clamped() {
+        let mut snap = empty_snapshot();
+        let mut clip = clip(1, 100, 30.0, 10);
+        clip.markers = vec![rewind::library::ClipMarker {
+            time_secs: 12.0,
+            label: "Kill".to_owned(),
+            kind: rewind::library::ClipMarkerKind::Kill,
+        }];
+        snap.clips.push(clip);
+        let mut st = RewindUiState::from_initial_snapshot(false, snap, false);
+        st.trim_start_secs = 2.0;
+        st.trim_end_secs = 25.0;
+
+        st.toggle_player_bookmark(1, 18.0, 1.0);
+        assert_eq!(st.snapshot.clips[0].markers.len(), 2);
+        assert_eq!(
+            st.snapshot.clips[0].markers[0].kind,
+            rewind::library::ClipMarkerKind::Kill
+        );
+        assert_eq!(
+            st.snapshot.clips[0].markers[1].kind,
+            rewind::library::ClipMarkerKind::Manual
+        );
+        assert!((st.snapshot.clips[0].markers[1].time_secs - 18.0).abs() < 0.01);
+
+        st.toggle_player_bookmark(1, 18.4, 2.0);
+        assert_eq!(st.snapshot.clips[0].markers.len(), 1);
+        assert_eq!(
+            st.snapshot.clips[0].markers[0].kind,
+            rewind::library::ClipMarkerKind::Kill
+        );
+
+        st.seek_to_marker(12.0, 30.0);
+        assert!((st.player_pos_secs - 12.0).abs() < 0.01);
+        st.seek_to_marker(29.0, 30.0);
+        assert!((st.player_pos_secs - 25.0).abs() < 0.01);
+
+        st.remove_clip_marker(1, 0, 3.0);
+        assert!(st.snapshot.clips[0].markers.is_empty());
+    }
 }
 
 #[cfg(test)]
@@ -2764,6 +3739,26 @@ mod tests {
     }
 
     #[test]
+    fn the_store_version_never_checks_for_or_installs_updates_itself() {
+        let mut state = RewindUiState::for_tests();
+        assert!(!state.store_build);
+        state.store_build = true;
+        state.trigger_update_check(true);
+        assert!(state.update_rx.is_none());
+        state.start_update_install(ReleaseInfo {
+            tag_name: String::new(),
+            version: String::new(),
+            html_url: String::new(),
+            installer_url: None,
+            installer_sha256: None,
+            checksum_url: None,
+            notes: String::new(),
+        });
+        assert!(state.install_rx.is_none());
+        assert_eq!(state.update_status, UpdateStatus::Idle);
+    }
+
+    #[test]
     fn search_ignores_case_in_every_language() {
         let found = |query| matches_search("ΝΙΚΗ im Übungsraum ΣΑΣΑ Αγώνας", "Valorant", &fold_case(query));
         assert!(found(""));
@@ -2773,5 +3768,73 @@ mod tests {
         assert!(!found("ace"));
         assert!(found("ΣΑΣ"));
         assert!(found("ΑΓΏΝΑΣ"));
+    }
+
+    #[test]
+    fn cloud_connect_sends_update_config_before_connect_and_aborts_on_error() {
+        let mut order: Vec<&'static str> = Vec::new();
+        let cfg = AppConfig::default();
+        let ok = RewindUiState::run_cloud_connect_sequence(
+            |req, _timeout| match req {
+                IpcRequest::UpdateConfig(_) => {
+                    order.push("update");
+                    Ok(IpcResponse::ok_snapshot(empty_snapshot(), None))
+                }
+                IpcRequest::CloudConnect => {
+                    order.push("connect");
+                    Ok(IpcResponse::ok_snapshot(
+                        empty_snapshot(),
+                        Some("Connected".to_owned()),
+                    ))
+                }
+                _ => unreachable!(),
+            },
+            cfg.clone(),
+        );
+        assert_eq!(ok, Ok("Connected".to_owned()));
+        assert_eq!(order, vec!["update", "connect"]);
+
+        let mut aborted: Vec<&'static str> = Vec::new();
+        let err = RewindUiState::run_cloud_connect_sequence(
+            |req, _timeout| match req {
+                IpcRequest::UpdateConfig(_) => {
+                    aborted.push("update");
+                    Ok(IpcResponse::err("config rejected"))
+                }
+                IpcRequest::CloudConnect => {
+                    aborted.push("connect");
+                    Ok(IpcResponse::ok_snapshot(empty_snapshot(), None))
+                }
+                _ => unreachable!(),
+            },
+            cfg,
+        );
+        assert_eq!(err, Err("config rejected".to_owned()));
+        assert_eq!(aborted, vec!["update"]);
+    }
+    #[test]
+    fn a_clip_is_only_deleted_here_after_its_drive_copy_is_gone() {
+        let run = |refuse: Option<i64>| {
+            let mut sent = Vec::new();
+            let result = RewindUiState::run_cloud_delete(
+                |request, _| {
+                    let (step, refused) = match request {
+                        IpcRequest::RemoveCloudCopy { id, last_copy: true } => {
+                            (format!("drive {id}"), refuse == Some(id))
+                        }
+                        IpcRequest::DeleteClip { id } => (format!("clip {id}"), false),
+                        other => panic!("{other:?}"),
+                    };
+                    sent.push(step);
+                    Ok(if refused { IpcResponse::err("offline") } else { IpcResponse::ok_snapshot(empty_snapshot(), None) })
+                },
+                &[(1, true), (2, false), (3, true)],
+                true,
+            );
+            (result, sent)
+        };
+        let all = ["drive 1", "clip 1", "drive 2", "drive 3", "clip 3"].map(str::to_owned).to_vec();
+        assert_eq!(run(None), (Ok(()), all.clone()));
+        assert_eq!(run(Some(3)), (Err("offline".to_owned()), all[..4].to_vec()));
     }
 }

@@ -1,6 +1,6 @@
 [package]
 name = "rewind"
-version = "2.0.0"
+version = "2.1.0"
 edition = "2021"
 license = "GPL-3.0-only"
 description = "Lightweight Windows 11 native instant-replay capture daemon and ephemeral UI host"
@@ -35,13 +35,14 @@ required-features = ["media"]
 
 [features]
 default = ["ui", "db", "media"]
-ui = ["dep:eframe", "dep:egui"]
+ui = ["dep:eframe", "dep:egui", "dep:wgpu"]
 db = ["dep:rusqlite"]
 media = []
 
 [dependencies]
-eframe = { version = "0.29", optional = true }
+eframe = { version = "0.29", features = ["wgpu"], optional = true }
 egui = { version = "0.29", optional = true }
+wgpu = { version = "22", default-features = false, features = ["dx12"], optional = true }
 rusqlite = { version = "0.32", features = ["bundled"], optional = true }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
@@ -49,11 +50,15 @@ toml = "1.2"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "bmp", "gif"] }
 windows-core = "0.58"
 windows = { version = "0.58", features = [
+    "Security_Authorization_AppCapabilityAccess",
     "Win32_Foundation",
     "Win32_Security",
     "Win32_Security_Authorization",
+    "Win32_Security_Cryptography",
+    "Win32_Networking_WinHttp",
     "Win32_Storage_Compression",
     "Win32_Storage_FileSystem",
+    "Win32_Storage_Packaging_Appx",
     "Win32_System_Com",
     "Win32_System_Com_StructuredStorage",
     "Win32_System_DataExchange",
@@ -62,6 +67,7 @@ windows = { version = "0.58", features = [
     "Win32_System_Memory",
     "Win32_System_Performance",
     "Win32_System_Pipes",
+    "Win32_System_RemoteDesktop",
     "Win32_System_Threading",
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_WinRT",
@@ -78,11 +84,14 @@ windows = { version = "0.58", features = [
     "Win32_Media_Audio_Endpoints",
     "Win32_Media_Speech",
     "Win32_UI_Accessibility",
+    "Win32_Devices_HumanInterfaceDevice",
     "Win32_UI_Input",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Shell",
     "Win32_UI_Shell_Common",
     "Win32_UI_WindowsAndMessaging",
+    "ApplicationModel",
+    "Foundation",
     "Graphics_Capture",
     "Graphics_DirectX",
     "Graphics_DirectX_Direct3D11",

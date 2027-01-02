@@ -7,7 +7,11 @@ const SEARCH_W: f32 = 176.0;
 
 pub fn panel_rect(ctx: &egui::Context) -> Rect {
     let screen = ctx.screen_rect();
-    Rect::from_min_max(screen.min + Vec2::new(RAIL_W, TOP_H), screen.max)
+    let bottom = ctx.data(|d| d.get_temp::<f32>(Id::new("pad_reserved_bottom")).unwrap_or(0.0));
+    Rect::from_min_max(
+        screen.min + Vec2::new(RAIL_W, TOP_H),
+        Pos2::new(screen.max.x, (screen.max.y - bottom).max(TOP_H + 100.0)),
+    )
 }
 
 pub fn paint_background(ctx: &egui::Context, with_image: bool) {
@@ -266,7 +270,9 @@ pub fn render_top_bar(ctx: &egui::Context, state: &mut RewindUiState, now_secs: 
                 text_w(ui, &short(fit), label_font()) + word_w + marks + 50.0
             };
             let keys_w = |fit: &Fit| {
-                if fit.keys && !keys.is_empty() {
+                if let Some(k)=crate::ui::pad::hint(ui,"Save Clip").filter(|_|fit.keys) {
+                    k.width()+12.0
+                } else if fit.keys && !keys.is_empty() {
                     text_w(ui, &keys, micro_font()) + 20.0
                 } else {
                     5.0
@@ -428,9 +434,12 @@ fn clip_chip(
         .rect_filled(main, round, hit.fill(Color32::TRANSPARENT));
     if keys_w > 5.0 {
         let cap = Rect::from_min_size(Pos2::new(rect.left() + 5.0, cy - 10.0), Vec2::new(keys_w - 8.0, 20.0));
-        ui.painter().rect_filled(cap, Rounding::same(6.0), track());
-        ui.painter()
-            .text(cap.center(), egui::Align2::CENTER_CENTER, keys, micro_font(), ink());
+        if let Some(k)=crate::ui::pad::hint(ui,"Save Clip"){
+            k.paint(ui,cap.center());
+        } else {
+            ui.painter().rect_filled(cap, Rounding::same(6.0), track());
+            ui.painter().text(cap.center(), egui::Align2::CENTER_CENTER, keys, micro_font(), ink());
+        }
     }
     text_left(ui, rect.left() + keys_w + 5.0, cy, label, label_font(), ink());
     if hit.clicked() {
@@ -450,55 +459,63 @@ fn clip_chip(
 }
 
 fn source_menu(ctx: &egui::Context, state: &mut RewindUiState, id: Id, anchor: Rect, now_secs: f64) {
-    let shown = popup(ctx, id, anchor, 300.0, false, false, |ui| {
+    let shown = popup(ctx, id, anchor, 320.0, false, false, |ui| {
         for s in switches(state) {
-            let row = switch_row(ui, id.with(s.name), Some(s.icon), tr_ui(s.name), None, s.on);
+            let push_to_talk = s.name == "Mic"
+                && s.on
+                && state.snapshot.config.mic_input_mode == rewind::config::MicInputMode::PushToTalk;
+            let live = if state.snapshot.mic_ptt_active { "PTT Live" } else { "Mic PTT" };
+            let detail = push_to_talk.then(|| tr_ui(live));
+            let row = switch_row(ui, id.with(s.name), Some(s.icon), tr_ui(s.name), detail, s.on);
             if row {
                 flip(state, s.name, s.on, now_secs);
             }
         }
         line(ui, 6.0);
-        quality_rows(ui, ctx, state, id, now_secs);
-        line(ui, 6.0);
-        menu_note(ui, tr_ui("Capture source"));
         let desktop = state
             .snapshot
             .manual_source
             .as_deref()
             .is_some_and(|m| m.eq_ignore_ascii_case("Desktop"));
-        let row = |label: &str, detail: &str| Opt {
-            label: tr_ui(label).to_owned(),
-            detail: Some(tr_ui(detail).to_owned()),
-            enabled: true,
-        };
-        let auto = row("Auto (Active Game)", "Follows the game you play");
-        if menu_option(ui, id.with("auto"), &auto, !desktop) && desktop {
-            state.dispatch_ipc(IpcRequest::SetCaptureSource(None), now_secs);
-            set_popup(ctx, id, false);
-        }
-        ui.add_space(3.0);
-        let screen = row("Desktop (DXGI / WGC)", "Capture primary monitor");
-        if menu_option(ui, id.with("desktop"), &screen, desktop) && !desktop {
-            state.dispatch_ipc(IpcRequest::SetCaptureSource(Some("Desktop".into())), now_secs);
-        }
+        let source_val = tr_ui(if desktop { "Desktop" } else { "Game" });
+        let src_id = id.with("capture_source");
+        let (src_rect, _) = panels::submenu_row(ui, id, src_id, Icon::Games, "Video Capture Source", source_val, false);
+        panels::show_capture_source_flyout(ctx, state, id, src_id, src_rect, now_secs);
         if desktop {
             state.ensure_recorder_monitors(ctx, now_secs);
             if state.recorder_monitors.len() > 1 {
-                ui.add_space(8.0);
+                ui.add_space(4.0);
                 panels::monitor_picker(ui, state, id, now_secs);
             }
         }
+        let quality = quality_label(&state.snapshot.config);
+        let qual_id = id.with("quality");
+        let (qual_rect, _) = panels::submenu_row(ui, id, qual_id, Icon::Capture, "Quality", &quality, false);
+        panels::show_quality_flyout(ctx, state, id, qual_id, qual_rect, now_secs);
+        let cfg = &state.snapshot.config;
+        let mic_val = tr_ui(&cfg.mic_device).to_owned();
+        let mic_id = id.with("mic");
+        let (mic_rect, _) = panels::submenu_row(ui, id, mic_id, Icon::Mic, "Microphone Source", &mic_val, false);
+        panels::show_mic_source_flyout(ctx, state, id, mic_id, mic_rect, now_secs);
+        let audio_val = tr_ui(&state.snapshot.config.game_audio_device).to_owned();
+        let audio_id = id.with("audio");
+        let (audio_rect, _) = panels::submenu_row(ui, id, audio_id, Icon::SoundOn, "Audio Source", &audio_val, false);
+        panels::show_audio_source_flyout(ctx, state, id, audio_id, audio_rect, now_secs);
+        let length_val = state.snapshot.config.clip_length.short_label().trim_start_matches("Clip ").to_owned();
+        let length_id = id.with("length");
+        let (len_rect, _) = panels::submenu_row(ui, id, length_id, Icon::Scissors, "Clip length", &length_val, false);
+        panels::show_clip_length_flyout(ctx, state, id, length_id, len_rect, now_secs);
         line(ui, 6.0);
-        let on = state.snapshot.config.auto_switch_to_game;
-        let hint = tr_ui("Switch from Desktop on launch");
-        if switch_row(ui, id.with("switch"), None, tr_ui("Auto-Switch to Game"), Some(hint), on) {
-            state.snapshot.config.auto_switch_to_game = !on;
-            state.push_config_update(now_secs);
+        let (row, hit) = menu_row(ui, id.with("recorder_settings"), tr_ui("Recorder Settings"), true, 38.0, false);
+        let cy = row.center().y;
+        icon_at(ui, Pos2::new(row.left() + 21.0, cy), 17.0, Icon::Settings, ink_muted());
+        text_left(ui, row.left() + 42.0, cy, tr_ui("Recorder Settings"), body_font(), ink());
+        icon_at(ui, Pos2::new(row.right() - 16.0, cy), 13.0, Icon::ChevronRight, ink_muted());
+        if hit.clicked() {
+            set_popup(ctx, id, false);
+            panels::open_settings(ctx, state, SettingsCategory::Capture);
         }
     });
-    if shown.is_none() {
-        set_popup(ctx, id.with("quality_open"), false);
-    }
     if shown.is_none() && !state.recorder_monitor_thumbs.is_empty() {
         state.recorder_monitor_thumbs = Vec::new();
         state.recorder_monitors = Vec::new();
@@ -522,60 +539,6 @@ fn switch_row(ui: &mut Ui, id: Id, icon: Option<Icon>, label: &str, hint: Option
     }
     let switch = Rect::from_center_size(Pos2::new(rect.right() - 30.0, cy), Vec2::new(44.0, 26.0));
     toggle_at(ui, switch, id, label, on, true)
-}
-
-fn quality_rows(ui: &mut Ui, ctx: &egui::Context, state: &mut RewindUiState, id: Id, now_secs: f64) {
-    let open_id = id.with("quality_open");
-    let mut open = popup_open(ctx, open_id);
-    let quality = state.snapshot.config.top_bar_quality_label();
-    let label = tr_ui("Quality");
-    let (rect, hit) = menu_row(ui, id.with("quality"), &format!("{label}: {quality}"), true, 38.0, false);
-    let cy = rect.center().y;
-    icon_at(ui, Pos2::new(rect.left() + 21.0, cy), 17.0, Icon::Capture, ink_muted());
-    text_left(ui, rect.left() + 42.0, cy, label, body_font(), ink());
-    text_right(ui, rect.right() - 32.0, cy, &quality, label_font(), ink_muted());
-    chevron(ui, Pos2::new(rect.right() - 16.0, cy), open_id);
-    if hit.clicked() {
-        open = !open;
-        set_popup(ctx, open_id, open);
-    }
-    if !open {
-        return;
-    }
-    let mut changed = false;
-    menu_note(ui, tr_ui("Resolution"));
-    for (res, opt) in settings::resolution_choices() {
-        let selected = state.snapshot.config.resolution == res;
-        if menu_option(ui, id.with(res.label()), &opt, selected) && !selected {
-            settings::set_resolution(state, res);
-            changed = true;
-        }
-    }
-    menu_note(ui, tr_ui("Frame rate"));
-    let (row, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 32.0), Sense::hover());
-    let w = (row.width() - 24.0 - 12.0) / 3.0;
-    for (i, (fps, enabled)) in settings::frame_rate_choices(state).into_iter().enumerate() {
-        let rect = Rect::from_min_size(
-            Pos2::new(row.left() + 12.0 + i as f32 * (w + 6.0), row.top()),
-            Vec2::new(w, 30.0),
-        );
-        let label = fps.compact_label();
-        let look = if state.snapshot.config.fps == fps { Look::Primary } else { Look::OnCard };
-        if button_at(ui, rect, id.with(label), look, NO_ICON, label, enabled).clicked() {
-            settings::set_frame_rate(state, fps);
-            changed = true;
-        }
-    }
-    ui.add_space(8.0);
-    let (row, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 34.0), Sense::hover());
-    let more = tr_ui("More Capture Settings");
-    if button_at(ui, row, id.with("more"), Look::OnCard, NO_ICON, more, true).clicked() {
-        set_popup(ctx, id, false);
-        panels::open_settings(ctx, state, SettingsCategory::Capture);
-    }
-    if changed {
-        state.push_config_update(now_secs);
-    }
 }
 
 fn events_button(ui: &Ui, ctx: &egui::Context, state: &mut RewindUiState, rect: Rect) {
@@ -624,7 +587,7 @@ fn events_button(ui: &Ui, ctx: &egui::Context, state: &mut RewindUiState, rect: 
             icon_at(ui, mark.center(), 15.0, Icon::Scissors, ink_muted());
             let x = mark.right() + 11.0;
             let room = row.right() - 12.0 - x;
-            text_fit(ui, x, cy - 8.5, tr_ui(&event.message), label_font(), ink(), room);
+            text_fit(ui, x, cy - 8.5, &tr_message(&event.message), label_font(), ink(), room);
             let age = RewindUiState::format_relative_unix(event.unix_secs);
             text_fit(ui, x, cy + 9.0, &translated_age(&age), caption_font(), ink_muted(), room);
         }
@@ -748,7 +711,7 @@ pub fn render_rail(ctx: &egui::Context, state: &mut RewindUiState, blocked: bool
             .enumerate()
             .map(|(i, (tab, icon, name))| (tab, icon, name, item(bar.top() + 32.0 + 46.0 * i as f32)))
             .collect();
-            places.push((NavTab::Settings, Icon::Settings, "Settings", item(bar.bottom() - 32.0)));
+            places.push((NavTab::Settings, Icon::Settings, "Settings", item(bar.bottom() - crate::ui::pad::reserved_bottom(state) - 32.0)));
             for (tab, icon, name, rect) in places {
                 let id = Id::new(("v2_rail", name));
                 let hit = click(ui, rect, id, tr_ui(name), true);

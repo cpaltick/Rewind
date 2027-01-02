@@ -1,15 +1,84 @@
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
+use crate::config::{is_inside_exports, reserved_exports_dir};
 use crate::player::extract_mp4_thumbnail_jpg;
 use crate::remuxer::probe_mp4_metadata;
 use crate::win_ffi::unix_now_secs;
 
-const CLIP_COLUMNS: &str = "id, file_path, thumb_path, title, game, duration_secs, width, height, fps, codec, size_bytes, created_at_unix, favorite, collection, auto_clip, event_label";
+const CLIP_COLUMNS: &str = "id, file_path, thumb_path, title, game, duration_secs, width, height, fps, codec, size_bytes, created_at_unix, favorite, collection, auto_clip, event_label, markers_json, cloud_provider, cloud_remote_id, cloud_url, cloud_uploaded_unix, cloud_local_deleted";
+
+pub const MAX_CLIP_MARKERS: usize = 200;
+const MAX_MARKER_LABEL_CHARS: usize = 80;
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ClipMarkerKind {
+    #[default]
+    Manual,
+    Kill,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ClipMarker {
+    pub time_secs: f32,
+    pub label: String,
+    #[serde(default)]
+    pub kind: ClipMarkerKind,
+}
+
+pub fn clean_markers(markers: Vec<ClipMarker>, duration_secs: f32) -> Result<Vec<ClipMarker>, String> {
+    if markers.len() > MAX_CLIP_MARKERS {
+        return Err(format!("A clip can have {MAX_CLIP_MARKERS} markers at most"));
+    }
+    if markers.iter().any(|m| !m.time_secs.is_finite()) {
+        return Err("A marker has no valid time".to_owned());
+    }
+    let end = if duration_secs > 0.0 { duration_secs } else { f32::MAX };
+    let mut markers: Vec<ClipMarker> = markers
+        .into_iter()
+        .map(|m| ClipMarker {
+            time_secs: m.time_secs.clamp(0.0, end),
+            label: m
+                .label
+                .trim()
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(MAX_MARKER_LABEL_CHARS)
+                .collect(),
+            kind: m.kind,
+        })
+        .collect();
+    markers.sort_by(|a, b| a.time_secs.total_cmp(&b.time_secs));
+    Ok(markers)
+}
+
+pub fn markers_after_edit(markers: &[ClipMarker], kept: &[(f32, f32)], speed: f32) -> Vec<ClipMarker> {
+    let speed = crate::stretch::clip_speed(speed);
+    markers
+        .iter()
+        .filter(|m| m.kind == ClipMarkerKind::Manual)
+        .filter_map(|m| {
+            let mut before = 0.0;
+            for &(from, to) in kept {
+                if (from..=to).contains(&m.time_secs) {
+                    return Some(ClipMarker {
+                        time_secs: (before + m.time_secs - from) / speed,
+                        ..m.clone()
+                    });
+                }
+                before += to - from;
+            }
+            None
+        })
+        .collect()
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct ClipRecord {
     pub id: i64,
     pub file_path: String,
@@ -29,6 +98,18 @@ pub struct ClipRecord {
     pub auto_clip: bool,
     #[serde(default)]
     pub event_label: Option<String>,
+    #[serde(default)]
+    pub markers: Vec<ClipMarker>,
+    #[serde(default)]
+    pub cloud_provider: Option<String>,
+    #[serde(default)]
+    pub cloud_remote_id: Option<String>,
+    #[serde(default)]
+    pub cloud_url: Option<String>,
+    #[serde(default)]
+    pub cloud_uploaded_unix: Option<i64>,
+    #[serde(default)]
+    pub cloud_local_deleted: bool,
 }
 
 impl ClipRecord {
@@ -62,6 +143,29 @@ impl ClipRecord {
         } else {
             format!("{}d ago", delta / 86_400)
         }
+    }
+}
+
+static RESERVED: Mutex<BTreeSet<(String, i64)>> = Mutex::new(BTreeSet::new());
+
+pub struct Reservation((String, i64));
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        RESERVED.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.0);
+    }
+}
+
+#[derive(Default)]
+struct FoundClips {
+    present: Vec<ClipRecord>,
+    missing: Vec<ClipRecord>,
+    deleted: Vec<ClipRecord>,
+}
+
+impl FoundClips {
+    fn all_missing(&self) -> bool {
+        self.present.is_empty() && self.missing.len() >= 5
     }
 }
 
@@ -104,12 +208,21 @@ impl ClipLibrary {
         for stmt in [
             "ALTER TABLE clips ADD COLUMN auto_clip INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE clips ADD COLUMN event_label TEXT",
+            "ALTER TABLE clips ADD COLUMN markers_json TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE clips ADD COLUMN cloud_provider TEXT",
+            "ALTER TABLE clips ADD COLUMN cloud_remote_id TEXT",
+            "ALTER TABLE clips ADD COLUMN cloud_url TEXT",
+            "ALTER TABLE clips ADD COLUMN cloud_uploaded_unix INTEGER",
+            "ALTER TABLE clips ADD COLUMN cloud_local_deleted INTEGER NOT NULL DEFAULT 0",
         ] {
             if let Err(e) = conn.execute(stmt, []) {
                 if !e.to_string().to_ascii_lowercase().contains("duplicate column") {
                     return Err(format!("migrate schema: {e}"));
                 }
             }
+        }
+        if let Err(e) = clear_sheared_thumbs(&conn) {
+            crate::log::warn("library", &format!("old thumbnails kept for now: {e}"));
         }
         Ok(Self { conn })
     }
@@ -263,7 +376,12 @@ impl ClipLibrary {
                     created_at_unix = excluded.created_at_unix,
                     deleted_at_unix = NULL,
                     auto_clip = excluded.auto_clip,
-                    event_label = excluded.event_label",
+                    event_label = excluded.event_label,
+                    cloud_provider = NULL,
+                    cloud_remote_id = NULL,
+                    cloud_url = NULL,
+                    cloud_uploaded_unix = NULL,
+                    cloud_local_deleted = 0",
                 params![
                     fp_str,
                     tp_str,
@@ -296,6 +414,34 @@ impl ClipLibrary {
             .map_err(|e| format!("update clip thumb: {e}"))
     }
 
+    pub fn set_clip_markers(&self, clip_id: i64, markers: Vec<ClipMarker>) -> Result<(), String> {
+        let rec = self.get_by_id(clip_id)?.ok_or_else(|| "Clip not found".to_owned())?;
+        let markers = clean_markers(markers, rec.duration_secs)?;
+        let json = if markers.is_empty() {
+            String::new()
+        } else {
+            serde_json::to_string(&markers).map_err(|e| e.to_string())?
+        };
+        self.conn
+            .execute(
+                "UPDATE clips SET markers_json = ?1 WHERE id = ?2",
+                params![json, clip_id],
+            )
+            .map(|_| ())
+            .map_err(|e| format!("update clip markers: {e}"))
+    }
+
+    pub fn folders_with_clips(&self) -> Vec<PathBuf> {
+        let folders: std::collections::BTreeSet<PathBuf> = self
+            .list_all_including_deleted()
+            .unwrap_or_default()
+            .iter()
+            .flat_map(|rec| Path::new(&rec.file_path).ancestors().skip(1).take(2))
+            .map(Path::to_path_buf)
+            .collect();
+        folders.into_iter().collect()
+    }
+
     pub fn prune_missing_clips(&self, clips_root: &Path) -> Result<usize, String> {
         if !clips_root.is_dir() {
             return Ok(0);
@@ -318,12 +464,38 @@ impl ClipLibrary {
         Ok(deleted)
     }
 
-    fn prune_missing_from(
-        &self,
-        clips_root: &Path,
-        existing: Vec<ClipRecord>,
-        prev_missing: Option<&mut std::collections::HashSet<i64>>,
-    ) -> Result<(usize, Vec<ClipRecord>), String> {
+    pub fn all_clips_missing_count(&self, clips_root: &Path) -> usize {
+        if !clips_root.is_dir() {
+            return 0;
+        }
+        let found = self.list_all_including_deleted().map(|all| self.look_for_files(clips_root, all));
+        found.ok().filter(FoundClips::all_missing).map_or(0, |f| f.missing.len())
+    }
+
+    pub fn prune_all_missing_clips(&self, clips_root: &Path) -> Result<usize, String> {
+        if !clips_root.is_dir() {
+            return Err(format!("Clips folder unavailable: {}", clips_root.display()));
+        }
+        let found = self.look_for_files(clips_root, self.list_all_including_deleted()?);
+        Ok(found.missing.iter().filter(|rec| self.remove_missing(rec)).count())
+    }
+
+    fn remove_missing(&self, rec: &ClipRecord) -> bool {
+        let Some(_held) = self.reserve(rec.id) else {
+            return false;
+        };
+        let removed = self.conn.execute(
+            "DELETE FROM clips WHERE id = ?1 AND file_path = ?2 AND cloud_local_deleted = 0 AND deleted_at_unix IS NULL",
+            params![rec.id, rec.file_path],
+        );
+        let removed = removed.is_ok_and(|rows| rows > 0);
+        if removed && !rec.thumb_path.is_empty() {
+            let _ = fs::remove_file(&rec.thumb_path);
+        }
+        removed
+    }
+
+    fn look_for_files(&self, clips_root: &Path, existing: Vec<ClipRecord>) -> FoundClips {
         let strip_verbatim = |s: &str| -> String {
             let norm = s.replace('/', "\\").trim_end_matches('\\').to_ascii_lowercase();
             if let Some(rest) = norm.strip_prefix(r"\\?\unc\") {
@@ -347,60 +519,63 @@ impl ClipLibrary {
                 Ok(rows.filter_map(Result::ok).collect())
             })
             .unwrap_or_default();
-        let mut under_root_total = 0_usize;
-        let mut immediate_delete: Vec<(i64, String)> = Vec::new();
-        let mut missing_rows: Vec<(i64, String)> = Vec::new();
-        let mut present_rows: Vec<ClipRecord> = Vec::new();
+        let mut found = FoundClips::default();
         for rec in existing {
             if !is_under_root(&rec.file_path) {
                 continue;
             }
             if !Path::new(&rec.file_path).exists() {
                 if soft_deleted_ids.contains(&rec.id) {
-                    immediate_delete.push((rec.id, rec.thumb_path));
-                } else {
-                    under_root_total += 1;
-                    missing_rows.push((rec.id, rec.thumb_path));
+                    found.deleted.push(rec);
+                } else if !rec.cloud_local_deleted {
+                    found.missing.push(rec);
                 }
             } else {
-                under_root_total += 1;
-                present_rows.push(rec);
+                found.present.push(rec);
             }
         }
-        if under_root_total >= 5 && missing_rows.len() == under_root_total {
+        found
+    }
+
+    fn prune_missing_from(
+        &self,
+        clips_root: &Path,
+        existing: Vec<ClipRecord>,
+        prev_missing: Option<&mut std::collections::HashSet<i64>>,
+    ) -> Result<(usize, Vec<ClipRecord>), String> {
+        let found = self.look_for_files(clips_root, existing);
+        if found.all_missing() {
             return Err(format!(
                 "Sync aborted: {} of {} clips missing under {} (drive unmounted or moved?)",
-                missing_rows.len(),
-                under_root_total,
+                found.missing.len(),
+                found.missing.len(),
                 clips_root.display()
             ));
         }
-        let mut to_delete: Vec<(i64, String)> = if let Some(prev) = prev_missing {
+        let confirmed: Vec<ClipRecord> = if let Some(prev) = prev_missing {
             let current_ids: std::collections::HashSet<i64> =
-                missing_rows.iter().map(|(id, _)| *id).collect();
-            let confirmed: Vec<(i64, String)> = missing_rows
-                .into_iter()
-                .filter(|(id, _)| prev.contains(id))
-                .collect();
+                found.missing.iter().map(|rec| rec.id).collect();
+            let confirmed: Vec<ClipRecord> =
+                found.missing.into_iter().filter(|rec| prev.contains(&rec.id)).collect();
             *prev = current_ids;
-            for (id, _) in &confirmed {
-                prev.remove(id);
+            for rec in &confirmed {
+                prev.remove(&rec.id);
             }
             confirmed
         } else {
-            missing_rows
+            found.missing
         };
-        to_delete.extend(immediate_delete);
-        let deleted = to_delete.len();
-        for (id, thumb_path) in to_delete {
-            if !thumb_path.is_empty() {
-                let _ = fs::remove_file(&thumb_path);
+        let missing = confirmed.iter().filter(|rec| self.remove_missing(rec)).count();
+        let deleted = missing + found.deleted.len();
+        for rec in found.deleted {
+            if !rec.thumb_path.is_empty() {
+                let _ = fs::remove_file(&rec.thumb_path);
             }
             let _ = self
                 .conn
-                .execute("DELETE FROM clips WHERE id = ?1", params![id]);
+                .execute("DELETE FROM clips WHERE id = ?1", params![rec.id]);
         }
-        Ok((deleted, present_rows))
+        Ok((deleted, found.present))
     }
 
     pub fn sync_folder(&self, clips_root: &Path) -> Result<(), String> {
@@ -421,6 +596,12 @@ impl ClipLibrary {
                 Vec::new()
             }
         };
+        for rec in present_rows.iter().filter(|rec| rec.cloud_local_deleted) {
+            let _ = self.conn.execute(
+                "UPDATE clips SET cloud_local_deleted = 0, cloud_uploaded_unix = ?1 WHERE id = ?2",
+                params![unix_now_secs(), rec.id],
+            );
+        }
         for rec in &present_rows {
             if rec.duration_secs <= 0.0
                 || rec.width == 0
@@ -615,6 +796,12 @@ impl ClipLibrary {
         }
         let rec = self.get_by_id(id)?.ok_or_else(|| "Clip not found".to_owned())?;
         let old_path = Path::new(&rec.file_path);
+        if rec.cloud_local_deleted && !old_path.exists() {
+            self.conn
+                .execute("UPDATE clips SET title = ?1 WHERE id = ?2", params![clean_title, id])
+                .map_err(|e| e.to_string())?;
+            return Ok(ClipRecord { title: clean_title.to_owned(), ..rec });
+        }
         if !old_path.exists() {
             return Err("Clip file is missing on disk".to_owned());
         }
@@ -629,11 +816,17 @@ impl ClipLibrary {
             let same_ci = old_path
                 .to_string_lossy()
                 .eq_ignore_ascii_case(&new_path.to_string_lossy());
-            if !same_ci && new_path.exists() {
-                new_path = old_path
-                    .parent()
-                    .unwrap_or_else(|| Path::new("."))
-                    .join(format!("{safe_stem}_{id}.{ext}"));
+            let taken = |path: &Path| {
+                path.exists() || self.get_by_path(&path.to_string_lossy()).is_ok_and(|c| c.is_some())
+            };
+            if !same_ci && taken(&new_path) {
+                let folder = old_path.parent().unwrap_or_else(|| Path::new("."));
+                new_path = folder.join(format!("{safe_stem}_{id}.{ext}"));
+                let mut n = 2_u32;
+                while new_path != old_path && taken(&new_path) {
+                    new_path = folder.join(format!("{safe_stem}_{id}_{n}.{ext}"));
+                    n += 1;
+                }
             }
             fs::rename(old_path, &new_path).map_err(|e| format!("rename file: {e}"))?;
         }
@@ -678,6 +871,82 @@ impl ClipLibrary {
                 params![col_val, id],
             )
             .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn set_cloud_copy(
+        &self,
+        id: i64,
+        provider: &str,
+        remote_id: &str,
+        url: &str,
+        uploaded_unix: i64,
+    ) -> Result<(), String> {
+        self.conn
+            .execute(
+                "UPDATE clips SET cloud_provider = ?1, cloud_remote_id = ?2, cloud_url = ?3,
+                 cloud_uploaded_unix = ?4 WHERE id = ?5",
+                params![provider, remote_id, url, uploaded_unix, id],
+            )
+            .map_err(|e| e.to_string())
+            .and_then(|rows| if rows == 1 { Ok(()) } else { Err("Clip not found".to_owned()) })
+    }
+
+    pub fn forget_cloud_copy(&self, id: i64, keep_uploaded_time: bool) -> Result<(), String> {
+        self.conn
+            .execute(
+                "UPDATE clips SET cloud_provider = NULL, cloud_remote_id = NULL, cloud_url = NULL,
+                 cloud_uploaded_unix = CASE WHEN ?1 THEN cloud_uploaded_unix END WHERE id = ?2",
+                params![keep_uploaded_time, id],
+            )
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn reserve(&self, id: i64) -> Option<Reservation> {
+        let key = (self.conn.path().unwrap_or_default().to_lowercase(), id);
+        let mut reserved = RESERVED.lock().unwrap_or_else(|e| e.into_inner());
+        reserved.insert(key.clone()).then(|| Reservation(key))
+    }
+
+    fn reserve_for_removal(&self, id: i64, file_path: &str, deleted: bool) -> Option<Reservation> {
+        let held = self.reserve(id)?;
+        let state = if deleted {
+            "deleted_at_unix IS NOT NULL"
+        } else {
+            "deleted_at_unix IS NULL AND favorite = 0 AND cloud_local_deleted = 0"
+        };
+        let sql = format!("SELECT COUNT(*) FROM clips WHERE id = ?1 AND file_path = ?2 AND {state}");
+        let rows: i64 = self.conn.query_row(&sql, params![id, file_path], |r| r.get(0)).ok()?;
+        (rows == 1).then_some(held)
+    }
+
+    pub fn begin_local_delete(&self, clip: &ClipRecord) -> Result<bool, String> {
+        self.conn
+            .execute(
+                "UPDATE clips SET cloud_local_deleted = 1 WHERE id = ?1 AND file_path = ?2
+                 AND cloud_remote_id = ?3 AND cloud_uploaded_unix = ?4
+                 AND favorite = 0 AND deleted_at_unix IS NULL",
+                params![clip.id, clip.file_path, clip.cloud_remote_id, clip.cloud_uploaded_unix],
+            )
+            .map(|rows| rows == 1)
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn set_cloud_local_deleted(&self, id: i64, deleted: bool) -> Result<(), String> {
+        self.conn
+            .execute("UPDATE clips SET cloud_local_deleted = ?1 WHERE id = ?2", params![deleted, id])
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn remove_cloud_only(&self, clip: &ClipRecord) -> Result<(), String> {
+        self.conn
+            .execute("DELETE FROM clips WHERE id = ?1 AND cloud_local_deleted = 1", params![clip.id])
+            .map_err(|e| e.to_string())?;
+        if !clip.thumb_path.is_empty() {
+            let _ = fs::remove_file(&clip.thumb_path);
+        }
         Ok(())
     }
 
@@ -756,6 +1025,9 @@ impl ClipLibrary {
 
         let mut purged = 0_usize;
         for (id, fp, tp) in targets {
+            let Some(_held) = self.reserve_for_removal(id, &fp, true) else {
+                continue;
+            };
             if !remove_clip_and_thumb(&fp, &tp) {
                 warn_purge_once(&fp);
                 continue;
@@ -773,6 +1045,23 @@ impl ClipLibrary {
         auto_delete_oldest: bool,
         exclude_id: Option<i64>,
     ) -> Result<usize, String> {
+        self.enforce_quota_except(
+            clips_root,
+            max_storage_bytes,
+            auto_delete_oldest,
+            exclude_id,
+            reserved_exports_dir().as_deref(),
+        )
+    }
+
+    fn enforce_quota_except(
+        &self,
+        clips_root: &Path,
+        max_storage_bytes: u64,
+        auto_delete_oldest: bool,
+        exclude_id: Option<i64>,
+        exports: Option<&Path>,
+    ) -> Result<usize, String> {
         if !auto_delete_oldest || max_storage_bytes == 0 {
             return Ok(0);
         }
@@ -785,7 +1074,7 @@ impl ClipLibrary {
             .conn
             .prepare(
                 "SELECT id, file_path, thumb_path, size_bytes FROM clips
-                 WHERE favorite = 0 AND deleted_at_unix IS NULL
+                 WHERE favorite = 0 AND deleted_at_unix IS NULL AND cloud_local_deleted = 0
                  ORDER BY created_at_unix ASC, id ASC",
             )
             .map_err(|e| e.to_string())?;
@@ -817,6 +1106,12 @@ impl ClipLibrary {
             if fp_norm != root_norm && !fp_norm.starts_with(&format!("{root_norm}\\")) {
                 continue;
             }
+            if is_inside_exports(Path::new(&fp), exports) {
+                continue;
+            }
+            let Some(_held) = self.reserve_for_removal(id, &fp, false) else {
+                continue;
+            };
             let disk_bytes = fs::metadata(&fp).map(|m| m.len()).ok();
             if !remove_clip_and_thumb(&fp, &tp) {
                 continue;
@@ -901,6 +1196,12 @@ fn row_to_clip(r: &rusqlite::Row<'_>) -> rusqlite::Result<ClipRecord> {
         collection: r.get(13)?,
         auto_clip: r.get::<_, i64>(14)? != 0,
         event_label: r.get(15)?,
+        markers: serde_json::from_str(&r.get::<_, String>(16)?).unwrap_or_default(),
+        cloud_provider: r.get(17)?,
+        cloud_remote_id: r.get(18)?,
+        cloud_url: r.get(19)?,
+        cloud_uploaded_unix: r.get(20)?,
+        cloud_local_deleted: r.get::<_, i64>(21)? != 0,
     })
 }
 
@@ -956,7 +1257,7 @@ fn query_total_disk_space(path: &Path) -> Option<u64> {
     if ok && total > 0 { Some(total) } else { None }
 }
 
-fn total_disk_usage_bytes_uncached(root: &Path) -> u64 {
+fn total_disk_usage_bytes_uncached(root: &Path, skip: Option<&Path>) -> u64 {
     let mut sum = 0_u64;
     if let Ok(entries) = fs::read_dir(root) {
         for entry in entries.flatten() {
@@ -966,8 +1267,8 @@ fn total_disk_usage_bytes_uncached(root: &Path) -> u64 {
             }
             if p.is_dir() {
                 let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
-                if name != ".thumbnails" {
-                    sum += total_disk_usage_bytes_uncached(&p);
+                if name != ".thumbnails" && !is_inside_exports(&p, skip) {
+                    sum += total_disk_usage_bytes_uncached(&p, skip);
                 }
             } else if let Ok(meta) = entry.metadata() {
                 sum += meta.len();
@@ -1001,7 +1302,7 @@ pub fn total_disk_usage_bytes(root: &Path) -> u64 {
             }
         }
     }
-    let sum = total_disk_usage_bytes_uncached(root);
+    let sum = total_disk_usage_bytes_uncached(root, reserved_exports_dir().as_deref());
     let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
     *guard = Some((root.to_path_buf(), Instant::now(), sum));
     sum
@@ -1016,8 +1317,12 @@ fn is_reparse_point(p: &Path) -> bool {
 }
 
 fn scan_media_files(root: &Path) -> Vec<PathBuf> {
+    scan_media_files_except(root, reserved_exports_dir().as_deref())
+}
+
+fn scan_media_files_except(root: &Path, skip: Option<&Path>) -> Vec<PathBuf> {
     let mut out = Vec::new();
-    if is_reparse_point(root) {
+    if is_reparse_point(root) || is_inside_exports(root, skip) {
         return out;
     }
     if let Ok(entries) = fs::read_dir(root) {
@@ -1028,8 +1333,8 @@ fn scan_media_files(root: &Path) -> Vec<PathBuf> {
             }
             if p.is_dir() {
                 let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
-                if !name.starts_with('.') {
-                    out.extend(scan_media_files(&p));
+                if !name.starts_with('.') && !is_inside_exports(&p, skip) {
+                    out.extend(scan_media_files_except(&p, skip));
                 }
             } else if let Some(ext) = p.extension().and_then(|s| s.to_str()) {
                 let lower = ext.to_ascii_lowercase();
@@ -1052,6 +1357,29 @@ fn infer_game_from_path(file: &Path, root: &Path) -> String {
         }
     }
     "Desktop".to_owned()
+}
+
+fn clear_sheared_thumbs(conn: &Connection) -> rusqlite::Result<()> {
+    let version = || conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0));
+    if version()? >= 1 {
+        return Ok(());
+    }
+    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+    if version()? >= 1 {
+        return Ok(());
+    }
+    let stale: Vec<String> = tx
+        .prepare("SELECT thumb_path FROM clips WHERE (width % 16 != 0 OR width = 0) AND thumb_path != ''")?
+        .query_map([], |r| r.get(0))?
+        .flatten()
+        .collect();
+    tx.execute("UPDATE clips SET thumb_path = '' WHERE width % 16 != 0 OR width = 0", [])?;
+    tx.pragma_update(None, "user_version", 1)?;
+    tx.commit()?;
+    for thumb in stale {
+        let _ = fs::remove_file(thumb);
+    }
+    Ok(())
 }
 
 pub fn thumb_path_for(clips_root: &Path, video_path: &Path) -> PathBuf {
@@ -1501,6 +1829,217 @@ mod tests {
     use crate::ring_buffer::{EncodedPacket, PacketTrack};
 
     #[test]
+    fn exports_inside_the_clips_folder_are_not_clips_and_do_not_use_its_storage() {
+        let root = std::env::temp_dir().join(format!("rewind_export_overlap_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let exports = root.join("Rewind Exports");
+        fs::create_dir_all(&exports).unwrap();
+        fs::write(root.join("clip.mp4"), b"clip").unwrap();
+        fs::write(exports.join("ace.mp4"), b"exported").unwrap();
+        let typed = root.join("rewind exports");
+        assert_eq!(scan_media_files_except(&root, Some(&typed)), [root.join("clip.mp4")]);
+        assert_eq!(total_disk_usage_bytes_uncached(&root, Some(&typed)), 4);
+        assert!(scan_media_files_except(&exports, Some(&typed)).is_empty());
+        assert_eq!(scan_media_files_except(&root, None).len(), 2);
+        assert_eq!(total_disk_usage_bytes_uncached(&root, None), 12);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn an_old_library_gains_cloud_columns_and_keeps_every_clip() {
+        let root = std::env::temp_dir().join(format!("rewind_cloud_migrate_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let db = root.join("clips.db");
+        let old = Connection::open(&db).unwrap();
+        old.execute_batch(
+            "CREATE TABLE clips (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, file_path TEXT NOT NULL UNIQUE,
+                thumb_path TEXT NOT NULL DEFAULT '', title TEXT NOT NULL, game TEXT NOT NULL,
+                duration_secs REAL NOT NULL, width INTEGER NOT NULL, height INTEGER NOT NULL,
+                fps INTEGER NOT NULL, codec TEXT NOT NULL, size_bytes INTEGER NOT NULL,
+                created_at_unix INTEGER NOT NULL, favorite INTEGER NOT NULL DEFAULT 0, collection TEXT,
+                deleted_at_unix INTEGER, auto_clip INTEGER NOT NULL DEFAULT 0, event_label TEXT,
+                markers_json TEXT NOT NULL DEFAULT '');
+            INSERT INTO clips (file_path, title, game, duration_secs, width, height, fps, codec, size_bytes,
+                created_at_unix, favorite, collection, markers_json)
+            VALUES ('C:/a.mp4', 'Ace', 'Game', 9.5, 640, 360, 30, 'H264', 77, 8, 1, 'Best',
+                '[{\"time_secs\":1.5,\"label\":\"here\"}]');",
+        )
+        .unwrap();
+        drop(old);
+        for _ in 0..2 {
+            let clips = ClipLibrary::open(&db).unwrap().list_active_clips().unwrap();
+            assert_eq!(clips.len(), 1);
+            let clip = &clips[0];
+            assert_eq!((clip.title.as_str(), clip.size_bytes, clip.favorite), ("Ace", 77, true));
+            assert_eq!((clip.collection.as_deref(), clip.markers[0].label.as_str()), (Some("Best"), "here"));
+            assert!(clip.cloud_url.is_none() && clip.cloud_uploaded_unix.is_none() && !clip.cloud_local_deleted);
+        }
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_clip_that_is_only_in_the_cloud_stays_in_the_library() {
+        let root = std::env::temp_dir().join(format!("rewind_cloud_only_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let lib = ClipLibrary::open(&root.join("clips.db")).unwrap();
+        let add = |name: &str| {
+            let path = root.join(format!("{name}.mp4"));
+            fs::write(&path, b"clip").unwrap();
+            lib.register_clip(&path, &root, name, "Game", 2.0, 640, 360, 30, "H264", 8).unwrap()
+        };
+        let clips = ["one", "two", "three", "four", "five", "six"].map(add);
+        let thumb = root.join(".thumbnails").join("one.jpg");
+        fs::write(&thumb, b"picture").unwrap();
+        lib.set_clip_thumb_path(clips[0].id, &thumb.to_string_lossy()).unwrap();
+        for clip in &clips {
+            assert!(!lib.begin_local_delete(clip).unwrap(), "a clip without a cloud copy");
+            lib.set_cloud_copy(clip.id, "gdrive", "remote", "https://x/y", 50).unwrap();
+            let clip = lib.get_by_id(clip.id).unwrap().unwrap();
+            assert!(lib.begin_local_delete(&clip).unwrap());
+            fs::remove_file(&clip.file_path).unwrap();
+        }
+        let mut missing = std::collections::HashSet::new();
+        for _ in 0..3 {
+            assert_eq!(lib.prune_missing_clips_confirmed(&root, &mut missing), Ok(0));
+            lib.sync_folder(&root).unwrap();
+        }
+        assert_eq!(lib.enforce_quota_except(&root, 1, true, None, None), Ok(0));
+        assert_eq!(lib.list_active_clips().unwrap().len(), 6);
+        assert!(thumb.exists());
+
+        assert_eq!(lib.rename_clip(clips[0].id, "Best ace").unwrap().title, "Best ace");
+        let new = add("new");
+        let renamed = lib.rename_clip(new.id, "two").unwrap();
+        assert!(Path::new(&renamed.file_path).exists() && renamed.file_path != clips[1].file_path);
+
+        fs::write(&clips[2].file_path, b"clip").unwrap();
+        lib.sync_folder(&root).unwrap();
+        let back = lib.get_by_id(clips[2].id).unwrap().unwrap();
+        assert!(!back.cloud_local_deleted && back.cloud_uploaded_unix > Some(50));
+        let again = add("four");
+        assert!(again.id == clips[3].id && again.cloud_url.is_none() && !again.cloud_local_deleted);
+        lib.soft_delete_clip(clips[4].id, 1).unwrap();
+        assert_eq!(lib.purge_expired_deletes(100, 0), Ok(1));
+        drop(lib);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn an_emptied_clips_folder_is_reported_and_only_cleaned_up_when_asked() {
+        let root = std::env::temp_dir().join(format!("rewind_emptied_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let folder = root.join("clips");
+        fs::create_dir_all(&folder).unwrap();
+        let lib = ClipLibrary::open(&root.join("clips.db")).unwrap();
+        let add = |name: &str| {
+            let path = folder.join(format!("{name}.mp4"));
+            fs::write(&path, b"clip").unwrap();
+            lib.register_clip(&path, &folder, name, "Game", 2.0, 640, 360, 30, "H264", 8).unwrap()
+        };
+        let clips = ["one", "two", "three", "four", "five", "six", "cloud"].map(add);
+        let cloud = clips[6].id;
+        lib.set_cloud_copy(cloud, "gdrive", "remote", "https://x/y", 50).unwrap();
+        assert!(lib.begin_local_delete(&lib.get_by_id(cloud).unwrap().unwrap()).unwrap());
+        lib.toggle_favorite(clips[1].id).unwrap();
+        assert_eq!(lib.all_clips_missing_count(&folder), 0);
+        for clip in &clips[1..] {
+            fs::remove_file(&clip.file_path).unwrap();
+        }
+        assert_eq!(lib.all_clips_missing_count(&folder), 0, "one clip is still there");
+        fs::remove_file(&clips[0].file_path).unwrap();
+        assert_eq!(lib.all_clips_missing_count(&folder), 6);
+        assert!(lib.sync_folder(&folder).is_err() && lib.prune_missing_clips(&folder).is_err());
+        assert_eq!(lib.list_active_clips().unwrap().len(), 7, "nothing goes away without being asked");
+
+        let away = root.join("unplugged");
+        fs::rename(&folder, &away).unwrap();
+        assert_eq!(lib.all_clips_missing_count(&folder), 0, "the drive is not there");
+        assert!(lib.prune_all_missing_clips(&folder).is_err());
+        assert_eq!(lib.list_active_clips().unwrap().len(), 7);
+        fs::rename(&away, &folder).unwrap();
+
+        let held = ClipLibrary::open(&root.join("clips.db")).unwrap().reserve(clips[2].id).unwrap();
+        assert_eq!(lib.prune_all_missing_clips(&folder), Ok(5));
+        let left = || lib.list_active_clips().unwrap().iter().map(|c| c.id).collect::<BTreeSet<_>>();
+        assert_eq!(left(), BTreeSet::from([clips[2].id, cloud]));
+        drop(held);
+        assert_eq!(lib.all_clips_missing_count(&folder), 0);
+        let mut stale = clips[2].clone();
+        stale.file_path.push('x');
+        assert!(!lib.remove_missing(&stale), "the clip was renamed in the meantime");
+        assert!(!lib.remove_missing(&clips[6]), "the clip moved to the cloud in the meantime");
+        assert_eq!(lib.prune_all_missing_clips(&folder), Ok(1));
+        assert_eq!(left(), BTreeSet::from([cloud]));
+        drop(lib);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_clip_whose_cloud_copy_is_being_removed_is_not_deleted_from_the_pc() {
+        let root = std::env::temp_dir().join(format!("rewind_reserved_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("other.mp4"), b"uses space").unwrap();
+        let lib = ClipLibrary::open(&root.join("clips.db")).unwrap();
+        let cleaner = ClipLibrary::open(&root.join("clips.db")).unwrap();
+        let add = |name: &str| {
+            let path = root.join(name);
+            lib.register_clip(&path, &root, name, "Game", 2.0, 640, 360, 30, "H264", 8).unwrap()
+        };
+        let quota = || lib.enforce_quota_except(&root, 1, true, None, None);
+
+        let clip = add("gone 1.mp4");
+        let held = cleaner.reserve(clip.id).unwrap();
+        assert!(lib.reserve(clip.id).is_none());
+        assert_eq!(quota(), Ok(0));
+        drop(held);
+        assert_eq!(quota(), Ok(1));
+
+        let clip = add("gone 2.mp4");
+        lib.soft_delete_clip(clip.id, 1).unwrap();
+        let held = cleaner.reserve(clip.id).unwrap();
+        assert_eq!(lib.purge_expired_deletes(100, 0), Ok(0));
+        drop(held);
+        assert_eq!(lib.purge_expired_deletes(100, 0), Ok(1));
+
+        let clip = add("gone 3.mp4");
+        let free = |deleted: bool| lib.reserve_for_removal(clip.id, &clip.file_path, deleted).is_some();
+        assert!(free(false) && !free(true));
+        assert!(lib.reserve_for_removal(clip.id, "renamed.mp4", false).is_none());
+        lib.toggle_favorite(clip.id).unwrap();
+        assert!(!free(false), "a clip that just became a favorite");
+        lib.soft_delete_clip(clip.id, 1).unwrap();
+        assert!(free(true));
+        assert!(lib.reserve(clip.id).is_some(), "a refused removal keeps the clip reserved");
+        drop((lib, cleaner));
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn the_storage_limit_never_deletes_an_export_listed_as_a_clip() {
+        let root = std::env::temp_dir().join(format!("rewind_export_quota_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let exports = root.join("Rewind Exports");
+        fs::create_dir_all(&exports).unwrap();
+        let export = exports.join("ace.mp4");
+        fs::write(&export, b"exported").unwrap();
+        let lib = ClipLibrary::open(&root.join("clips.db")).unwrap();
+        for path in [&export, &root.join("already gone.mp4")] {
+            lib.register_clip(path, &root, "Clip", "Game", 2.0, 640, 360, 30, "H264", 8).unwrap();
+        }
+        assert_eq!(lib.enforce_quota_except(&root, 1, true, None, Some(&exports)).unwrap(), 1);
+        assert!(export.exists());
+        let left = lib.list_active_clips().unwrap();
+        assert_eq!(left.len(), 1);
+        assert_eq!(Path::new(&left[0].file_path), export);
+        drop(lib);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
     fn corrupt_mp4_warns_once_mkv_not_unknown_and_import_dedups() {
         let base = std::env::temp_dir().join(format!(
             "rewind_lib_test_{}_{}",
@@ -1536,7 +2075,7 @@ mod tests {
             is_idr_keyframe: true,
             data: vec![0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0x00, 0x1E, 0x00, 0x00, 0x00, 0x01, 0x68, 0xCE, 0x3C, 0x80, 0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84].into(),
         };
-        crate::remuxer::mux_packets_to_mp4(&valid_mp4, &[pkt], 1280, 720, 60, VideoCodec::H264, false)
+        crate::remuxer::mux_packets_to_mp4(&valid_mp4, &[pkt], 1280, 720, 60, VideoCodec::H264, false, &[])
             .expect("mux valid mp4");
 
         let (imp1, skip1) = import_external_clips(std::slice::from_ref(&src_dir), &clips_root, false).expect("import 1");
@@ -1700,6 +2239,100 @@ mod tests {
         assert_eq!(fs::read(out.join("Clip.mp4")).unwrap(), b"mine");
         assert_eq!(fs::read(out.join("Clip (2).mp4")).unwrap(), b"first");
         assert_eq!(fs::read(out.join("Clip (3).mp4")).unwrap(), b"second");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_failed_thumbnail_migration_still_opens_the_library() {
+        let base = std::env::temp_dir().join(format!("rewind_thumb_fail_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let db_path = base.join("clips.db");
+        drop(ClipLibrary::open(&db_path).unwrap());
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "INSERT INTO clips (file_path, thumb_path, title, game, duration_secs, width, height, fps, codec, size_bytes, created_at_unix)
+             VALUES ('C:\\a.mp4', 'C:\\none\\a.jpg', 't', 'g', 30.0, 1366, 768, 60, 'H.264', 1000, 100),
+                    ('C:\\b.mkv', 'C:\\none\\b.jpg', 't', 'g', 0.0, 0, 0, 0, 'MKV', 1000, 101);
+             CREATE TRIGGER full BEFORE UPDATE ON clips BEGIN SELECT RAISE(ABORT, 'database or disk is full'); END;
+             PRAGMA user_version = 0;",
+        )
+        .unwrap();
+        let thumbs = |lib: &ClipLibrary| {
+            lib.list_active_clips().unwrap().iter().filter(|c| !c.thumb_path.is_empty()).count()
+        };
+        let lib = ClipLibrary::open(&db_path).expect("a full disk must not cost the library");
+        assert_eq!(thumbs(&lib), 2);
+        assert!(lib.conn.is_autocommit());
+        drop(lib);
+        conn.execute_batch("DROP TRIGGER full").unwrap();
+        assert_eq!(thumbs(&ClipLibrary::open(&db_path).unwrap()), 0);
+        drop(conn);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn migration_clears_stale_non_16_aligned_thumbnails_once() {
+        let base = std::env::temp_dir().join(format!("rewind_thumb_mig_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let db_path = base.join("library.db");
+        let bad_thumb = base.join("bad_1366.jpg");
+        let good_thumb = base.join("good_1920.jpg");
+        fs::write(&bad_thumb, b"sheared").unwrap();
+        fs::write(&good_thumb, b"clean").unwrap();
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE clips (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    file_path TEXT NOT NULL UNIQUE,
+                    thumb_path TEXT NOT NULL DEFAULT '',
+                    title TEXT NOT NULL,
+                    game TEXT NOT NULL,
+                    duration_secs REAL NOT NULL,
+                    width INTEGER NOT NULL,
+                    height INTEGER NOT NULL,
+                    fps INTEGER NOT NULL,
+                    codec TEXT NOT NULL,
+                    size_bytes INTEGER NOT NULL,
+                    created_at_unix INTEGER NOT NULL,
+                    favorite INTEGER NOT NULL DEFAULT 0,
+                    collection TEXT,
+                    deleted_at_unix INTEGER
+                );",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO clips (file_path, thumb_path, title, game, duration_secs, width, height, fps, codec, size_bytes, created_at_unix)
+                 VALUES (?1, ?2, 'Laptop', 'Fortnite', 30.0, 1366, 768, 60, 'H.264', 1000, 100)",
+                params!["C:\\laptop.mp4", bad_thumb.to_string_lossy().as_ref()],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO clips (file_path, thumb_path, title, game, duration_secs, width, height, fps, codec, size_bytes, created_at_unix)
+                 VALUES (?1, ?2, 'Desktop', 'Fortnite', 30.0, 1920, 1080, 60, 'H.264', 1000, 101)",
+                params!["C:\\desktop.mp4", good_thumb.to_string_lossy().as_ref()],
+            )
+            .unwrap();
+        }
+
+        let lib = ClipLibrary::open(&db_path).unwrap();
+        let bad = lib.get_by_path("C:\\laptop.mp4").unwrap().unwrap();
+        let good = lib.get_by_path("C:\\desktop.mp4").unwrap().unwrap();
+        assert!(bad.thumb_path.is_empty());
+        assert!(!bad_thumb.exists());
+        assert_eq!(good.thumb_path, good_thumb.to_string_lossy());
+        assert!(good_thumb.exists());
+
+        fs::write(&bad_thumb, b"regenerated").unwrap();
+        lib.set_clip_thumb_path(bad.id, &bad_thumb.to_string_lossy()).unwrap();
+        drop(lib);
+
+        let lib2 = ClipLibrary::open(&db_path).unwrap();
+        let bad2 = lib2.get_by_path("C:\\laptop.mp4").unwrap().unwrap();
+        assert_eq!(bad2.thumb_path, bad_thumb.to_string_lossy());
+        assert!(bad_thumb.exists());
         let _ = fs::remove_dir_all(&base);
     }
 

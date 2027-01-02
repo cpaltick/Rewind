@@ -1,6 +1,6 @@
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
-use std::process::Command;
+use std::process::{Command, Output};
 
 use serde_json::Value;
 
@@ -72,8 +72,23 @@ pub fn is_newer_version(remote_tag: &str, current: &str) -> bool {
     }
 }
 
+fn github_curl(packaged: bool) -> Result<Command, String> {
+    if packaged {
+        return Err("The Microsoft Store updates this version of Rewind.".to_owned());
+    }
+    Ok(Command::new(crate::win_ffi::system_exe("curl.exe")))
+}
+
 pub fn check_latest_release() -> Result<Option<ReleaseInfo>, String> {
-    let output = Command::new(crate::win_ffi::system_exe("curl.exe"))
+    check_latest_release_with(crate::win_ffi::is_packaged(), Command::output)
+}
+
+fn check_latest_release_with(
+    packaged: bool,
+    send: impl FnOnce(&mut Command) -> std::io::Result<Output>,
+) -> Result<Option<ReleaseInfo>, String> {
+    let mut request = github_curl(packaged)?;
+    request
         .args([
             "-fsSL",
             "--proto",
@@ -88,9 +103,8 @@ pub fn check_latest_release() -> Result<Option<ReleaseInfo>, String> {
             "Rewind-Updater",
             RELEASES_API_URL,
         ])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-        .map_err(|e| format!("Failed to check updates: {e}"))?;
+        .creation_flags(CREATE_NO_WINDOW);
+    let output = send(&mut request).map_err(|e| format!("Failed to check updates: {e}"))?;
 
     if !output.status.success() {
         return Err("Unable to reach GitHub Releases".to_owned());
@@ -306,7 +320,7 @@ fn fetch_expected_sha256_from_url(url: &str, installer_name: &str) -> Result<Str
     if !is_trusted_github_url(url) {
         return Err("Untrusted checksum URL".to_owned());
     }
-    let out = Command::new(crate::win_ffi::system_exe("curl.exe"))
+    let out = github_curl(crate::win_ffi::is_packaged())?
         .args([
             "-fsSL",
             "--proto",
@@ -446,6 +460,15 @@ fn verify_authenticode_if_signed(path: &std::path::Path) -> AuthenticodeOutcome 
     }
 }
 
+pub(crate) const CURL_STOP_WHEN_STALLED: [&str; 6] = [
+    "--connect-timeout",
+    "20",
+    "--speed-limit",
+    "1000",
+    "--speed-time",
+    "30",
+];
+
 pub fn updates_dir() -> PathBuf {
     crate::config::AppConfig::app_data_dir().join("updates")
 }
@@ -465,6 +488,7 @@ pub fn remove_old_installers(updates_dir: &std::path::Path, min_age: std::time::
 }
 
 pub fn download_and_launch_installer(info: &ReleaseInfo) -> Result<PathBuf, String> {
+    github_curl(crate::win_ffi::is_packaged())?;
     let Some(url) = &info.installer_url else {
         open_url(&info.html_url);
         return Err("No installer .exe found on release; opened Releases page.".to_owned());
@@ -494,7 +518,7 @@ pub fn download_and_launch_installer(info: &ReleaseInfo) -> Result<PathBuf, Stri
     let _ = std::fs::remove_file(&dst);
 
     let dst_str = dst.to_string_lossy().into_owned();
-    let status = Command::new(crate::win_ffi::system_exe("curl.exe"))
+    let status = github_curl(crate::win_ffi::is_packaged())?
         .args([
             "-fSL",
             "--proto",
@@ -505,15 +529,13 @@ pub fn download_and_launch_installer(info: &ReleaseInfo) -> Result<PathBuf, Stri
             "3",
             "--retry-delay",
             "2",
-            "--max-time",
-            "180",
             "-A",
             "Rewind-Updater",
             "-o",
             &dst_str,
-            "--",
-            url,
         ])
+        .args(CURL_STOP_WHEN_STALLED)
+        .args(["--", url])
         .creation_flags(CREATE_NO_WINDOW)
         .status()
         .map_err(|e| format!("Failed to download installer: {e}"))?;
@@ -589,11 +611,42 @@ pub fn download_and_launch_installer(info: &ReleaseInfo) -> Result<PathBuf, Stri
         }
     }
 
-    Command::new(&dst)
-        .spawn()
-        .map_err(|e| format!("Failed to launch installer: {e}"))?;
+    let ask = || crate::ipc::send_request(&crate::ipc::IpcRequest::ShutdownDaemon);
+    if let Err(e) = stop_daemon_for_update(ask, crate::ipc::daemon_is_running, SAVE_TIME, ANSWER_TIME) {
+        let _ = std::fs::remove_file(&dst);
+        return Err(e);
+    }
+
+    if let Err(e) = Command::new(&dst).spawn() {
+        let _ = crate::ipc::ensure_daemon_running_with_snapshot();
+        return Err(format!("Failed to launch installer: {e}"));
+    }
 
     Ok(dst)
+}
+
+const SAVE_TIME: std::time::Duration = std::time::Duration::from_secs(150);
+const ANSWER_TIME: std::time::Duration = std::time::Duration::from_secs(30);
+
+fn stop_daemon_for_update(
+    ask: impl FnOnce() -> Result<crate::ipc::IpcResponse, String>,
+    running: impl Fn() -> bool,
+    save_time: std::time::Duration,
+    answer_time: std::time::Duration,
+) -> Result<(), String> {
+    let wait = match ask() {
+        Ok(answer) if !answer.ok => return Err(answer.message.unwrap_or_default()),
+        Ok(_) => save_time,
+        Err(_) => answer_time,
+    };
+    let deadline = std::time::Instant::now() + wait;
+    while running() {
+        if std::time::Instant::now() >= deadline {
+            return Err("Rewind could not be closed safely. Quit it from its tray icon, then try again.".to_owned());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    Ok(())
 }
 
 pub fn open_url(url: &str) {
@@ -626,6 +679,49 @@ pub fn open_url(url: &str) {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn an_update_waits_for_the_daemon_and_never_interrupts_a_recording() {
+        use crate::ipc::IpcResponse;
+        let checks = std::cell::Cell::new(0);
+        let running = || {
+            checks.set(checks.get() + 1);
+            checks.get() < 3
+        };
+        let recording = || Ok(IpcResponse::err("a recording is in progress"));
+        let long = Duration::from_secs(60);
+        let stop = |ask: &dyn Fn() -> Result<IpcResponse, String>, running: &dyn Fn() -> bool, save, answer| {
+            stop_daemon_for_update(ask, running, save, answer)
+        };
+        assert_eq!(stop(&recording, &running, long, long), Err("a recording is in progress".to_owned()));
+        assert_eq!(checks.get(), 0);
+        let stopping = || Ok(IpcResponse { ok: true, ..IpcResponse::err("") });
+        assert_eq!(stop(&stopping, &running, long, Duration::ZERO), Ok(()));
+        assert_eq!(checks.get(), 3);
+        let silent = || Err("read ipc response timed out".to_owned());
+        assert_eq!(stop(&silent, &|| false, Duration::ZERO, Duration::ZERO), Ok(()), "nothing is running");
+        checks.set(0);
+        assert_eq!(stop(&silent, &running, Duration::ZERO, long), Ok(()), "it stopped without an answer");
+        let short = Duration::from_millis(150);
+        assert!(stop(&stopping, &|| true, short, long).is_err(), "still saving");
+        assert!(stop(&silent, &|| true, long, short).is_err(), "no answer, still running");
+    }
+
+    #[test]
+    fn a_store_build_sends_nothing_to_github() {
+        let requests_sent = |packaged: bool| {
+            let mut sent = Vec::new();
+            let result = check_latest_release_with(packaged, |request| {
+                sent.extend(request.get_args().map(|arg| arg.to_string_lossy().into_owned()));
+                Err(std::io::Error::other("offline test"))
+            });
+            assert!(result.is_err());
+            sent
+        };
+        assert!(requests_sent(false).contains(&RELEASES_API_URL.to_owned()));
+        assert_eq!(requests_sent(true), Vec::<String>::new());
+        assert!(github_curl(true).is_err());
+    }
 
     #[test]
     fn only_old_installers_are_removed() {

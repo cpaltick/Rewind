@@ -41,6 +41,7 @@ pub enum UiIcon {
     Link,
     Edit,
     Gamepad,
+    Bookmark,
 }
 
 pub fn paint_fluent_background(
@@ -151,6 +152,14 @@ pub fn paint_game_badge_initial(painter: &Painter, rect: Rect, game_name: &str, 
 }
 
 pub fn paint_medal_icon(painter: &Painter, rect: Rect, icon: UiIcon, color: Color32) {
+    let draw = || draw_medal_icon(painter, rect, icon, color);
+    match icon {
+        UiIcon::ChevronLeft | UiIcon::ChevronRight => draw(),
+        _ => crate::ui::rtl::upright(painter, rect, draw),
+    }
+}
+
+fn draw_medal_icon(painter: &Painter, rect: Rect, icon: UiIcon, color: Color32) {
     let c = rect.center();
     let s = rect.width().min(rect.height()) * 0.5;
     let cutout = Color32::from_rgb(0x0E, 0x0E, 0x10);
@@ -370,6 +379,14 @@ pub fn paint_icon_stroke(
     color: Color32,
     width: f32,
 ) {
+    let draw = || draw_icon_stroke(painter, rect, icon, color, width);
+    match icon {
+        UiIcon::ChevronLeft | UiIcon::ChevronRight => draw(),
+        _ => crate::ui::rtl::upright(painter, rect, draw),
+    }
+}
+
+fn draw_icon_stroke(painter: &Painter, rect: Rect, icon: UiIcon, color: Color32, width: f32) {
     let c = rect.center();
     let s = rect.width().min(rect.height()) * 0.5;
     let stroke = Stroke::new(width, color);
@@ -762,6 +779,16 @@ pub fn paint_icon_stroke(
             let br = (s * 0.1).max(1.0);
             painter.circle_filled(Pos2::new(c.x + s * 0.32, c.y - s * 0.18), br, cut);
             painter.circle_filled(Pos2::new(c.x + s * 0.48, c.y + s * 0.02), br, cut);
+        }
+        UiIcon::Bookmark => {
+            let pts = vec![
+                Pos2::new(c.x - s * 0.46, c.y - s * 0.72),
+                Pos2::new(c.x + s * 0.46, c.y - s * 0.72),
+                Pos2::new(c.x + s * 0.46, c.y + s * 0.74),
+                Pos2::new(c.x, c.y + s * 0.34),
+                Pos2::new(c.x - s * 0.46, c.y + s * 0.74),
+            ];
+            painter.add(Shape::closed_line(pts, stroke));
         }
     }
 }

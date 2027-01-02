@@ -1,25 +1,29 @@
 #[cfg(feature = "ui")]
 pub mod app_icon;
+pub mod arabic;
 pub mod audio;
 #[cfg(feature = "media")]
 pub mod auto_clip;
 #[cfg(feature = "media")]
 pub mod capture;
+#[cfg(all(feature = "media", feature = "db"))]
+pub mod cloud;
 pub mod config;
+pub mod controller_hotkeys;
 #[cfg(feature = "media")]
-pub mod discord_rpc;
 #[cfg(feature = "media")]
 pub mod enhance;
 pub mod game_detector;
 #[cfg(feature = "media")]
 pub mod game_icons;
-#[cfg(feature = "ui")]
 pub mod i18n;
 #[cfg(feature = "media")]
 pub mod ipc;
 #[cfg(feature = "db")]
 pub mod library;
 pub mod log;
+#[cfg(feature = "media")]
+pub mod minecraft;
 
 #[cfg(feature = "media")]
 pub mod nv12;
@@ -27,6 +31,9 @@ pub mod nv12;
 pub mod overlay;
 #[cfg(all(feature = "ui", feature = "media"))]
 pub mod player;
+#[cfg(all(feature = "media", feature = "db"))]
+pub mod problem_report;
+pub mod push_to_talk;
 #[cfg(feature = "media")]
 pub mod recorder;
 #[cfg(feature = "media")]
@@ -34,6 +41,7 @@ pub mod remuxer;
 pub mod ring_buffer;
 #[cfg(feature = "media")]
 pub mod screen_detect;
+pub mod share_code;
 pub mod snip;
 #[cfg(feature = "media")]
 pub mod stretch;
