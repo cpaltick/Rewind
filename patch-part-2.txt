@@ -1,0 +1,297 @@
+ pub fn native_is_rtl() -> bool {
+-    native_lang() == AppLanguage::ArabicEgypt
++    false
+ }
+ 
+ pub fn native(en: &str) -> &str {
+-    tr_search(native_lang(), en)
++    en
+ }
+ 
+ pub fn native_message(msg: &str) -> String {
+-    message(native_lang(), msg, tr_search)
++    msg.to_owned()
+ }
+ 
+-pub fn tr_message(lang: AppLanguage, msg: &str) -> String {
+-    message(lang, msg, tr_dyn)
++pub fn tr_message(_lang: AppLanguage, msg: &str) -> String {
++    msg.to_owned()
+ }
+ 
+ fn message(lang: AppLanguage, msg: &str, tr: fn(AppLanguage, &str) -> &str) -> String {
+@@ -2712,66 +2700,8 @@ fn tr_el(en: &str) -> Option<&'static str> {
+     })
+ }
+ 
+-pub fn translate_auto_clip_status(lang: AppLanguage, status: &str) -> String {
+-    if lang == AppLanguage::English {
+-        return status.to_owned();
+-    }
+-    if let Some(rest) = status.strip_prefix("Marking kills (") {
+-        if let Some((game, note)) = rest.split_once(") - ") {
+-            let note = tr_dyn(lang, note);
+-            return match lang {
+-                AppLanguage::Deutsch => format!("Markiert Kills ({game}) - {note}"),
+-                AppLanguage::Greek => format!("Σήμανση kills ({game}) - {note}"),
+-                AppLanguage::ArabicEgypt | AppLanguage::Russian | AppLanguage::French => {
+-                    tr_dyn(lang, "Marking kills ({game}) - {note}")
+-                        .replace("{game}", game)
+-                        .replace("{note}", note)
+-                }
+-                AppLanguage::English => status.to_owned(),
+-            };
+-        }
+-        if let Some(game) = rest.strip_suffix(')') {
+-            return match lang {
+-                AppLanguage::Deutsch => format!("Markiert Kills ({game})"),
+-                AppLanguage::Greek => format!("Σήμανση kills ({game})"),
+-                AppLanguage::ArabicEgypt | AppLanguage::Russian | AppLanguage::French => {
+-                    tr_dyn(lang, "Marking kills ({game})").replace("{game}", game)
+-                }
+-                AppLanguage::English => status.to_owned(),
+-            };
+-        }
+-    }
+-    if let Some(game) = status.strip_prefix("No kill marks for ") {
+-        return match lang {
+-            AppLanguage::Deutsch => format!("Keine Kill-Markierungen für {game}"),
+-            AppLanguage::Greek => format!("Χωρίς σημάδια kill για {game}"),
+-            AppLanguage::ArabicEgypt | AppLanguage::Russian | AppLanguage::French => {
+-                tr_dyn(lang, "No kill marks for {game}").replace("{game}", game)
+-            }
+-            AppLanguage::English => status.to_owned(),
+-        };
+-    }
+-    if let Some(game) = status.strip_prefix("Paused for ") {
+-        return match lang {
+-            AppLanguage::Deutsch => format!("Pausiert für {game}"),
+-            AppLanguage::Greek => format!("Σε παύση για {game}"),
+-            AppLanguage::ArabicEgypt | AppLanguage::Russian | AppLanguage::French => {
+-                tr_dyn(lang, "Paused for {game}").replace("{game}", game)
+-            }
+-            AppLanguage::English => status.to_owned(),
+-        };
+-    }
+-    if let Some(game) = status.strip_prefix("Coming soon for ") {
+-        return match lang {
+-            AppLanguage::Deutsch => format!("Bald verfügbar für {game}"),
+-            AppLanguage::Greek => format!("Σύντομα για {game}"),
+-            AppLanguage::ArabicEgypt | AppLanguage::Russian | AppLanguage::French => {
+-                tr_dyn(lang, "Coming soon for {game}").replace("{game}", game)
+-            }
+-            AppLanguage::English => status.to_owned(),
+-        };
+-    }
+-    tr_dyn(lang, status).to_owned()
++pub fn translate_auto_clip_status(_lang: AppLanguage, status: &str) -> String {
++    status.to_owned()
+ }
+ 
+ pub fn format_encoder_fps_banner(
+@@ -2919,3 +2849,15 @@ mod tests {
+         }
+     }
+ }
++
++#[allow(dead_code)]
++pub fn format_steady_fps_banner(
++    _lang: AppLanguage,
++    configured_fps: u32,
++    drops_count: u32,
++    steady_fps: u32,
++) -> String {
++    format!(
++        "{configured_fps} fps overloaded your encoder {drops_count} times. Recording at a steady {steady_fps} fps."
++    )
++}
+diff --git a/src/ipc.rs b/src/ipc.rs
+index 3e2a6ca..f67c381 100644
+--- a/src/ipc.rs
++++ b/src/ipc.rs
+@@ -126,6 +126,7 @@ pub struct DaemonSnapshot {
+ #[serde(tag = "cmd", content = "payload")]
+ pub enum IpcRequest {
+     GetSnapshot,
++    GetMicLevel,
+     SetReplay(bool),
+     SetMicEnabled(bool),
+     SetAutoClipEnabled(bool),
+@@ -189,6 +190,8 @@ pub struct IpcResponse {
+     pub external_sources: Option<Vec<ExternalClipSource>>,
+     #[serde(default)]
+     pub problem_report: Option<String>,
++    #[serde(default)]
++    pub mic_level: Option<f32>,
+ }
+ 
+ impl IpcResponse {
+@@ -201,6 +204,20 @@ impl IpcResponse {
+             restarting: false,
+             external_sources: None,
+             problem_report: None,
++            mic_level: None,
++        }
++    }
++
++    pub fn ok_mic_level(mic_level: f32) -> Self {
++        Self {
++            ok: true,
++            message: None,
++            picked_folder: None,
++            snapshot: None,
++            restarting: false,
++            external_sources: None,
++            problem_report: None,
++            mic_level: Some(mic_level),
+         }
+     }
+ 
+@@ -222,6 +239,7 @@ impl IpcResponse {
+             restarting: false,
+             external_sources: None,
+             problem_report: None,
++            mic_level: None,
+         }
+     }
+ }
+diff --git a/src/lib.rs b/src/lib.rs
+index a3350d4..aade3c6 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -11,7 +11,6 @@ pub mod cloud;
+ pub mod config;
+ pub mod controller_hotkeys;
+ #[cfg(feature = "media")]
+-pub mod discord_rpc;
+ #[cfg(feature = "media")]
+ pub mod enhance;
+ pub mod game_detector;
+diff --git a/src/state.rs b/src/state.rs
+index e47ca65..294b615 100644
+--- a/src/state.rs
++++ b/src/state.rs
+@@ -143,7 +143,6 @@ pub enum ActivePopup {
+     SettingsCustomAudioApp(usize),
+     SettingsCustomGameApp,
+     SettingsIgnoredGameApp,
+-    SettingsLanguage,
+     SettingsOverlayMode,
+     SettingsOverlayPosition,
+     SettingsKeystrokeCorner,
+@@ -174,7 +173,6 @@ impl ActivePopup {
+             Self::SettingsMusicApp => 19,
+             Self::SettingsCustomGameApp => 20,
+             Self::SettingsIgnoredGameApp => 21,
+-            Self::SettingsLanguage => 22,
+             Self::SettingsOverlayMode => 23,
+             Self::SettingsOverlayPosition => 24,
+             Self::SettingsKeystrokeCorner => 25,
+@@ -626,6 +624,9 @@ pub struct RewindUiState {
+     pub snapshot_loaded: bool,
+     pub daemon_connecting_since: Option<f64>,
+     pub last_poll_secs: f64,
++    pub mic_level: f32,
++    last_meter_poll_secs: f64,
++    meter_inflight: Arc<AtomicBool>,
+ 
+     pub active_tab: NavTab,
+     pub history: Vec<NavTab>,
+@@ -878,15 +879,19 @@ impl RewindUiState {
+         let (avatar_tx, avatar_rx) = mpsc::channel::<(String, Option<ColorImage>)>();
+         let (reveal_tx, reveal_rx) = mpsc::channel::<bool>();
+         let snapshot_inflight = Arc::new(AtomicBool::new(false));
++        let meter_inflight = Arc::new(AtomicBool::new(false));
+         let import_active = Arc::new(AtomicBool::new(true));
+         let import_worker = import_active.clone();
+         let ipc_mutations_inflight = Arc::new(AtomicU32::new(0));
+         if spawn_ipc_worker {
+             let inflight_bg = Arc::clone(&snapshot_inflight);
++            let meter_bg = Arc::clone(&meter_inflight);
+             let mutations_bg = Arc::clone(&ipc_mutations_inflight);
+             struct IpcFlagGuard {
+                 is_snap: bool,
++                is_meter: bool,
+                 inflight: Arc<AtomicBool>,
++                meter: Arc<AtomicBool>,
+                 mutations: Arc<AtomicU32>,
+                 armed: bool,
+             }
+@@ -895,6 +900,8 @@ impl RewindUiState {
+                     if self.armed {
+                         if self.is_snap {
+                             self.inflight.store(false, Ordering::Release);
++                        } else if self.is_meter {
++                            self.meter.store(false, Ordering::Release);
+                         } else {
+                             self.mutations.fetch_sub(1, Ordering::AcqRel);
+                         }
+@@ -904,9 +911,12 @@ impl RewindUiState {
+             thread::spawn(move || {
+                 while let Ok(req) = req_rx.recv() {
+                     let is_snap = matches!(req, IpcRequest::GetSnapshot);
++                    let is_meter = matches!(req, IpcRequest::GetMicLevel);
+                     let mut guard = IpcFlagGuard {
+                         is_snap,
++                        is_meter,
+                         inflight: Arc::clone(&inflight_bg),
++                        meter: Arc::clone(&meter_bg),
+                         mutations: Arc::clone(&mutations_bg),
+                         armed: true,
+                     };
+@@ -927,6 +937,8 @@ impl RewindUiState {
+                     guard.armed = false;
+                     if is_snap {
+                         inflight_bg.store(false, Ordering::Release);
++                    } else if is_meter {
++                        meter_bg.store(false, Ordering::Release);
+                     } else {
+                         mutations_bg.fetch_sub(1, Ordering::AcqRel);
+                     }
+@@ -945,6 +957,9 @@ impl RewindUiState {
+             foreign_daemon: Arc::new(OnceLock::new()),
+             snapshot_loaded: false,
+             last_poll_secs: 0.0,
++            mic_level: 0.0,
++            last_meter_poll_secs: 0.0,
++            meter_inflight,
+             snapshot_inflight,
+             import_active,
+             ipc_mutations_inflight,
+@@ -1170,7 +1185,7 @@ impl RewindUiState {
+         if importing {
+             self.import_active.store(true, Ordering::Release);
+         }
+-        let is_mutation = !matches!(req, IpcRequest::GetSnapshot);
++        let is_mutation = !matches!(req, IpcRequest::GetSnapshot | IpcRequest::GetMicLevel);
+         if is_mutation {
+             self.ipc_mutations_inflight.fetch_add(1, Ordering::AcqRel);
+         }
+@@ -1455,6 +1470,9 @@ impl RewindUiState {
+                             self.apply_snapshot(snap, now_secs);
+                         }
+                     }
++                    if let Some(level) = resp.mic_level {
++                        self.mic_level = level;
++                    }
+                     if let Some(sources) = resp.external_sources {
+                         self.external_selected = vec![true; sources.len()];
+                         self.external_sources = sources;
+@@ -1659,6 +1677,17 @@ impl RewindUiState {
+             self.last_poll_secs = now_secs;
+             self.send_async(IpcRequest::GetSnapshot);
+         }
++        let meter_visible = self.active_tab == NavTab::Settings
++            && self.settings_category == SettingsCategory::Audio
++            && self.snapshot.capture_active
++            && self.snapshot.config.mic_enabled;
++        if meter_visible
++            && now_secs - self.last_meter_poll_secs >= 0.08
++            && !self.meter_inflight.swap(true, Ordering::AcqRel)
++        {
++            self.last_meter_poll_secs = now_secs;
++            self.send_async(IpcRequest::GetMicLevel);
++        }
+         let repaint_ms = if !self.daemon_connected || self.restarting_from_pid.is_some() {
+             120
+         } else if minimized || !focused {
