@@ -114,7 +114,7 @@ jobs:
           set -euo pipefail
           rm -rf /tmp/applied /tmp/extras
           mkdir -p /tmp/applied /tmp/extras/.github/workflows
-          (cd source && tar --exclude=.git --exclude=target -cf - .) | (cd /tmp/applied && tar -xf -)
+          (cd source && tar --exclude=.git --exclude=target --exclude=.github -cf - .) | (cd /tmp/applied && tar -xf -)
           cp patchrepo/mic-autogain.patch patchrepo/stage1-i18n-tests.patch patchrepo/stage1-fork-tests.patch /tmp/extras/
           cp patchrepo/stage1.part*.b64 /tmp/extras/
           cp patchrepo/.github/workflows/build-agc.yml /tmp/extras/.github/workflows/
