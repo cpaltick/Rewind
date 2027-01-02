@@ -1,0 +1,479 @@
+ 
+-                        settings_divider(ui);
+-
+-                        settings_row(
+-                            ui,
+-                            UiIcon::Codec,
+-                            Color32::from_rgb(88, 101, 242),
+-                            "Show Activity on Discord",
+-                            "Displays active game and Instant Replay status on your Discord profile",
+-                            |ui| {
+-                                if toggle_switch(
+-                                    ui,
+-                                    "discord_rpc_switch",
+-                                    &mut state.snapshot.config.discord_rich_presence,
+-                                    accent.color(),
+-                                ) {
+-                                    cfg_changed = true;
+-                                }
+-                            },
+-                        );
+                     });
+                     ui.add_space(20.0);
+                 }
+@@ -12692,33 +12580,6 @@ fn render_settings(
+                     let lang = state.snapshot.config.language;
+                     settings_section_header(ui, "Startup & language", None);
+                     settings_card(ui, |ui| {
+-                        settings_row(
+-                            ui,
+-                            UiIcon::Gear,
+-                            accent.color(),
+-                            tr_sys(lang, "Language"),
+-                            tr_sys(lang, "Choose display language for Rewind"),
+-                            |ui| {
+-                                let resp = dropdown_pill(
+-                                    ui,
+-                                    lang.label(),
+-                                    None,
+-                                    None,
+-                                    state.active_popup == ActivePopup::SettingsLanguage,
+-                                    184.0,
+-                                );
+-                                if resp.clicked() {
+-                                    state.toggle_popup(ActivePopup::SettingsLanguage);
+-                                    pop.toggled_this_frame = true;
+-                                }
+-                                if state.active_popup == ActivePopup::SettingsLanguage {
+-                                    pop.anchor = Some(resp.rect);
+-                                }
+-                            },
+-                        );
+-
+-                        settings_divider(ui);
+-
+                         settings_row(
+                             ui,
+                             UiIcon::Gear,
+@@ -13021,7 +12882,6 @@ fn render_active_popover(
+         | ActivePopup::SettingsMusicApp
+         | ActivePopup::SettingsCustomAudioApp(_) => (240.0, true),
+         ActivePopup::SettingsCustomGameApp | ActivePopup::SettingsIgnoredGameApp => (284.0, true),
+-        ActivePopup::SettingsLanguage => (184.0, true),
+         ActivePopup::SettingsOverlayMode => (196.0, true),
+         ActivePopup::SettingsOverlayPosition
+         | ActivePopup::SettingsKeystrokeCorner => (154.0, true),
+@@ -14550,16 +14410,6 @@ fn render_active_popover(
+                                     });
+                             }
+                         }
+-                        ActivePopup::SettingsLanguage => {
+-                            for lang in rewind::config::AppLanguage::ALL {
+-                                let sel = state.snapshot.config.language == lang;
+-                                if popover_check_item(ui, &rtl::language_label(lang), None, sel, accent) {
+-                                    state.snapshot.config.language = lang;
+-                                    state.push_config_update(now_secs);
+-                                    state.active_popup = ActivePopup::None;
+-                                }
+-                            }
+-                        }
+                         ActivePopup::None => {}
+                     }
+                 });
+@@ -16954,7 +16804,6 @@ fn render_clip_modal(ctx: &egui::Context, state: &mut RewindUiState, now_secs: f
+                                 );
+                             }
+                         });
+-
+                     ui.add_space(18.0);
+                     ui.label(RichText::new(tr_ui("GAME")).font(ui_semibold(10.5)).color(Color32::from_rgb(142, 142, 147)));
+                     ui.add_space(6.0);
+@@ -19587,6 +19436,83 @@ fn custom_sound_row(
+     changed
+ }
+ 
++fn target_level_row(ui: &mut Ui, id_salt: &str, vol: &mut u32, accent: Color32) -> bool {
++    let mut changed = false;
++    ui.horizontal(|ui| {
++        ui.add_space(44.0);
++        ui.label(RichText::new(tr_ui("Target Loudness")).size(11.0).color(text_muted()));
++        ui.add_space(8.0);
++        let slider_w = (ui.available_width() - 48.0).max(120.0);
++        ui.allocate_ui(Vec2::new(slider_w, 18.0), |ui| {
++            let mut v = *vol as f32;
++            if custom_slider(ui, id_salt, &mut v, 0.0, 100.0, accent) {
++                *vol = v.round() as u32;
++                changed = true;
++            }
++        });
++        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
++            ui.label(RichText::new(format!("{}%", *vol)).size(12.0).color(text_primary()));
++        });
++    });
++    changed
++}
++
++fn mic_level_row(ui: &mut Ui, level: f32, accent: Color32, capture_active: bool) {
++    let level = if level.is_finite() { level.clamp(0.0, 1.0) } else { 0.0 };
++    let db = if level > 0.0005 {
++        20.0 * level.log10()
++    } else {
++        -60.0
++    };
++    let frac = ((db + 60.0) / 60.0).clamp(0.0, 1.0);
++    let db_text = format!("{:.0} dB", db.round());
++    ui.horizontal(|ui| {
++        ui.add_space(44.0);
++        ui.label(RichText::new(tr_ui("Mic Level")).size(11.0).color(text_muted()));
++        ui.add_space(8.0);
++        let slider_w = (ui.available_width() - 48.0).max(120.0);
++        ui.allocate_ui(Vec2::new(slider_w, 18.0), |ui| {
++            let (rect, _) =
++                ui.allocate_exact_size(Vec2::new(ui.available_width().max(60.0), 18.0), Sense::hover());
++            let track_r = Rect::from_min_max(
++                Pos2::new(rect.left() + 6.0, rect.center().y - 3.0),
++                Pos2::new(rect.right() - 6.0, rect.center().y + 3.0),
++            );
++            ui.painter()
++                .rect_filled(track_r, Rounding::same(3.0), track_bg());
++            if frac > 0.001 {
++                let fill_r = Rect::from_min_max(
++                    track_r.left_top(),
++                    Pos2::new(track_r.left() + frac * track_r.width(), track_r.bottom()),
++                );
++                let fill_color = if db > -3.0 {
++                    Color32::from_rgb(232, 96, 96)
++                } else if db > -12.0 {
++                    Color32::from_rgb(236, 190, 92)
++                } else {
++                    accent
++                };
++                ui.painter()
++                    .rect_filled(fill_r, Rounding::same(3.0), fill_color);
++            }
++        });
++        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
++            ui.label(RichText::new(db_text).size(12.0).color(text_primary()));
++        });
++    });
++    if !capture_active {
++        ui.horizontal(|ui| {
++            ui.add_space(44.0);
++            ui.label(
++                RichText::new(tr_ui("Start replay to see your mic level"))
++                    .size(10.0)
++                    .color(text_muted()),
++            );
++        });
++    }
++    ui.ctx().request_repaint_after(std::time::Duration::from_millis(80));
++}
++
+ fn volume_row(ui: &mut Ui, id_salt: &str, vol: &mut u32, accent: Color32) -> bool {
+     let mut changed = false;
+     ui.horizontal(|ui| {
+@@ -23149,34 +23075,6 @@ fn render_onboarding_and_tour(ctx: &egui::Context, state: &mut RewindUiState, no
+                                     state.snapshot.config.onboarding_completed = true;
+                                     state.push_config_update(now_secs);
+                                 }
+-                                ui.add_space(10.0);
+-                                let lang_code = match state.snapshot.config.language {
+-                                    rewind::config::AppLanguage::English => "EN",
+-                                    rewind::config::AppLanguage::Deutsch => "DE",
+-                                    rewind::config::AppLanguage::Greek => "EL",
+-                                    rewind::config::AppLanguage::ArabicEgypt => "AR",
+-                                    rewind::config::AppLanguage::Russian => "RU",
+-                                    rewind::config::AppLanguage::French => "FR",
+-                                };
+-                                let lang_resp = ui.add(
+-                                    egui::Label::new(
+-                                        RichText::new(lang_code).size(11.0).strong().color(text_muted()),
+-                                    )
+-                                    .sense(Sense::click()),
+-                                );
+-                                if lang_resp
+-                                    .on_hover_cursor(CursorIcon::PointingHand)
+-                                    .on_hover_text(state.snapshot.config.language.label())
+-                                    .clicked()
+-                                {
+-                                    let idx = rewind::config::AppLanguage::ALL
+-                                        .iter()
+-                                        .position(|l| *l == state.snapshot.config.language)
+-                                        .unwrap_or(0);
+-                                    state.snapshot.config.language = rewind::config::AppLanguage::ALL
+-                                        [(idx + 1) % rewind::config::AppLanguage::ALL.len()];
+-                                    state.push_config_update(now_secs);
+-                                }
+                             });
+                         });
+                         ui.add_space(14.0);
+@@ -29056,7 +28954,7 @@ mod medal_ui_tests {
+     }
+ 
+     #[test]
+-    fn a_card_under_the_pointer_shows_no_preview_in_all_themes() {
++    fn a_card_under_the_pointer_shows_no_preview_in_all_themes() {
+         for theme in UiTheme::ALL {
+             let ctx = egui::Context::default();
+             crate::setup_fonts(&ctx);
+@@ -29086,7 +28984,7 @@ mod medal_ui_tests {
+             assert!(state.card_preview_path.is_none(), "{theme:?}: the preview starts too early");
+             app_test_run(&ctx, &mut state, &mut t, size, 15, vec![]);
+             assert_eq!((state.card_hover_id, state.card_hover_since), (id, since), "{theme:?}");
+-            assert!(state.card_preview_path.is_some(), "{theme:?}: the preview never starts");
++            assert!(state.card_preview_path.is_none(), "{theme:?}: the preview must not start");
+             let away = egui::Event::PointerMoved(Pos2::new(3.0, 3.0));
+             app_test_run(&ctx, &mut state, &mut t, size, 3, vec![away]);
+             assert!(state.card_hover_id.is_none() && state.card_preview_path.is_none(), "{theme:?}");
+diff --git a/src/ui/v1/library.rs b/src/ui/v1/library.rs
+index e022d6a..41de7b6 100644
+--- a/src/ui/v1/library.rs
++++ b/src/ui/v1/library.rs
+@@ -656,55 +656,8 @@ fn update_preview(
+         state.card_hover_since = now_secs;
+         state.clear_card_preview();
+     }
+-    if !over {
+-        return None;
+-    }
+-    ui.data_mut(|d| d.insert_temp(Id::new("medal_card_hover_seen"), true));
+-    if selecting {
+-        return None;
+-    }
+-    let wait = 0.55 - (now_secs - state.card_hover_since);
+-    if wait > 0.0 {
+-        ui.ctx()
+-            .request_repaint_after(std::time::Duration::from_secs_f64(wait));
+-        return None;
+-    }
+-    let path = std::path::Path::new(&clip.file_path);
+-    if state.card_preview_path.as_deref() != Some(clip.file_path.as_str()) {
+-        let max_w = ((width * ui.ctx().pixels_per_point()) as u32).clamp(480, 960);
+-        state.card_preview =
+-            rewind::player::PreviewPlaybackDecoder::open(path, max_w, Some(ui.ctx().clone()));
+-        state.card_preview_audio = if state.card_preview_muted {
+-            None
+-        } else {
+-            rewind::player::PreviewAudioPlayer::start(path, clip.duration_secs)
+-        };
+-        state.card_preview_path = Some(clip.file_path.clone());
+-        state.card_preview_tex = None;
+-    }
+-    let frame = state.card_preview.as_ref().and_then(|d| d.take_latest());
+-    if let Some((_, w, h, rgba)) = frame {
+-        let size = [w as usize, h as usize];
+-        let image = egui::ColorImage::from_rgba_unmultiplied(size, &rgba);
+-        match state.card_preview_tex.as_mut() {
+-            Some((p, tex)) if p == &clip.file_path && tex.size() == size => {
+-                tex.set(image, egui::TextureOptions::LINEAR);
+-            }
+-            _ => {
+-                let tex = ui.ctx().load_texture(
+-                    format!("card_preview_{}", clip.id),
+-                    image,
+-                    egui::TextureOptions::LINEAR,
+-                );
+-                state.card_preview_tex = Some((clip.file_path.clone(), tex));
+-            }
+-        }
+-    }
+-    state
+-        .card_preview_tex
+-        .as_ref()
+-        .filter(|(p, _)| p == &clip.file_path)
+-        .map(|(_, t)| t.clone())
++    let _ = (ui, width, selecting);
++    None
+ }
+ 
+ pub fn round_button(ui: &Ui, center: Pos2, id: Id, icon: Icon, label: &str, alpha: f32) -> Hit {
+@@ -922,31 +875,6 @@ fn clip_card(
+         }
+         tip(hit.resp, tr_ui(label), "");
+     }
+-    if show > 0.01 && !list {
+-        let center = Pos2::new(picture.left() + 25.0, picture.bottom() - 25.0);
+-        let (icon, label) = if state.card_preview_muted {
+-            (Icon::SoundOff, "Unmute")
+-        } else {
+-            (Icon::SoundOn, "Mute")
+-        };
+-        let hit = round_button(ui, center, id.with("mute"), icon, tr_ui(label), show);
+-        if hit.clicked() {
+-            state.card_preview_muted = !state.card_preview_muted;
+-            state.card_preview_audio = if !state.card_preview_muted
+-                && state.card_preview_path.as_deref() == Some(clip.file_path.as_str())
+-            {
+-                rewind::player::PreviewAudioPlayer::start(
+-                    std::path::Path::new(&clip.file_path),
+-                    clip.duration_secs,
+-                )
+-            } else {
+-                None
+-            };
+-            used = true;
+-        }
+-        tip(hit.resp, tr_ui(label), "");
+-    }
+-
+     if refresh() {
+         card_text(ui, state, clip, &title, rect, picture, list);
+     } else {
+diff --git a/src/ui/v1/settings.rs b/src/ui/v1/settings.rs
+index 9048a8e..7c21147 100644
+--- a/src/ui/v1/settings.rs
++++ b/src/ui/v1/settings.rs
+@@ -2,7 +2,7 @@ use super::*;
+ use rewind::audio::{exe_matches_entry, SoundCueKind};
+ use rewind::ipc::DaemonSnapshot;
+ use rewind::config::{
+-    AppLanguage, AutoClipGameSpec, AutoClipSensitivity, ColorAdjust, CustomAudioTrack, EcoMode,
++    AutoClipGameSpec, AutoClipSensitivity, ColorAdjust, CustomAudioTrack, EcoMode,
+     KeystrokeConfig, MicInputMode, OverlayMode, OverlayPosition, SharpenLevel,
+     FASTEST_UNPROBED_H264_FPS, MAX_CUSTOM_AUDIO_TRACKS, MAX_FPS, MIN_FPS,
+ };
+@@ -206,7 +206,6 @@ pub static PAGES: [Page; 9] = [
+             "Background Brightness",
+             "Auto-Adjust Palette from Background",
+             "Integrations",
+-            "Show Activity on Discord",
+             "SteamGridDB Game Icons (Optional)",
+             "Cloud Storage (Optional)",
+         ],
+@@ -238,8 +237,7 @@ pub static PAGES: [Page; 9] = [
+         title: "System",
+         text: "How Rewind starts and behaves on your PC.",
+         rows: &[
+-            "Startup & language",
+-            "Language",
++            "Startup",
+             "Start with Windows",
+             "Auto-Start Screen Capture on Launch",
+             "Close UI on Game Launch",
+@@ -2020,6 +2018,8 @@ fn audio(ui: &mut Ui, state: &mut RewindUiState, now_secs: f64) -> bool {
+     let inputs = state.snapshot.audio_inputs.clone();
+     let active_apps = state.snapshot.active_audio_apps.clone();
+     let recording_active = state.snapshot.recording_active;
++    let mic_level = state.mic_level;
++    let capture_active = state.snapshot.capture_active;
+     let cfg = &mut state.snapshot.config;
+     section_card(ui, Icon::Audio, "Recording", None, |ui| {
+         let current = cfg.game_audio_device.clone();
+@@ -2049,6 +2049,21 @@ fn audio(ui: &mut Ui, state: &mut RewindUiState, now_secs: f64) -> bool {
+         }
+         changed |= cfg.mic_volume != vol_before || picked.is_some();
+         cfg.mic_device = picked.unwrap_or(current);
++        changed |= switch_row(
++            ui,
++            "Automatic Mic Gain",
++            "Boosts quiet microphones to your target level and limits peaks (max +34 dB)",
++            &mut cfg.mic_auto_gain,
++        );
++        if cfg.mic_enabled && cfg.mic_auto_gain {
++            let title = "Target Loudness";
++            let mut v = cfg.mic_agc_level as f32;
++            if slider_row(ui, title, &mut v, 0.0..=100.0, 1.0, |v| format!("{v:.0}%")) {
++                cfg.mic_agc_level = v.round() as u32;
++                changed = true;
++            }
++        }
++        mic_meter_row(ui, mic_level, capture_active);
+         let mic_on = cfg.mic_enabled;
+         let mode = cfg.mic_input_mode;
+         row_if(
+@@ -2434,6 +2449,48 @@ fn audio(ui: &mut Ui, state: &mut RewindUiState, now_secs: f64) -> bool {
+     changed
+ }
+ 
++fn mic_meter_row(ui: &mut Ui, level: f32, capture_active: bool) {
++    let level = if level.is_finite() { level.clamp(0.0, 1.0) } else { 0.0 };
++    let db = if level > 0.0005 {
++        20.0 * level.log10()
++    } else {
++        -60.0
++    };
++    let frac = ((db + 60.0) / 60.0).clamp(0.0, 1.0);
++    let hint = if capture_active { "" } else { "Start replay to see your mic level" };
++    row(ui, "Mic Level", hint, |ui| {
++        let (text_rect, _) = ui.allocate_exact_size(Vec2::new(56.0, 20.0), Sense::hover());
++        ui.add_space(2.0);
++        let (rect, _) = ui.allocate_exact_size(Vec2::new(220.0, 18.0), Sense::hover());
++        let line = Rect::from_center_size(rect.center(), Vec2::new(rect.width(), pick(4.0, 5.0)));
++        let p = ui.painter();
++        p.rect_filled(line, Rounding::same(line.height() * 0.5), on_card(track()));
++        if frac > 0.001 {
++            let fill = Rect::from_min_max(
++                line.min,
++                Pos2::new(line.left() + line.width() * frac, line.bottom()),
++            );
++            let color = if db > -3.0 {
++                Color32::from_rgb(232, 96, 96)
++            } else if db > -12.0 {
++                Color32::from_rgb(236, 190, 92)
++            } else {
++                accent().main
++            };
++            p.rect_filled(fill, Rounding::same(line.height() * 0.5), color);
++        }
++        text_right(
++            ui,
++            text_rect.right(),
++            text_rect.center().y,
++            &format!("{db:.0} dB"),
++            label_font(),
++            ink(),
++        );
++    });
++    ui.ctx().request_repaint_after(std::time::Duration::from_millis(80));
++}
++
+ fn put_entry(raw: &str, list: &mut Vec<String>, other: &mut Vec<String>) -> bool {
+     let entry = normalize_game_entry(raw);
+     if entry.is_empty() {
+@@ -3617,12 +3674,6 @@ fn appearance(ui: &mut Ui, state: &mut RewindUiState, now_secs: f64) -> bool {
+         });
+     });
+     section_card(ui, Icon::Discord, "Integrations", Some(SettingsCategory::Discord), |ui| {
+-        changed |= switch_row(
+-            ui,
+-            "Show Activity on Discord",
+-            "Displays active game and Instant Replay status on your Discord profile",
+-            &mut state.snapshot.config.discord_rich_presence,
+-        );
+         let hint = "Optional key for wide game covers; game icons and Discord status work automatically via Discord and Steam";
+         row(ui, "SteamGridDB Game Icons (Optional)", hint, |ui| {
+             if button(ui, Look::OnCard, NO_ICON, tr_ui("Refresh")).clicked() {
+@@ -4038,18 +4089,8 @@ fn share_settings(ui: &mut Ui, state: &mut RewindUiState, now_secs: f64) {
+ 
+ fn system(ui: &mut Ui, state: &mut RewindUiState) -> bool {
+     let mut changed = false;
+-    section_card(ui, Icon::System, "Startup & language", None, |ui| {
++    section_card(ui, Icon::System, "Startup", None, |ui| {
+         let cfg = &mut state.snapshot.config;
+-        row(ui, "Language", "Choose display language for Rewind", |ui| {
+-            let current = cfg.language;
+-            let list = || AppLanguage::ALL.map(|l| Opt::from(rtl::language_label(l))).into();
+-            if let Some(i) = select(ui, "language", current.label(), None, list, |i| {
+-                AppLanguage::ALL[i] == current
+-            }) {
+-                cfg.language = AppLanguage::ALL[i];
+-                changed = true;
+-            }
+-        });
+         changed |= switch_row(
+             ui,
+             "Start with Windows",
+diff --git a/src/voice_trigger.rs b/src/voice_trigger.rs
+index f2a3c10..614004b 100644
+--- a/src/voice_trigger.rs
++++ b/src/voice_trigger.rs
+@@ -1020,7 +1020,8 @@ fn run_sherpa_kws_loop(
+             set_status(status, "Microphone busy or unavailable — retrying");
+             continue;
+         }
+-        let pcm = mic.drain_pcm_raw(100, false);
++        // Keyword spotting reads the raw level; the AGC is for recorded tracks.
++        let pcm = mic.drain_pcm_raw(100, false, None);
+         if !pcm.is_empty() {
+             mono_16k.clear();
+             for frame in pcm.as_chunks::<4>().0 {
