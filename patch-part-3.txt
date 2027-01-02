@@ -211,7 +211,7 @@
      }
  
      #[test]
--    fn a_card_under_the_pointer_shows_no_preview_in_all_themes() {
+-    fn a_card_under_the_pointer_starts_its_preview_in_all_themes() {
 +    fn a_card_under_the_pointer_shows_no_preview_in_all_themes() {
          for theme in UiTheme::ALL {
              let ctx = egui::Context::default();
