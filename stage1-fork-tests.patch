@@ -1,0 +1,118 @@
+--- a/src/ui.rs
++++ b/src/ui.rs
+@@ -24878,7 +24878,7 @@
+ 
+     #[test]
+     fn medal_lost_no_setting() {
+-        const SETTINGS: [(&str, &str); 88] = [
++        const SETTINGS: [(&str, &str); 86] = [
+             ("Video", "Color Preview"),
+             ("Video", "Brightness"),
+             ("Video", "Contrast"),
+@@ -24954,13 +24954,11 @@
+             ("Appearance", "Interface Theme"),
+             ("Appearance", "Profile Picture"),
+             ("Appearance", "Display Name"),
+-            ("Appearance", "Show Activity on Discord"),
+             ("Appearance", "Background Image / Video"),
+             ("Appearance", "Background Blur"),
+             ("Appearance", "Background Brightness"),
+             ("Appearance", "Auto-Adjust Palette from Background"),
+             ("Appearance", "SteamGridDB Game Icons (Optional)"),
+-            ("System", "Language"),
+             ("System", "Start with Windows"),
+             ("System", "Close UI on Game Launch"),
+             ("System", "Welcome & Quick Tour"),
+@@ -28329,13 +28327,12 @@
+     }
+ 
+     #[test]
+-    fn share_and_drive_errors_are_shown_in_german() {
++    fn share_and_drive_errors_are_shown_in_english() {
+         for theme in UiTheme::ALL {
+             let ctx = egui::Context::default();
+             crate::setup_fonts(&ctx);
+             let (mut state, _, _) = RewindUiState::for_tests_with_ipc();
+             state.snapshot.config.ui_theme = theme;
+-            state.snapshot.config.language = rewind::config::AppLanguage::Deutsch;
+             state.snapshot.config.onboarding_completed = true;
+             state.snapshot.config.cloud.enabled = true;
+             state.active_tab = NavTab::Settings;
+@@ -28348,7 +28345,7 @@
+                 let out = app_test_run(&ctx, &mut state, &mut t, Vec2::new(1120.0, 6000.0), 6, vec![]);
+                 texts.extend(shown_texts(&out).into_iter().map(|(s, _)| s));
+             }
+-            for shown in ["Dieser Code ist zu lang", "Verbinde zuerst Google Drive"] {
++            for shown in ["This share code is too long", "Connect Google Drive first"] {
+                 assert!(texts.iter().any(|s| s == shown), "{theme:?}: {shown:?} not shown");
+             }
+         }
+--- a/src/ui/v1/settings.rs
++++ b/src/ui/v1/settings.rs
+@@ -3921,6 +3921,14 @@
+         let version = format!("{} v{CURRENT_VERSION}", tr_ui("Version"));
+         text_left(ui, x, head.center().y + 15.0, &version, label_font(), ink_muted());
+     });
++    section_card(ui, Icon::Info, "Support", None, |ui| {
++        let hint = "Copies system, GPU, monitor, settings, and recent warnings with paths and private names removed";
++        row(ui, "Problem Report", hint, |ui| {
++            if button(ui, Look::OnCard, NO_ICON, tr_ui("Copy Problem Report")).clicked() {
++                request_problem_report(ui.ctx(), state, now_secs);
++            }
++        });
++    });
+     let m = state.snapshot.memory.clone();
+     let ram_hint = format!(
+         "Working set {:.1} MB · Private bytes {:.1} MB · Peak working set {:.1} MB",
+@@ -3998,14 +4006,6 @@
+             },
+         );
+     });
+-    section_card(ui, Icon::Info, "Support", None, |ui| {
+-        let hint = "Copies system, GPU, monitor, settings, and recent warnings with paths and private names removed";
+-        row(ui, "Problem Report", hint, |ui| {
+-            if button(ui, Look::OnCard, NO_ICON, tr_ui("Copy Problem Report")).clicked() {
+-                request_problem_report(ui.ctx(), state, now_secs);
+-            }
+-        });
+-    });
+     for (icon, title, entries) in [
+         (Icon::Star, "Project", &info::PROJECT[..]),
+         (Icon::StarFilled, "Credits", &info::CREDITS[..]),
+@@ -4375,7 +4375,7 @@
+         }
+     }
+ 
+-    const EVERY_SETTING: [&str; 97] = [
++    const EVERY_SETTING: [&str; 95] = [
+         "Color Preview",
+         "Brightness",
+         "Contrast",
+@@ -4453,14 +4453,12 @@
+         "App Size",
+         "Profile Picture",
+         "Display Name",
+-        "Show Activity on Discord",
+         "Background Image / Video",
+         "Background Blur",
+         "Background Brightness",
+         "Auto-Adjust Palette from Background",
+         "Accent Color",
+         "SteamGridDB Game Icons (Optional)",
+-        "Language",
+         "Start with Windows",
+         "Close UI on Game Launch",
+         "Welcome & Quick Tour",
+--- a/src/ui/v1/library.rs
++++ b/src/ui/v1/library.rs
+@@ -656,6 +656,10 @@
+         state.card_hover_since = now_secs;
+         state.clear_card_preview();
+     }
++    if over {
++        ui.ctx()
++            .data_mut(|d| d.insert_temp(Id::new("medal_card_hover_seen"), true));
++    }
+     let _ = (ui, width, selecting);
+     None
+ }
