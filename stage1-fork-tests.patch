@@ -1,6 +1,18 @@
 --- a/src/ui.rs
 +++ b/src/ui.rs
-@@ -24878,7 +24878,7 @@
+@@ -4283,6 +4283,11 @@
+     if ptr_over {
+         ui.ctx()
+             .data_mut(|d| d.insert_temp(Id::new("medal_card_hover_seen"), true));
++        if state.card_hover_id != Some(clip.id) {
++            state.card_hover_id = Some(clip.id);
++            state.card_hover_since = ui.ctx().input(|i| i.time);
++            state.clear_card_preview();
++        }
+     }
+     if state.card_hover_id == Some(clip.id) && !ptr_over {
+         state.card_hover_id = None;
+@@ -24878,7 +24883,7 @@
  
      #[test]
      fn medal_lost_no_setting() {
@@ -9,7 +21,7 @@
              ("Video", "Color Preview"),
              ("Video", "Brightness"),
              ("Video", "Contrast"),
-@@ -24954,13 +24954,11 @@
+@@ -24954,13 +24959,11 @@
              ("Appearance", "Interface Theme"),
              ("Appearance", "Profile Picture"),
              ("Appearance", "Display Name"),
@@ -23,7 +35,7 @@
              ("System", "Start with Windows"),
              ("System", "Close UI on Game Launch"),
              ("System", "Welcome & Quick Tour"),
-@@ -28329,13 +28327,12 @@
+@@ -28329,13 +28332,12 @@
      }
  
      #[test]
@@ -38,7 +50,7 @@
              state.snapshot.config.onboarding_completed = true;
              state.snapshot.config.cloud.enabled = true;
              state.active_tab = NavTab::Settings;
-@@ -28348,7 +28345,7 @@
+@@ -28348,7 +28350,7 @@
                  let out = app_test_run(&ctx, &mut state, &mut t, Vec2::new(1120.0, 6000.0), 6, vec![]);
                  texts.extend(shown_texts(&out).into_iter().map(|(s, _)| s));
              }
